@@ -1,0 +1,23 @@
+[package]
+name = "mando-server"
+description = "HTTP and WebSocket server that turns browser clients into virtual pads."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+axum.workspace = true
+mando-core.workspace = true
+mando-input.workspace = true
+serde.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tower.workspace = true
+
+[lints]
+workspace = true

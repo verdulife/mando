@@ -1,0 +1,64 @@
+//! Mando command line entry point.
+
+mod doctor;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+use mando_server::{AppState, DEFAULT_PORT};
+use std::net::{Ipv4Addr, SocketAddr};
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "mando",
+    version,
+    about = "Mandos Xbox 360 virtuales sobre Wi-Fi"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Start the HTTP and WebSocket server. This is the default subcommand.
+    Serve {
+        /// TCP port to listen on.
+        #[arg(long, short, env = "MANDO_PORT", default_value_t = DEFAULT_PORT)]
+        port: u16,
+    },
+    /// Check whether this machine can run Mando. Exits non-zero if it cannot.
+    Doctor,
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.command.unwrap_or(Command::Serve { port: DEFAULT_PORT }) {
+        Command::Serve { port } => serve(port),
+        Command::Doctor => doctor::run(),
+    }
+}
+
+fn serve(port: u16) -> Result<()> {
+    init_tracing();
+    let addr = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
+    println!("Mando {VERSION} — http://localhost:{port}/");
+    if let Err(error) = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .and_then(|runtime| {
+            runtime.block_on(mando_server::serve(AppState::new(VERSION, port), addr))
+        })
+    {
+        anyhow::bail!("no se pudo servir en {addr}: {error}");
+    }
+    Ok(())
+}
+
+fn init_tracing() {
+    use tracing_subscriber::EnvFilter;
+
+    let filter = EnvFilter::try_from_env("MANDO_LOG").unwrap_or_else(|_| EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+}

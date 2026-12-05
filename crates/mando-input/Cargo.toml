@@ -1,0 +1,15 @@
+[package]
+name = "mando-input"
+description = "Virtual pad backends behind one trait, so the server never learns platform details."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+mando-core.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

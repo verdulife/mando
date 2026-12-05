@@ -22,3 +22,6 @@ src/public/styles.css
 # OS junk
 Thumbs.db
 .DS_Store
+
+# Rust build output
+/target/
