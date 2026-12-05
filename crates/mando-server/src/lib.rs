@@ -1,32 +1,79 @@
 //! HTTP and WebSocket surface of Mando.
 //!
 //! The router is built separately from the listener so tests can drive it with
-//! an in-memory request instead of binding a port.
+//! an in-memory request, or over a real socket, without duplicating setup.
 
-use axum::extract::State;
-use axum::routing::get;
+pub mod session;
+
+use axum::extract::rejection::JsonRejection;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{ConnectInfo, Path, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
 use axum::{Json, Router};
-use serde::Serialize;
+use futures_util::{SinkExt, StreamExt};
+use mando_core::{ServerMessage, parse_client_message};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex, MutexGuard};
+use tokio::sync::mpsc;
+use tracing::{debug, info, warn};
+
+use crate::session::{ClientSummary, Session, SessionManager};
 
 /// Port Mando listens on when nothing else is configured.
 pub const DEFAULT_PORT: u16 = 7355;
 
-/// Shared server state.
+/// Layout used for clients that have not chosen one.
+pub const DEFAULT_LAYOUT: &str = "default";
+
+/// Configuration the server is created with.
 #[derive(Debug, Clone, Copy)]
 pub struct AppState {
     /// Binary version, reported by `/health`.
     pub version: &'static str,
     /// Port the server believes it serves on.
     pub port: u16,
+    /// Layout handed to new clients.
+    pub default_layout: &'static str,
 }
 
 impl AppState {
     /// Builds the state for a given version and port.
     #[must_use]
     pub const fn new(version: &'static str, port: u16) -> Self {
-        Self { version, port }
+        Self {
+            version,
+            port,
+            default_layout: DEFAULT_LAYOUT,
+        }
+    }
+
+    /// Replaces the layout handed to new clients.
+    #[must_use]
+    pub const fn with_default_layout(mut self, layout: &'static str) -> Self {
+        self.default_layout = layout;
+        self
     }
 }
+
+/// Mutable state shared by every request.
+#[derive(Debug)]
+pub struct SharedState {
+    /// Binary version.
+    pub version: &'static str,
+    /// Port in use.
+    pub port: u16,
+    /// Layout handed to new clients.
+    pub default_layout: String,
+    /// Every connected client.
+    pub sessions: SessionManager,
+}
+
+/// Handle to the shared state, cloneable into handlers.
+pub type Shared = Arc<Mutex<SharedState>>;
 
 /// Body of `/health` and `/api/status`.
 #[derive(Debug, Clone, Serialize)]
@@ -41,15 +88,49 @@ pub struct Health {
     pub protocol: u32,
 }
 
-/// Builds the application router.
-pub fn router(state: AppState) -> Router {
-    Router::new()
-        .route("/health", get(health))
-        .route("/api/status", get(health))
-        .with_state(state)
+/// Optional subset of a client's settings.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SettingsPatch {
+    sound_enabled: Option<bool>,
+    vibration_enabled: Option<bool>,
+    layout: Option<String>,
 }
 
-async fn health(State(state): State<AppState>) -> Json<Health> {
+/// Builds the application router with fresh state.
+pub fn router(app: AppState) -> Router {
+    router_with_state(app).0
+}
+
+/// Builds the router and returns the shared state beside it, so a test or a
+/// supervisor can inspect sessions through the same handle the router uses.
+pub fn router_with_state(app: AppState) -> (Router, Shared) {
+    let shared: Shared = Arc::new(Mutex::new(SharedState {
+        version: app.version,
+        port: app.port,
+        default_layout: app.default_layout.to_owned(),
+        sessions: SessionManager::new(),
+    }));
+
+    let router = Router::new()
+        .route("/health", get(health))
+        .route("/api/status", get(health))
+        .route("/api/clients", get(list_clients))
+        .route("/api/clients/{player_id}/settings", post(update_settings))
+        .route("/ws", get(websocket_upgrade))
+        .with_state(Arc::clone(&shared));
+
+    (router, shared)
+}
+
+fn lock(shared: &Shared) -> MutexGuard<'_, SharedState> {
+    shared
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+async fn health(State(shared): State<Shared>) -> Json<Health> {
+    let state = lock(&shared);
     Json(Health {
         status: "ok",
         version: state.version,
@@ -58,13 +139,163 @@ async fn health(State(state): State<AppState>) -> Json<Health> {
     })
 }
 
+async fn list_clients(State(shared): State<Shared>) -> Json<Vec<ClientSummary>> {
+    Json(lock(&shared).sessions.summaries())
+}
+
+async fn update_settings(
+    State(shared): State<Shared>,
+    Path(player_id): Path<u8>,
+    body: Result<Json<SettingsPatch>, JsonRejection>,
+) -> Response {
+    let Ok(Json(patch)) = body else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Body inválido" })),
+        )
+            .into_response();
+    };
+
+    let mut state = lock(&shared);
+    let layout_patch = patch.layout.clone();
+    {
+        let Some(session) = state.sessions.get_mut(player_id) else {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "Cliente no encontrado" })),
+            )
+                .into_response();
+        };
+        if let Some(value) = patch.sound_enabled {
+            session.set_sound_enabled(value);
+        }
+        if let Some(value) = patch.vibration_enabled {
+            session.set_vibration_enabled(value);
+        }
+        if let Some(layout) = patch.layout {
+            session.set_layout(layout);
+        }
+    }
+
+    // Parity with the Bun server: a layout change also becomes the default for
+    // clients that connect later. Per-device persistence is task T10.
+    if let Some(layout) = layout_patch {
+        state.default_layout = layout;
+    }
+
+    let summary = state.sessions.get(player_id).map(Session::summary);
+    let delivered = state.sessions.send_settings(player_id);
+    drop(state);
+
+    if let Some(summary) = summary {
+        info!(
+            player_id,
+            sound_enabled = summary.sound_enabled,
+            vibration_enabled = summary.vibration_enabled,
+            layout = %summary.layout,
+            delivered,
+            "ajustes actualizados"
+        );
+    }
+    Json(json!({ "success": true })).into_response()
+}
+
+/// Upgrades a request to a WebSocket.
+///
+/// Requires `ConnectInfo<SocketAddr>`, which [`serve`] always provides. A router
+/// built by hand without it answers `500` on `/ws` rather than pretending the
+/// peer is unknown.
+async fn websocket_upgrade(
+    State(shared): State<Shared>,
+    ConnectInfo(address): ConnectInfo<SocketAddr>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    ws.on_upgrade(move |socket| handle_socket(socket, shared, address.to_string()))
+}
+
+async fn handle_socket(socket: WebSocket, shared: Shared, remote_address: String) {
+    let (mut sender, mut receiver) = socket.split();
+    let (outbound, mut settings_rx) = mpsc::unbounded_channel::<ServerMessage>();
+
+    let assigned = {
+        let mut state = lock(&shared);
+        let layout = state.default_layout.clone();
+        state
+            .sessions
+            .assign(&layout, remote_address.clone(), outbound)
+    };
+
+    let Some(player_id) = assigned else {
+        warn!(%remote_address, "no quedan identificadores de mando libres");
+        let _ = sender.close().await;
+        return;
+    };
+
+    let hello = {
+        let state = lock(&shared);
+        state.sessions.get(player_id).map(Session::hello)
+    };
+    if let Some(hello) = hello {
+        let _ = sender.send(Message::Text(hello.to_json().into())).await;
+    }
+    info!(player_id, %remote_address, "cliente conectado");
+
+    loop {
+        tokio::select! {
+            incoming = receiver.next() => match incoming {
+                Some(Ok(Message::Text(text))) => handle_client_text(&shared, player_id, text.as_str()),
+                Some(Ok(Message::Close(_)) | Err(_)) | None => break,
+                Some(Ok(_)) => {}
+            },
+            outgoing = settings_rx.recv() => {
+                if let Some(message) = outgoing {
+                    if sender.send(Message::Text(message.to_json().into())).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let released = {
+        let mut state = lock(&shared);
+        state.sessions.release(player_id)
+    };
+    let released = released.map_or(0, |events| events.len());
+    info!(player_id, released, "cliente desconectado");
+}
+
+fn handle_client_text(shared: &Shared, player_id: u8, text: &str) {
+    let message = match parse_client_message(text) {
+        Ok(message) => message,
+        Err(error) => {
+            warn!(player_id, %error, "mensaje de cliente descartado");
+            return;
+        }
+    };
+    debug!(player_id, ?message, "mensaje de cliente");
+
+    let mut state = lock(shared);
+    let Some(session) = state.sessions.get_mut(player_id) else {
+        return;
+    };
+    let events = session.apply(message);
+    session.emit(&events);
+}
+
 /// Binds `addr` and serves until the process ends.
 ///
 /// # Errors
 ///
 /// Returns the bind or accept error from the underlying listener.
-pub async fn serve(state: AppState, addr: std::net::SocketAddr) -> std::io::Result<()> {
+pub async fn serve(state: AppState, addr: SocketAddr) -> std::io::Result<()> {
+    let router = router(state);
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    tracing::info!(%addr, "servidor escuchando");
-    axum::serve(listener, router(state)).await
+    let local = listener.local_addr()?;
+    info!(%local, "servidor escuchando");
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
 }

@@ -1,0 +1,676 @@
+//! Who is connected, what they are pressing, and how to let go cleanly.
+//!
+//! The session layer is pure: it records state and returns the pad events a
+//! backend should emit. It holds no sockets beyond an outbound channel, so all
+//! of it is unit-testable without a network.
+
+use mando_core::{ClientMessage, PadInput, ServerMessage, axis_input, button_input};
+use mando_input::{NullPad, VirtualPad};
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
+use tokio::sync::mpsc::UnboundedSender;
+
+/// What the browser reported about itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceInfo {
+    /// Full user agent string.
+    pub user_agent: String,
+    /// Platform reported by the browser.
+    pub platform: String,
+    /// Touch capacity, used to tell an iPad from a Mac.
+    pub max_touch_points: Option<u32>,
+    /// Whether this is an iOS or iPadOS device.
+    pub is_ios: bool,
+}
+
+/// One row of `GET /api/clients`, shaped as the admin panel already expects.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientSummary {
+    /// Stable per-connection identifier, recycled after disconnect.
+    pub player_id: u8,
+    /// Peer address, or `desconocida` when the transport did not expose one.
+    pub remote_address: String,
+    /// Number of layout buttons currently held.
+    pub buttons_count: usize,
+    /// Number of axes currently non-neutral.
+    pub axes_count: usize,
+    /// Whether this client wants key feedback sounds.
+    pub sound_enabled: bool,
+    /// Whether this client wants haptic feedback.
+    pub vibration_enabled: bool,
+    /// Layout identifier this client is using.
+    pub layout: String,
+    /// Device details, once the browser has reported them.
+    pub device_info: Option<DeviceInfo>,
+}
+
+/// One connected client: its state, its pad and where to send it messages.
+pub struct Session {
+    player_id: u8,
+    remote_address: String,
+    buttons: BTreeSet<String>,
+    axes: BTreeMap<String, f32>,
+    sound_enabled: bool,
+    vibration_enabled: bool,
+    layout: String,
+    device_info: Option<DeviceInfo>,
+    pad: Box<dyn VirtualPad>,
+}
+
+impl Session {
+    fn new(player_id: u8, remote_address: String, layout: &str) -> Self {
+        Self::with_pad(player_id, remote_address, layout, Box::new(NullPad))
+    }
+
+    /// Builds a session over a specific backend. Used by tests and diagnostics.
+    #[must_use]
+    pub fn with_pad(
+        player_id: u8,
+        remote_address: String,
+        layout: &str,
+        pad: Box<dyn VirtualPad>,
+    ) -> Self {
+        Self {
+            player_id,
+            remote_address,
+            buttons: BTreeSet::new(),
+            axes: BTreeMap::new(),
+            sound_enabled: true,
+            vibration_enabled: true,
+            layout: layout.to_owned(),
+            device_info: None,
+            pad,
+        }
+    }
+
+    /// Identifier of this client.
+    #[must_use]
+    pub const fn player_id(&self) -> u8 {
+        self.player_id
+    }
+
+    /// Layout this client is using.
+    #[must_use]
+    pub fn layout(&self) -> &str {
+        &self.layout
+    }
+
+    /// Replaces the layout identifier.
+    pub fn set_layout(&mut self, layout: String) {
+        self.layout = layout;
+    }
+
+    /// Whether key feedback sounds are enabled.
+    #[must_use]
+    pub const fn sound_enabled(&self) -> bool {
+        self.sound_enabled
+    }
+
+    /// Enables or disables key feedback sounds.
+    pub const fn set_sound_enabled(&mut self, enabled: bool) {
+        self.sound_enabled = enabled;
+    }
+
+    /// Whether haptic feedback is enabled.
+    #[must_use]
+    pub const fn vibration_enabled(&self) -> bool {
+        self.vibration_enabled
+    }
+
+    /// Enables or disables haptic feedback.
+    pub const fn set_vibration_enabled(&mut self, enabled: bool) {
+        self.vibration_enabled = enabled;
+    }
+
+    /// The greeting sent as soon as the socket opens.
+    #[must_use]
+    pub fn hello(&self) -> ServerMessage {
+        ServerMessage::Hello {
+            player_id: self.player_id,
+            sound_enabled: self.sound_enabled,
+            vibration_enabled: self.vibration_enabled,
+            layout: self.layout.clone(),
+            message: format!("Conectado como Mando {}", self.player_id),
+        }
+    }
+
+    /// The message sent after the admin panel changes this client's settings.
+    #[must_use]
+    pub fn settings(&self) -> ServerMessage {
+        ServerMessage::Settings {
+            sound_enabled: self.sound_enabled,
+            vibration_enabled: self.vibration_enabled,
+            layout: self.layout.clone(),
+        }
+    }
+
+    /// Records one client message and returns the pad events it implies.
+    ///
+    /// Unknown codes and malformed fields are recorded as far as possible and
+    /// emit nothing: a bad message must never break a live pad.
+    pub fn apply(&mut self, message: ClientMessage) -> Vec<PadInput> {
+        match message {
+            ClientMessage::ButtonDown { button } => self.press_button(button.as_deref(), true),
+            ClientMessage::ButtonUp { button } => self.press_button(button.as_deref(), false),
+            ClientMessage::Axis { axis, value } => self.set_axis(axis.as_deref(), value),
+            ClientMessage::DeviceInfo {
+                user_agent,
+                platform,
+                max_touch_points,
+                is_ios,
+                layout,
+            } => {
+                self.device_info = Some(DeviceInfo {
+                    user_agent,
+                    platform,
+                    max_touch_points,
+                    is_ios,
+                });
+                if let Some(layout) = layout {
+                    self.layout = layout;
+                }
+                Vec::new()
+            }
+            ClientMessage::Unknown { .. } => Vec::new(),
+        }
+    }
+
+    fn press_button(&mut self, code: Option<&str>, pressed: bool) -> Vec<PadInput> {
+        let Some(code) = code else {
+            return Vec::new();
+        };
+        if pressed {
+            self.buttons.insert(code.to_owned());
+        } else {
+            self.buttons.remove(code);
+        }
+        button_input(code, pressed).map_or_else(Vec::new, |input| vec![input])
+    }
+
+    fn set_axis(&mut self, name: Option<&str>, value: f64) -> Vec<PadInput> {
+        let Some(name) = name else {
+            return Vec::new();
+        };
+        // The browser sends a normalized f64 and `axis_input` clamps the value
+        // to the axis domain immediately, so narrowing to f32 loses no range.
+        #[allow(clippy::cast_possible_truncation)]
+        let value = value as f32;
+        self.axes.insert(name.to_owned(), value);
+        axis_input(name, value).map_or_else(Vec::new, |input| vec![input])
+    }
+
+    /// Forgets every held input and returns the events that neutralise the pad.
+    ///
+    /// This is what runs on disconnect: the pad cannot keep a button pressed
+    /// once its owner is gone.
+    pub fn release_all(&mut self) -> Vec<PadInput> {
+        let mut events = Vec::new();
+        for code in std::mem::take(&mut self.buttons) {
+            if let Some(input) = button_input(&code, false) {
+                events.push(input);
+            }
+        }
+        for name in std::mem::take(&mut self.axes).into_keys() {
+            if let Some(input) = axis_input(&name, 0.0) {
+                events.push(input);
+            }
+        }
+        events
+    }
+
+    /// Sends the given events to the backend, logging instead of failing.
+    pub fn emit(&mut self, events: &[PadInput]) {
+        for input in events {
+            let result = match *input {
+                PadInput::Button { button, pressed } => self.pad.set_button(button, pressed),
+                PadInput::Axis { axis, value } => self.pad.set_axis(axis, value),
+            };
+            if let Err(error) = result {
+                tracing::warn!(player_id = self.player_id, %error, "no se pudo emitir al mando virtual");
+            }
+        }
+    }
+
+    /// Snapshot for `GET /api/clients`.
+    #[must_use]
+    pub fn summary(&self) -> ClientSummary {
+        ClientSummary {
+            player_id: self.player_id,
+            remote_address: self.remote_address.clone(),
+            buttons_count: self.buttons.len(),
+            axes_count: self.axes.len(),
+            sound_enabled: self.sound_enabled,
+            vibration_enabled: self.vibration_enabled,
+            layout: self.layout.clone(),
+            device_info: self.device_info.clone(),
+        }
+    }
+}
+
+struct Entry {
+    session: Session,
+    outbound: UnboundedSender<ServerMessage>,
+}
+
+/// Every connected client, keyed by player id.
+#[derive(Default)]
+pub struct SessionManager {
+    next_player_id: u8,
+    free_player_ids: Vec<u8>,
+    entries: BTreeMap<u8, Entry>,
+}
+
+impl std::fmt::Debug for SessionManager {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SessionManager")
+            .field("clients", &self.entries.len())
+            .field("next_player_id", &self.next_player_id)
+            .field("free_player_ids", &self.free_player_ids)
+            .finish()
+    }
+}
+
+impl SessionManager {
+    /// Builds an empty manager.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            next_player_id: 1,
+            free_player_ids: Vec::new(),
+            entries: BTreeMap::new(),
+        }
+    }
+
+    /// Registers a new client, recycling the lowest free identifier.
+    ///
+    /// Returns `None` when every identifier is taken.
+    pub fn assign(
+        &mut self,
+        layout: &str,
+        remote_address: String,
+        outbound: UnboundedSender<ServerMessage>,
+    ) -> Option<u8> {
+        let player_id = self.take_player_id()?;
+        let session = Session::new(player_id, remote_address, layout);
+        self.entries.insert(player_id, Entry { session, outbound });
+        Some(player_id)
+    }
+
+    fn take_player_id(&mut self) -> Option<u8> {
+        if !self.free_player_ids.is_empty() {
+            return Some(self.free_player_ids.remove(0));
+        }
+        let player_id = self.next_player_id;
+        self.next_player_id = self.next_player_id.checked_add(1)?;
+        Some(player_id)
+    }
+
+    /// Removes a client, neutralising its pad first.
+    ///
+    /// Returns the events emitted, so the caller can log what was released.
+    pub fn release(&mut self, player_id: u8) -> Option<Vec<PadInput>> {
+        let mut entry = self.entries.remove(&player_id)?;
+        let events = entry.session.release_all();
+        entry.session.emit(&events);
+        if !self.free_player_ids.contains(&player_id) {
+            self.free_player_ids.push(player_id);
+            self.free_player_ids.sort_unstable();
+        }
+        Some(events)
+    }
+
+    /// Borrows one session.
+    #[must_use]
+    pub fn get(&self, player_id: u8) -> Option<&Session> {
+        self.entries.get(&player_id).map(|entry| &entry.session)
+    }
+
+    /// Borrows one session mutably.
+    pub fn get_mut(&mut self, player_id: u8) -> Option<&mut Session> {
+        self.entries
+            .get_mut(&player_id)
+            .map(|entry| &mut entry.session)
+    }
+
+    /// Pushes the current settings of one session to its socket.
+    ///
+    /// Returns `false` when the client is gone or its socket is closed.
+    pub fn send_settings(&self, player_id: u8) -> bool {
+        self.entries
+            .get(&player_id)
+            .is_some_and(|entry| entry.outbound.send(entry.session.settings()).is_ok())
+    }
+
+    /// Snapshot of every client, ordered by player id.
+    #[must_use]
+    pub fn summaries(&self) -> Vec<ClientSummary> {
+        self.entries
+            .values()
+            .map(|entry| entry.session.summary())
+            .collect()
+    }
+
+    /// How many clients are connected.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether no client is connected.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mando_core::{PadAxis, PadButton};
+    use mando_input::{PadResult, VirtualPad};
+    use std::sync::{Arc, Mutex as StdMutex};
+    use tokio::sync::mpsc;
+
+    /// Records what a session actually forwards to its backend.
+    #[derive(Clone, Default)]
+    struct SharedRecorder {
+        events: Arc<StdMutex<Vec<String>>>,
+    }
+
+    impl VirtualPad for SharedRecorder {
+        fn set_button(&mut self, button: PadButton, pressed: bool) -> PadResult<()> {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("{button:?}:{pressed}"));
+            Ok(())
+        }
+
+        fn set_axis(&mut self, axis: PadAxis, value: f32) -> PadResult<()> {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("{axis:?}:{value}"));
+            Ok(())
+        }
+
+        fn reset(&mut self) -> PadResult<()> {
+            Ok(())
+        }
+    }
+
+    fn down(button: &str) -> ClientMessage {
+        ClientMessage::ButtonDown {
+            button: Some(button.to_owned()),
+        }
+    }
+
+    fn up(button: &str) -> ClientMessage {
+        ClientMessage::ButtonUp {
+            button: Some(button.to_owned()),
+        }
+    }
+
+    fn axis(name: &str, value: f64) -> ClientMessage {
+        ClientMessage::Axis {
+            axis: Some(name.to_owned()),
+            value,
+        }
+    }
+
+    fn manager_with_one_client() -> SessionManager {
+        let mut manager = SessionManager::new();
+        let (outbound, _rx) = mpsc::unbounded_channel();
+        manager.assign("default", "127.0.0.1:1234".to_owned(), outbound);
+        manager
+    }
+
+    #[test]
+    fn players_get_consecutive_ids_starting_at_one() {
+        let mut manager = SessionManager::new();
+        let (tx1, _rx1) = mpsc::unbounded_channel();
+        let (tx2, _rx2) = mpsc::unbounded_channel();
+        assert_eq!(manager.assign("default", "a".to_owned(), tx1), Some(1));
+        assert_eq!(manager.assign("default", "b".to_owned(), tx2), Some(2));
+        assert_eq!(manager.len(), 2);
+    }
+
+    #[test]
+    fn released_ids_are_recycled_lowest_first() {
+        let mut manager = SessionManager::new();
+        let (tx1, _rx1) = mpsc::unbounded_channel();
+        let (tx2, _rx2) = mpsc::unbounded_channel();
+        let (tx3, _rx3) = mpsc::unbounded_channel();
+        manager.assign("default", "a".to_owned(), tx1);
+        manager.assign("default", "b".to_owned(), tx2);
+        manager.release(1);
+        assert_eq!(manager.assign("default", "c".to_owned(), tx3), Some(1));
+    }
+
+    #[test]
+    fn hello_announces_the_player_and_its_settings() {
+        let manager = manager_with_one_client();
+        let hello = manager.get(1).unwrap().hello();
+        assert_eq!(
+            hello,
+            ServerMessage::Hello {
+                player_id: 1,
+                sound_enabled: true,
+                vibration_enabled: true,
+                layout: "default".to_owned(),
+                message: "Conectado como Mando 1".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn pressing_and_releasing_a_button_emits_both_edges() {
+        let mut manager = manager_with_one_client();
+        let session = manager.get_mut(1).unwrap();
+        assert_eq!(
+            session.apply(down("BA")),
+            vec![PadInput::Button {
+                button: PadButton::A,
+                pressed: true
+            }]
+        );
+        assert_eq!(
+            session.apply(up("BA")),
+            vec![PadInput::Button {
+                button: PadButton::A,
+                pressed: false
+            }]
+        );
+        assert_eq!(session.summary().buttons_count, 0);
+    }
+
+    #[test]
+    fn a_layout_trigger_reports_as_an_axis() {
+        let mut manager = manager_with_one_client();
+        let session = manager.get_mut(1).unwrap();
+        assert_eq!(
+            session.apply(down("LT")),
+            vec![PadInput::Axis {
+                axis: PadAxis::LeftTrigger,
+                value: 1.0
+            }]
+        );
+    }
+
+    #[test]
+    fn unknown_button_codes_are_tracked_but_emit_nothing() {
+        let mut manager = manager_with_one_client();
+        let session = manager.get_mut(1).unwrap();
+        assert_eq!(session.apply(down("ZZ")), Vec::new());
+        assert_eq!(session.summary().buttons_count, 1);
+    }
+
+    #[test]
+    fn a_message_without_a_button_is_ignored() {
+        let mut manager = manager_with_one_client();
+        let session = manager.get_mut(1).unwrap();
+        assert_eq!(
+            session.apply(ClientMessage::ButtonDown { button: None }),
+            Vec::new()
+        );
+        assert_eq!(session.summary().buttons_count, 0);
+    }
+
+    #[test]
+    fn axes_are_tracked_and_clamped() {
+        let mut manager = manager_with_one_client();
+        let session = manager.get_mut(1).unwrap();
+        assert_eq!(
+            session.apply(axis("leftX", 0.25)),
+            vec![PadInput::Axis {
+                axis: PadAxis::LeftX,
+                value: 0.25
+            }]
+        );
+        assert_eq!(
+            session.apply(axis("rightY", 9.0)),
+            vec![PadInput::Axis {
+                axis: PadAxis::RightY,
+                value: 1.0
+            }]
+        );
+        assert_eq!(session.summary().axes_count, 2);
+    }
+
+    #[test]
+    fn disconnect_releases_every_button_and_zeroes_every_axis() {
+        let mut manager = manager_with_one_client();
+        let session = manager.get_mut(1).unwrap();
+        session.apply(down("BA"));
+        session.apply(down("ST"));
+        session.apply(axis("leftX", 0.9));
+
+        let released = manager.release(1).unwrap();
+
+        assert!(released.contains(&PadInput::Button {
+            button: PadButton::A,
+            pressed: false
+        }));
+        assert!(released.contains(&PadInput::Button {
+            button: PadButton::Start,
+            pressed: false
+        }));
+        assert!(released.contains(&PadInput::Axis {
+            axis: PadAxis::LeftX,
+            value: 0.0
+        }));
+        assert!(manager.get(1).is_none());
+        assert_eq!(manager.len(), 0);
+    }
+
+    #[test]
+    fn emit_forwards_events_to_the_backend() {
+        let recorder = SharedRecorder::default();
+        let mut session =
+            Session::with_pad(1, "a".to_owned(), "default", Box::new(recorder.clone()));
+        let events = session.apply(down("BA"));
+        session.emit(&events);
+        assert_eq!(recorder.events.lock().unwrap().as_slice(), ["A:true"]);
+    }
+
+    #[test]
+    fn disconnect_emits_the_release_to_the_backend() {
+        let recorder = SharedRecorder::default();
+        let mut manager = SessionManager::new();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        manager.entries.insert(
+            1,
+            Entry {
+                session: Session::with_pad(
+                    1,
+                    "a".to_owned(),
+                    "default",
+                    Box::new(recorder.clone()),
+                ),
+                outbound: tx,
+            },
+        );
+
+        // Same order as the socket loop: record, forward, then release.
+        let events = manager.get_mut(1).unwrap().apply(down("BA"));
+        manager.get_mut(1).unwrap().emit(&events);
+        manager.release(1);
+
+        assert_eq!(
+            recorder.events.lock().unwrap().as_slice(),
+            ["A:true", "A:false"]
+        );
+        assert_eq!(manager.len(), 0);
+    }
+
+    #[test]
+    fn device_info_is_recorded_and_can_override_the_layout() {
+        let mut manager = manager_with_one_client();
+        let session = manager.get_mut(1).unwrap();
+        session.apply(ClientMessage::DeviceInfo {
+            user_agent: "Mozilla".to_owned(),
+            platform: "iPhone".to_owned(),
+            max_touch_points: Some(5),
+            is_ios: true,
+            layout: Some("racing".to_owned()),
+        });
+
+        let summary = session.summary();
+        assert_eq!(summary.layout, "racing");
+        let info = summary.device_info.unwrap();
+        assert_eq!(info.platform, "iPhone");
+        assert_eq!(info.max_touch_points, Some(5));
+        assert!(info.is_ios);
+    }
+
+    #[test]
+    fn unknown_messages_are_ignored() {
+        let mut manager = manager_with_one_client();
+        let session = manager.get_mut(1).unwrap();
+        assert_eq!(
+            session.apply(ClientMessage::Unknown {
+                kind: "rumble".to_owned()
+            }),
+            Vec::new()
+        );
+    }
+
+    #[test]
+    fn settings_are_pushed_to_the_client_socket() {
+        let mut manager = SessionManager::new();
+        let (outbound, mut rx) = mpsc::unbounded_channel();
+        manager.assign("default", "a".to_owned(), outbound);
+        manager.get_mut(1).unwrap().set_sound_enabled(false);
+
+        assert!(manager.send_settings(1));
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            ServerMessage::Settings {
+                sound_enabled: false,
+                vibration_enabled: true,
+                layout: "default".to_owned(),
+            }
+        );
+        assert!(!manager.send_settings(42));
+    }
+
+    #[test]
+    fn summaries_are_ordered_and_count_state() {
+        let mut manager = SessionManager::new();
+        for address in ["a", "b"] {
+            let (tx, _rx) = mpsc::unbounded_channel();
+            manager.assign("default", address.to_owned(), tx);
+        }
+        manager.get_mut(2).unwrap().apply(down("SE"));
+
+        let summaries = manager.summaries();
+        assert_eq!(summaries.len(), 2);
+        assert_eq!(summaries[0].player_id, 1);
+        assert_eq!(summaries[1].player_id, 2);
+        assert_eq!(summaries[1].buttons_count, 1);
+        assert_eq!(summaries[1].remote_address, "b");
+    }
+}

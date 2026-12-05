@@ -46,7 +46,7 @@ compartidas, que es lo que hace válida esta afirmación.
 | T1 | Workspace de crates, `mando-core` con protocolo y mapeo de códigos, `mando-input` con el trait, servidor axum con `/health`, CLI con `doctor` | S1, S2 | inline | pendiente |
 | T2 | ADRs 0001–0004 y este documento | S1–S7 | inline | pendiente |
 | T3 | Verificación reproducible: `cargo xtask ci` (fmt + clippy `-D warnings` + tests) y `mando doctor` | S1 | inline | pendiente |
-| T4 | WebSocket real: sesiones, `playerId` reciclados, `hello`/`settings`, paridad con la webapp actual | S1 | inline | pendiente |
+| T4 | WebSocket real: sesiones, `playerId` reciclados, `hello`/`settings`, paridad con la webapp actual | S1 | inline | ✔ L7 |
 | T5 | Estáticos embebidos (`rust-embed`) + panel admin + QR, sin bundler | S1 | inline | pendiente |
 | T6 | Descubrimiento: IP + QR primario, `mando.local` vía Avahi por D-Bus, sin abrir 5353 | S4 | inline | pendiente |
 | T7 | Backend `uinput`: identidad Xbox 360, actor por dispositivo, gatillos analógicos | S2 | inline | pendiente |
@@ -86,3 +86,21 @@ xtask) y `dce435f` (plan y ADRs). 1434 líneas autoradas en total, con tests y
 documentación incluidas en el mismo slice que el comportamiento que describen.
 Las tareas siguientes vuelven a rebanadas de ~400 líneas, y T11 (empaquetado)
 será su propio slice por tocar entrega y CI.
+
+**L7 (verificación T4, 2026-12-05):** WebSocket, sesiones y paridad entregados.
+`cargo run -p xtask -- ci` verde con **47 tests** (18 core, 4 input, 15 sesiones,
+3 health, 7 WebSocket sobre socket real). Paridad comprobada contra el código
+del frontend, no contra una suposición: `mando-gamepad.js` envía
+`{type:'button_down'|'button_up', button}`, `{type:'axis', axis, value}` y
+`{type:'device_info', userAgent, platform, maxTouchPoints, isIOS, layout}`, y
+lee `hello`/`settings` con `soundEnabled` y `vibrationEnabled`; las cuatro formas
+tienen test. Cubierto además: reciclado del `playerId` al desconectar, liberación
+de botones y ejes del cliente que se va, `POST /api/clients/:id/settings` con
+404 para cliente desconocido y 400 con body inválido, y un socket que sobrevive
+a mensajes desconocidos o no-JSON.
+
+**L8 (deuda registrada):** el backend de sesión sigue siendo `NullPad`; el
+`uinput` real llega en T7 y se conecta en `Session::with_pad` sin tocar el
+servidor. El manejador de `/ws` exige `ConnectInfo<SocketAddr>`, que `serve`
+siempre aporta; un router montado a mano sin él responde 500 en lugar de fingir
+un par desconocido.
