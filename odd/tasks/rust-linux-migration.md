@@ -144,6 +144,21 @@ servibles. Hay que excluir `node_modules` del embed y sacar la instalación del
 `/api/`, aserción débil del QR por defecto) quedan como deuda del frontend
 heredado, que se reescribe o se retira en T12.
 
+**L13 (gate de RDD sobre la rama completa, 2026-12-05):** el gate exigió revisar
+el candidato acumulado `3c223f1..HEAD` (55 rutas). `review.start` con
+`base-ref=3c223f1 --committed-only` devolvió `lens_context_budget_exceeded` en
+preflight: la evidencia del revisor excede el presupuesto nativo, **no se creó
+autoridad** (`mutation_outcome: not_started`), no hay nada que abandonar ni
+reparar y reintentar este candidato no puede funcionar. El proveedor indica
+partirlo en una secuencia encadenada de commits revisables más pequeños.
+
+Lección operativa, que confirma el riesgo que el plan ya avisaba: revisar una
+rama de feature acumulada no es un candidato válido. Desde T5.1, **un commit por
+tarea y ese commit es el candidato de revisión**; el resto de esta rama no se
+re-revisa, porque `fd3d2e1` ya obtuvo aprobación y `e5b3904` es `passive`. Si
+más adelante hace falta cubrir el historial anterior, se hace por slices con
+`base-ref` explícito por commit, nunca con la rama entera.
+
 **L11 (verificación T5, 2026-12-05):** estáticos embebidos, panel admin y QR
 entregados. `web/` es igual a `src/public/` salvo dos cosas: las dos líneas
 `@source` de `web/styles-input.css`, que pasan de rutas absolutas de Windows a
