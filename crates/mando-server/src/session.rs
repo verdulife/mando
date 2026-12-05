@@ -5,9 +5,10 @@
 //! of it is unit-testable without a network.
 
 use mando_core::{ClientMessage, PadInput, ServerMessage, axis_input, button_input};
-use mando_input::{NullPad, VirtualPad};
+use mando_input::{NullFactory, NullPad, PadFactory, VirtualPad};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use tokio::sync::mpsc::UnboundedSender;
 
 /// What the browser reported about itself.
@@ -60,11 +61,10 @@ pub struct Session {
 }
 
 impl Session {
-    fn new(player_id: u8, remote_address: String, layout: &str) -> Self {
-        Self::with_pad(player_id, remote_address, layout, Box::new(NullPad))
-    }
-
-    /// Builds a session over a specific backend. Used by tests and diagnostics.
+    /// Builds a session over a specific backend.
+    ///
+    /// [`SessionManager::assign`] takes the pad from its factory and hands it
+    /// here; tests use it to pin a backend they control.
     #[must_use]
     pub fn with_pad(
         player_id: u8,
@@ -255,11 +255,11 @@ struct Entry {
 }
 
 /// Every connected client, keyed by player id.
-#[derive(Default)]
 pub struct SessionManager {
     next_player_id: u8,
     free_player_ids: Vec<u8>,
     entries: BTreeMap<u8, Entry>,
+    pads: Arc<dyn PadFactory>,
 }
 
 impl std::fmt::Debug for SessionManager {
@@ -269,22 +269,40 @@ impl std::fmt::Debug for SessionManager {
             .field("clients", &self.entries.len())
             .field("next_player_id", &self.next_player_id)
             .field("free_player_ids", &self.free_player_ids)
+            .field("pads", &self.pads)
             .finish()
     }
 }
 
+impl Default for SessionManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SessionManager {
-    /// Builds an empty manager.
+    /// Builds an empty manager whose clients get no real pad.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_factory(Arc::new(NullFactory))
+    }
+
+    /// Builds an empty manager whose clients get their pad from `pads`.
+    #[must_use]
+    pub fn with_factory(pads: Arc<dyn PadFactory>) -> Self {
         Self {
             next_player_id: 1,
             free_player_ids: Vec::new(),
             entries: BTreeMap::new(),
+            pads,
         }
     }
 
     /// Registers a new client, recycling the lowest free identifier.
+    ///
+    /// The new session asks the factory for its pad. A factory failure is not a
+    /// reason to refuse the client: it connects with a [`NullPad`], so the panel
+    /// still sees it, and the failure is logged once for that client.
     ///
     /// Returns `None` when every identifier is taken.
     pub fn assign(
@@ -294,7 +312,14 @@ impl SessionManager {
         outbound: UnboundedSender<ServerMessage>,
     ) -> Option<u8> {
         let player_id = self.take_player_id()?;
-        let session = Session::new(player_id, remote_address, layout);
+        let pad = match self.pads.create() {
+            Ok(pad) => pad,
+            Err(error) => {
+                tracing::warn!(player_id, %error, "sin mando virtual para este cliente");
+                Box::new(NullPad)
+            }
+        };
+        let session = Session::with_pad(player_id, remote_address, layout, pad);
         self.entries.insert(player_id, Entry { session, outbound });
         Some(player_id)
     }
@@ -370,12 +395,12 @@ impl SessionManager {
 mod tests {
     use super::*;
     use mando_core::{PadAxis, PadButton};
-    use mando_input::{PadResult, VirtualPad};
+    use mando_input::{PadError, PadResult, VirtualPad};
     use std::sync::{Arc, Mutex as StdMutex};
     use tokio::sync::mpsc;
 
     /// Records what a session actually forwards to its backend.
-    #[derive(Clone, Default)]
+    #[derive(Debug, Clone, Default)]
     struct SharedRecorder {
         events: Arc<StdMutex<Vec<String>>>,
     }
@@ -399,6 +424,31 @@ mod tests {
 
         fn reset(&mut self) -> PadResult<()> {
             Ok(())
+        }
+    }
+
+    /// A factory that hands out recording pads, so a test can see which pad a
+    /// session actually received.
+    #[derive(Debug, Default, Clone)]
+    struct SharedFactory {
+        pads: Arc<StdMutex<Vec<SharedRecorder>>>,
+    }
+
+    impl PadFactory for SharedFactory {
+        fn create(&self) -> PadResult<Box<dyn VirtualPad>> {
+            let recorder = SharedRecorder::default();
+            self.pads.lock().unwrap().push(recorder.clone());
+            Ok(Box::new(recorder))
+        }
+    }
+
+    /// A factory with no device behind it, like a machine without `/dev/uinput`.
+    #[derive(Debug, Clone, Copy)]
+    struct UnavailableFactory;
+
+    impl PadFactory for UnavailableFactory {
+        fn create(&self) -> PadResult<Box<dyn VirtualPad>> {
+            Err(PadError::Unavailable("sin /dev/uinput".to_owned()))
         }
     }
 
@@ -426,6 +476,36 @@ mod tests {
         let (outbound, _rx) = mpsc::unbounded_channel();
         manager.assign("default", "127.0.0.1:1234".to_owned(), outbound);
         manager
+    }
+
+    #[test]
+    fn a_session_gets_the_pad_its_factory_creates() {
+        // Red when `assign` builds a `NullPad` instead of asking the factory,
+        // which would silently drop every event of a real client.
+        let factory = SharedFactory::default();
+        let mut manager = SessionManager::with_factory(Arc::new(factory.clone()));
+        let (outbound, _rx) = mpsc::unbounded_channel();
+        manager.assign("default", "a".to_owned(), outbound);
+
+        let events = manager.get_mut(1).unwrap().apply(down("BA"));
+        manager.get_mut(1).unwrap().emit(&events);
+
+        let pads = factory.pads.lock().unwrap();
+        assert_eq!(pads.len(), 1, "one client, one pad");
+        assert_eq!(pads[0].events.lock().unwrap().as_slice(), ["A:true"]);
+    }
+
+    #[test]
+    fn a_factory_failure_keeps_the_session_alive() {
+        // Red when a missing pad backend refuses the client or panics: the
+        // panel must still see it and the socket must stay open.
+        let mut manager = SessionManager::with_factory(Arc::new(UnavailableFactory));
+        let (outbound, _rx) = mpsc::unbounded_channel();
+
+        assert_eq!(manager.assign("default", "a".to_owned(), outbound), Some(1));
+        assert_eq!(manager.get_mut(1).unwrap().apply(down("BA")).len(), 1);
+        assert_eq!(manager.len(), 1);
+        assert!(manager.release(1).is_some());
     }
 
     #[test]

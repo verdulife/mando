@@ -8,12 +8,32 @@
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use mando_core::ServerMessage;
+use mando_input::{PadFactory, PadResult, RecordingPad, VirtualPad};
 use mando_server::{AppState, Shared, router, router_with_state};
 use serde_json::Value;
+use std::sync::Arc;
 use tokio::sync::mpsc;
 use tower::ServiceExt;
 
 const MAX_BODY: usize = 64 * 1024;
+
+/// A pad factory that always succeeds.
+///
+/// These tests assert the `/api/status` contract, which must not depend on
+/// whether the machine running them can create a real `/dev/uinput` device.
+#[derive(Debug, Default)]
+struct TestFactory;
+
+impl PadFactory for TestFactory {
+    fn create(&self) -> PadResult<Box<dyn VirtualPad>> {
+        Ok(Box::new(RecordingPad::default()))
+    }
+}
+
+/// State for a server that has a working pad backend.
+fn app_with_pads() -> AppState {
+    AppState::new("9.9.9", 7355).with_pad_factory(Some(Arc::new(TestFactory)))
+}
 
 async fn get_with(app: axum::Router, path: &str) -> (StatusCode, Value) {
     let response = app
@@ -71,7 +91,10 @@ async fn status_carries_every_field_the_panel_reads() {
     // no name to offer. `/api/status` reports the name only when a publisher
     // succeeded, which `tests/discovery.rs` drives through the same handler.
     assert!(json["mdns"].is_null(), "no publisher, no mDNS name");
-    assert_eq!(json["gamepadClient"], false, "no pad backend before T7");
+    assert_eq!(
+        json["gamepadClient"], false,
+        "a server built without a pad factory has no pads"
+    );
     assert_eq!(json["activeControllers"], 0);
 }
 
@@ -103,8 +126,7 @@ async fn status_time_is_an_iso_utc_stamp_with_milliseconds() {
 
 #[tokio::test]
 async fn active_controllers_is_the_session_count_once_pads_exist() {
-    let app = AppState::new("9.9.9", 7355).with_pad_backend_available(true);
-    let (router, shared) = router_with_state(app);
+    let (router, shared) = router_with_state(app_with_pads());
     connect_sessions(&shared, 2);
 
     let (status, json) = get_with(router, "/api/status").await;
@@ -116,8 +138,7 @@ async fn active_controllers_is_the_session_count_once_pads_exist() {
 
 #[tokio::test]
 async fn closed_pads_stop_counting_as_active_controllers() {
-    let app = AppState::new("9.9.9", 7355).with_pad_backend_available(true);
-    let (router, shared) = router_with_state(app);
+    let (router, shared) = router_with_state(app_with_pads());
     connect_sessions(&shared, 1);
     shared.lock().unwrap().sessions.release(1);
 

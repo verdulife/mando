@@ -10,6 +10,11 @@ repository.workspace = true
 [dependencies]
 mando-core.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
+
+# Only Linux creates pads: the kernel interface is `/dev/uinput` (ADR 0002).
+[target.'cfg(target_os = "linux")'.dependencies]
+evdev.workspace = true
 
 [lints]
 workspace = true

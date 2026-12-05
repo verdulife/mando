@@ -49,7 +49,7 @@ compartidas, que es lo que hace válida esta afirmación.
 | T4 | WebSocket real: sesiones, `playerId` reciclados, `hello`/`settings`, paridad con la webapp actual | S1 | inline | ✔ L7 |
 | T5 | Estáticos embebidos (`rust-embed`) + panel admin + QR, sin bundler | S1 | inline | ✔ L11 |
 | T6 | Descubrimiento: IP + QR primario, `mando.local` vía Avahi por D-Bus, sin abrir 5353 | S4 | inline | ✔ L18 |
-| T7 | Backend `uinput`: identidad Xbox 360, actor por dispositivo, gatillos analógicos | S2 | inline | pendiente |
+| T7 | Backend `uinput`: identidad Xbox 360, actor por dispositivo, gatillos analógicos | S2 | inline | ✔ L20 |
 | T8 | Vibración: force-feedback del kernel → mensaje al móvil | S2 | inline | pendiente |
 | T9 | `mando doctor --fix-udev` completo (regla udev, módulo, prueba funcional con mando de prueba) | S3, S7 | inline | pendiente |
 | T10 | Layouts y persistencia por dispositivo (arregla el bug de layout global) | S1 | inline | pendiente |
@@ -621,3 +621,167 @@ interfaz que lleva la IP de LAN, en vez de anunciarse en todas. Extiende L18.
   `cargo clippy --workspace --all-targets -- -D warnings` limpios. Los 115 tests
   de L18 siguen pasando sin cambios: ningún test existente se debilitó ni se
   borró, y sólo se añadieron los 7 nuevos que describen la conducta nueva.
+
+**L20 (verificación T7, 2026-12-05):** mando virtual real por `/dev/uinput`
+entregado. Es la spec S2 sobre Linux: el dispositivo es un Xbox 360 auténtico y
+cada cliente tiene el suyo, con liberación por diseño al desconectar.
+
+- **Librería:** `evdev` **0.13.2**, resuelta con
+  `cargo add --dry-run -p mando-input evdev`, declarada en
+  `[workspace.dependencies]` y usada con `.workspace = true` como dependencia
+  **sólo de Linux** (`[target.'cfg(target_os = "linux")'.dependencies]`). Sí
+  expresa la identidad: `InputId::new(BusType::BUS_USB, 0x045e, 0x028e, 0x0114)`
+  más `VirtualDeviceBuilder::name`, `with_keys(&AttributeSet<KeyCode>)` para las
+  doce teclas y `UinputAbsSetup::new(AbsoluteAxisCode, AbsInfo::new(0, min, max,
+  0, 0, 0))` por eje, que es lo que fija `-32768..=32767` y `0..=255`.
+  `VirtualDevice::emit` añade el `SYN_REPORT` de cada lote, así que el actor sólo
+  manda el evento y el kernel recibe el lote cerrado.
+- **Límite real encontrado (no degradación silenciosa):** `evdev` 0.13.2 **no**
+  expone `UI_DEV_DESTROY`; su módulo `sys` es privado y el ioctl directo sería
+  `unsafe`, que el workspace prohíbe. El `Drop` del actor cierra el descriptor y
+  con eso consigue exactamente el mismo efecto: `uinput_release` del kernel llama
+  a `uinput_destroy_device`, de modo que el dispositivo —y con él todos sus
+  botones y ejes— desaparece. Está documentado en el propio `Drop` y probado
+  contra sysfs; no depende de ningún "release all" del llamador.
+- **Identidad declarada:** nombre `Microsoft X-Box 360 pad`, `BUS_USB` (`0003`),
+  `045e:028e`, versión `0114`; `EV_KEY` con las doce teclas en el orden de ADR
+  0002 (`BTN_SOUTH/EAST/NORTH/WEST`, `BTN_TL/TR`, `BTN_TL2/TR2`, `BTN_SELECT`,
+  `BTN_START`, `BTN_THUMBL/THUMBR`; las dos de gatillo se declaran aunque el
+  layout no las use porque SDL espera el juego completo) y `EV_ABS` con
+  `ABS_X/Y` y `ABS_RX/RY` en `-32768..=32767` y `ABS_Z/RZ` en `0..=255`.
+- **Escala en un solo sitio** (`crates/mando-input/src/uinput.rs`):
+  `stick_value` mapea `-1.0..=1.0` con cada mitad en su rango propio
+  (`*32767.0` de 0 a 1, `*32768.0` de -1 a 0), así que `-1.0 → -32768`,
+  `0.0 → 0` y `1.0 → 32767` son exactos; `trigger_value` redondea `0.0 → 0`,
+  `0.5 → 128`, `1.0 → 255`. Un valor no finito deja el eje en el centro en vez de
+  clavarlo en un tope. Es la única conversión `f32 → i32` del árbol y lleva un
+  `#[expect(clippy::cast_possible_truncation, reason = "…")]` sobre la función —
+  no un `#[allow]` ni un lint relajado: el `expect` falla si alguien quita el
+  cast, y el resto del workspace sigue con pedantic y `-D warnings`. *Decisión
+  para el revisor:* es la forma autocontrolada de decir lo mismo que ya dice
+  `session.rs` con un `allow` para el mismo estrechamiento.
+- **Actor por dispositivo** (`UinputPad`): un hilo propio con un canal `mpsc`
+  que posee el `VirtualDevice`; `open()` no vuelve hasta que el kernel ha creado
+  el dispositivo, así que un handle que existe siempre se puede escribir. `Drop`
+  cierra el canal, el hilo sale del bucle y suelta el dispositivo, y el `Drop` une
+  el hilo, de modo que cuando el handle desaparece el aparato ya está destruido.
+  Un fallo de escritura se registra con `warn!` en español («no se pudo escribir
+  en el mando virtual: el cliente sigue conectado») y no envenena ni al hilo ni a
+  la sesión.
+- **Servidor:** `mando_input::PadFactory` (una fábrica por proceso, un mando por
+  cliente) y `platform_factory()` como respuesta de la plataforma.
+  `AppState` gana `pad_factory: Option<Arc<dyn PadFactory>>` con
+  `with_pad_factory(...)` y **deja de ser `Copy`**; `AppState::new` no instala
+  backend (así los tests no dependen de `/dev/uinput`) y `mando serve` instala el
+  real. `build_shared` lo **sonda una vez**: crea un mando de prueba y lo suelta,
+  y sólo si esa creación funciona pone `pad_backend_available` a `true`. Si falla,
+  un único aviso al arrancar y se sigue sirviendo con `NullFactory`; crear sesión
+  pide el mando a la fábrica (`SessionManager::with_factory` + `assign`) y si esa
+  creación falla en caliente el cliente se conecta con `NullPad` y un aviso por
+  cliente. `/api/status` y `/health` no cambian de forma.
+- **El test de status existente no se debilitó:** usaba
+  `with_pad_backend_available(true)`, que desaparece al dejar de haber dos
+  fuentes de verdad. Ahora usa una fábrica de prueba que sí crea mando y las
+  aserciones (`gamepadClient: true`, `activeControllers: 2`, y `0` tras
+  liberar) son las mismas.
+- **Verificación en vivo** (`./target/debug/mando serve --port 7399`, PID
+  `1836109` para el `kill`; cliente WebSocket en Python sobre socket real):
+  - `/api/status` antes de conectar:
+    `{"status":"ok","time":"2026-12-05T16:25:00.661Z","localIp":"192.168.1.123","port":7399,"mdns":"mando.local:7399","gamepadClient":true,"activeControllers":0,"version":"0.1.0","protocol":1}`.
+    El arranque registra `mando.local publicado` y `servidor escuchando` y **no**
+    emite el aviso de backend ausente: la sonda creó y destruyó su mando.
+  - `hello` del socket: `{"type":"hello","playerId":1,...,"layout":"default",
+    "message":"Conectado como Mando 1"}`, o sea que la sesión creó el mando.
+  - `sysfs` (`/sys/class/input/event258/device/`, enlace a `.../input/input…`):
+    `name = Microsoft X-Box 360 pad`, `id/bustype = 0003`, `id/vendor = 045e`,
+    `id/product = 028e`, `id/version = 0114`. El kernel publica además el nodo
+    `js` del mismo dispositivo.
+  - Eventos leídos de `/dev/input/event258` tras
+    `{"type":"button_down","button":"BA"}` y
+    `{"type":"axis","axis":"leftX","value":1.0}`:
+    ```
+    type=EV_KEY(1)    code=BTN_SOUTH(0x130) value=1
+    type=EV_SYN(0)    code=SYN_REPORT(0x0)  value=0
+    type=EV_ABS(3)    code=ABS_X(0x0)       value=32767
+    type=EV_SYN(0)    code=SYN_REPORT(0x0)  value=0
+    ```
+    `EVIOCGKEY` con el botón pulsado: `0x130`. `/api/status` con el cliente
+    dentro: `"gamepadClient":true,"activeControllers":1`.
+  - Al cerrar el socket: `sysfs` para el mando queda vacío (`[]`), `EVIOCGKEY`
+    sobre el descriptor que había visto la pulsación responde
+    `[Errno 19] No such device`, y `/api/status` vuelve a `activeControllers: 0`.
+    Ningún botón pegado: no queda dispositivo donde quedarse pulsado.
+  - `ss -lunp | grep 5353` antes, durante y después: sólo `0.0.0.0:5353` y
+    `[::]:5353` de `avahi-daemon`, ninguna entrada nueva.
+  - `kill 1836109` (PID exacto): puerto 7399 libre, proceso ausente, y ningún
+    `Microsoft X-Box 360 pad` en `/sys/class/input/*/device/name`.
+- **Respaldo verificado en vivo, sin tocar el sistema:** dentro de
+  `unshare -rm` con un `tmpfs` sobre `/dev` (sin `/dev/uinput`), `mando serve
+  --port 7398` arranca igual y deja **un** aviso en español:
+  `WARN mando_server: sin mando virtual en este equipo: los clientes se conectan
+  sin mando error=el backend de entrada no está disponible: no se pudo crear el
+  mando virtual en /dev/uinput: No such file or directory (os error 2)`, seguido
+  de `servidor escuchando`; `/api/status` responde
+  `"gamepadClient":false,"activeControllers":0` y el proceso sale con 0 al
+  recibir la señal. El registro del log vive en el `tmpfs` privado del namespace,
+  así que no deja nada en `/tmp`.
+- **Tests nuevos (16; cada uno declara en su comentario el entorno que lo pone
+  rojo)**: 7 unitarios en `crates/mando-input/src/uinput.rs`, 5 de integración
+  en `crates/mando-input/tests/uinput.rs`, 2 unitarios en
+  `crates/mando-server/src/session.rs` y 2 en
+  `crates/mando-server/tests/pads.rs`.
+  - `the_device_identity_is_the_one_sdl_maps_to_an_xbox_360_pad`: rojo si el
+    nombre o `045e:028e/0114` derivan; RED observado declarando `BUS_VIRTUAL`
+    (`left: BUS_VIRTUAL, right: BUS_USB`).
+  - `the_declared_key_capabilities_are_the_twelve_xbox_360_buttons`,
+    `every_pad_button_maps_to_its_kernel_key_code`,
+    `every_pad_axis_maps_to_its_kernel_axis_and_range`,
+    `each_axis_reading_uses_the_scale_of_its_own_range`: rojos si falta una
+    capacidad, dos botones comparten código, un eje cambia de código o de rango,
+    o un gatillo se escala como stick. RED observado con los mapeos en `todo!()`
+    (`not yet implemented`) antes de escribirlos.
+  - `stick_endpoints_are_exact`: rojo si un extremo queda a un paso; RED
+    observado con la escala ingenua `*32767.0` para las dos mitades
+    (`left: -32767, right: -32768`). Cubre además clamp, monotonía y `NaN`.
+  - `trigger_endpoints_are_exact`: rojo si se trunca en vez de redondear; RED
+    observado con `as i32` sobre `*255.0` (`left: 127, right: 128`).
+  - `the_created_device_reports_the_xbox_360_identity`: rojo en una máquina sin
+    `/dev/uinput` escribible (falla con la instrucción de `modprobe uinput` y la
+    regla udev del ADR 0004, no se salta) o si la identidad no llega al kernel.
+  - `dropping_the_pad_destroys_the_device`: rojo si el handle deja de ser el
+    dueño del descriptor y el aparato sobrevive. MUTACIÓN comprobada filtrando el
+    `VirtualDevice` con `mem::forget`: `0 passed; 5 failed`.
+  - `dropping_a_pad_while_a_button_is_held_leaves_no_pressed_button`: rojo si la
+    pulsación no llega al kernel o si el dispositivo no se destruye con el botón
+    dentro; misma MUTACIÓN, mismo rojo (5 de 5 en rojo).
+  - `the_kernel_sees_the_declared_ranges_and_full_scale_values`: rojo si los
+    rangos declarados no son `-32768..=32767` / `0..=255`, o si un eje a tope no
+    llega al kernel como `32767` / `255`; misma MUTACIÓN.
+  - `each_pad_is_its_own_device`: rojo si dos clientes comparten dispositivo o si
+    soltar uno se lleva el del otro; misma MUTACIÓN.
+  - `a_session_gets_the_pad_its_factory_creates`: rojo si `assign` construye un
+    `NullPad` en vez de pedir el mando. MUTACIÓN comprobada (`1 passed; 1
+    failed`), el que falla es éste.
+  - `a_factory_failure_keeps_the_session_alive`: rojo si un backend ausente
+    rechaza al cliente o entra en pánico.
+  - `a_factory_that_creates_pads_turns_the_backend_on`: rojo si
+    `pad_backend_available` deja de seguir a la fábrica, si la sonda de arranque
+    deja un mando vivo o si las sesiones no escriben en el mando de la fábrica.
+    MUTACIÓN comprobada sustituyendo la sonda por `is_some()`: `0 passed; 2
+    failed`.
+  - `a_factory_that_cannot_create_pads_leaves_the_backend_off`: rojo si un
+    equipo sin backend rechaza clientes, reintenta la fábrica muerta por cliente
+    (un aviso, no uno por conexión) o anuncia mandos que no tiene. Misma
+    MUTACIÓN: el mensaje es «the backend is probed exactly once at startup».
+  - Nota de entorno: los cinco tests de integración se serializan con un `Mutex`
+    del propio binario de test porque todos buscan *el* mando Xbox 360 en sysfs,
+    y el nodo `/dev/input/eventN` no es legible hasta que udev aplica permisos;
+    `open_event_node` reintenta y, si nunca llega, falla pidiendo la regla udev
+    del ADR 0004 en vez de saltarse la prueba.
+- **Verificación:** `cargo run -p xtask -- ci` verde con **138 tests** (2
+  `mando-app`, 18 `mando-core`, 11 de `mando-input` —4 previos + 7 nuevos—, 5 de
+  integración de `mando-input`, 61 unitarios de `mando-server`, 8 de estáticos y
+  QR, 8 de descubrimiento, 3 de `health`, 7 de layouts, 2 de mando, 6 de status,
+  7 de WebSocket), con `cargo fmt --all --check` y
+  `cargo clippy --workspace --all-targets -- -D warnings` limpios. Los 122 tests
+  de L19 siguen pasando; ninguno se debilitó ni se borró.

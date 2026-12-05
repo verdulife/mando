@@ -44,12 +44,15 @@ fn serve(port: u16) -> Result<()> {
     init_tracing();
     let addr = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
     println!("Mando {VERSION} — http://localhost:{port}/");
+    // The real pad backend is installed here, not in `AppState::new`: a server
+    // built by a test keeps its deterministic, device-free default. When this
+    // platform has no backend, or the machine cannot create one, the server
+    // falls back to no pads and keeps serving the webapp.
+    let state = AppState::new(VERSION, port).with_pad_factory(mando_input::platform_factory());
     if let Err(error) = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .and_then(|runtime| {
-            runtime.block_on(mando_server::serve(AppState::new(VERSION, port), addr))
-        })
+        .and_then(|runtime| runtime.block_on(mando_server::serve(state, addr)))
     {
         anyhow::bail!("no se pudo servir en {addr}: {error}");
     }

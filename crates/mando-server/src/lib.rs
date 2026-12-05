@@ -19,6 +19,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use mando_core::{ServerMessage, parse_client_message};
+use mando_input::{NullFactory, PadFactory};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -38,7 +39,7 @@ pub const DEFAULT_PORT: u16 = 7355;
 pub const DEFAULT_LAYOUT: &str = "default";
 
 /// Configuration the server is created with.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct AppState {
     /// Binary version, reported by `/health`.
     pub version: &'static str,
@@ -53,12 +54,18 @@ pub struct AppState {
     /// startup. Discovery announces on it so the record does not also appear on
     /// loopback and on every VPN interface.
     pub local_interface: Option<&'static str>,
-    /// Whether a virtual pad backend exists yet (task T7).
-    pub pad_backend_available: bool,
+    /// Factory that creates the pad of each new client, or [`None`] when this
+    /// server was built without a pad backend: clients still connect and
+    /// `/api/status` reports no pads.
+    pub pad_factory: Option<Arc<dyn PadFactory>>,
 }
 
 impl AppState {
     /// Builds the state for a given version and port.
+    ///
+    /// No pad backend is installed: this is the deterministic state that tests
+    /// drive through [`router`] and [`router_with_state`], and `mando serve`
+    /// adds the real backend with [`AppState::with_pad_factory`].
     #[must_use]
     pub const fn new(version: &'static str, port: u16) -> Self {
         Self {
@@ -67,7 +74,7 @@ impl AppState {
             default_layout: DEFAULT_LAYOUT,
             local_ip: None,
             local_interface: None,
-            pad_backend_available: false,
+            pad_factory: None,
         }
     }
 
@@ -94,10 +101,13 @@ impl AppState {
         self
     }
 
-    /// Declares whether virtual pads are available, as task T7 will.
+    /// Installs the factory that creates the pad of each new client.
+    ///
+    /// [`None`] is how a platform with no real backend says so: the server
+    /// serves with no pads rather than refusing to start.
     #[must_use]
-    pub const fn with_pad_backend_available(mut self, available: bool) -> Self {
-        self.pad_backend_available = available;
+    pub fn with_pad_factory(mut self, pad_factory: Option<Arc<dyn PadFactory>>) -> Self {
+        self.pad_factory = pad_factory;
         self
     }
 }
@@ -116,8 +126,9 @@ pub struct SharedState {
     /// Interface that owns [`Self::local_ip`], when it is known. Never part of
     /// `/api/status`: it exists for discovery.
     pub local_interface: Option<String>,
-    /// Whether a virtual pad backend is available. Task T7 flips it on; until
-    /// then `/api/status` reports no pads.
+    /// Whether the pad factory installed at startup produced a real device.
+    /// When it did not, `/api/status` reports `gamepadClient: false` and the
+    /// server keeps serving without pads.
     pub pad_backend_available: bool,
     /// `host:port` of the published `mando.local`, or [`None`] when discovery is
     /// not available.
@@ -224,6 +235,7 @@ fn build_shared(app: AppState) -> Shared {
             |entry| (entry.address.clone(), Some(entry.name.clone())),
         ),
     };
+    let (pad_factory, pad_backend_available) = probe_pad_factory(app.pad_factory);
 
     Arc::new(Mutex::new(SharedState {
         version: app.version,
@@ -231,10 +243,33 @@ fn build_shared(app: AppState) -> Shared {
         default_layout: app.default_layout.to_owned(),
         local_ip,
         local_interface,
-        pad_backend_available: app.pad_backend_available,
+        pad_backend_available,
         mdns: None,
-        sessions: SessionManager::new(),
+        sessions: SessionManager::with_factory(pad_factory),
     }))
+}
+
+/// Proves the pad factory works once, at startup, before any client connects.
+///
+/// The probe pad is dropped at the end of the match arm, which also destroys the
+/// device it created: it never reaches a client. When the factory cannot create
+/// a pad, the server keeps working with [`NullFactory`] — clients connect and
+/// the panel reports `gamepadClient: false` — and this is the single warning
+/// about it, so a machine without `/dev/uinput` does not spam the log per client.
+fn probe_pad_factory(factory: Option<Arc<dyn PadFactory>>) -> (Arc<dyn PadFactory>, bool) {
+    let Some(factory) = factory else {
+        return (Arc::new(NullFactory), false);
+    };
+    match factory.create() {
+        Ok(_probe) => (factory, true),
+        Err(error) => {
+            warn!(
+                %error,
+                "sin mando virtual en este equipo: los clientes se conectan sin mando"
+            );
+            (Arc::new(NullFactory), false)
+        }
+    }
 }
 
 fn build_router(shared: &Shared) -> Router {

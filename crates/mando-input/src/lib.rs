@@ -5,6 +5,10 @@
 //! later backend can be added without touching the server.
 
 use mando_core::{PadAxis, PadButton};
+use std::sync::Arc;
+
+#[cfg(target_os = "linux")]
+pub mod uinput;
 
 /// A backend failure.
 #[derive(Debug, thiserror::Error)]
@@ -66,6 +70,45 @@ impl VirtualPad for NullPad {
 
     fn reset(&mut self) -> PadResult<()> {
         Ok(())
+    }
+}
+
+/// Where the server gets the pads it hands to its clients.
+///
+/// One factory lives for the whole server process and creates one pad per
+/// connected client, which is also the moment the kernel device is created.
+pub trait PadFactory: Send + Sync + std::fmt::Debug {
+    /// Creates one pad, ready to receive events.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PadError`] when no device can be created on this machine.
+    fn create(&self) -> PadResult<Box<dyn VirtualPad>>;
+}
+
+/// The fallback factory: every pad is a [`NullPad`].
+///
+/// Used when the platform has no real backend or the real one cannot create a
+/// device, so clients still connect and report their state.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NullFactory;
+
+impl PadFactory for NullFactory {
+    fn create(&self) -> PadResult<Box<dyn VirtualPad>> {
+        Ok(Box::new(NullPad))
+    }
+}
+
+/// The real pad backend of this platform, or [`None`] when it has none.
+#[must_use]
+pub fn platform_factory() -> Option<Arc<dyn PadFactory>> {
+    #[cfg(target_os = "linux")]
+    {
+        Some(Arc::new(uinput::UinputFactory))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
     }
 }
 
