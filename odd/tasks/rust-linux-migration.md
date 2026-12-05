@@ -104,3 +104,8 @@ a mensajes desconocidos o no-JSON.
 servidor. El manejador de `/ws` exige `ConnectInfo<SocketAddr>`, que `serve`
 siempre aporta; un router montado a mano sin él responde 500 en lugar de fingir
 un par desconocido.
+
+**L9 (frontera de slices, T4):** T4 se entregó en un commit propio, `1ebbf8d`,
+con 2600 líneas autoradas acumuladas en la rama. Rebasado el criterio: T5 en
+adelante van de una tarea por commit, y la entrega se publicará como PR por
+slices, no como una rama entera de golpe.
