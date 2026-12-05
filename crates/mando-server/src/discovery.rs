@@ -12,7 +12,7 @@ use std::future::Future;
 use std::net::Ipv4Addr;
 use std::pin::Pin;
 
-use tracing::debug;
+use tracing::{debug, warn};
 use zbus::Connection;
 use zbus::zvariant::OwnedObjectPath;
 
@@ -51,20 +51,35 @@ const FLAGS_NO_REVERSE: u32 = 16;
 /// `Avahi` server state meaning the daemon is up and publishing.
 const SERVER_RUNNING: i32 = 2;
 
-/// What gets published: the LAN address behind `mando.local` and the HTTP port.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What gets published: the LAN address behind `mando.local`, the HTTP port and
+/// the interface that carries them.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Announcement {
     /// LAN address the host name resolves to.
     pub address: Ipv4Addr,
     /// Port the service points at.
     pub port: u16,
+    /// Interface that owns [`Self::address`], or [`None`] when it is unknown and
+    /// the daemon may announce on every interface.
+    pub interface: Option<String>,
 }
 
 impl Announcement {
     /// Announces `address:port` under the names Mando always publishes.
     #[must_use]
     pub const fn new(address: Ipv4Addr, port: u16) -> Self {
-        Self { address, port }
+        Self {
+            address,
+            port,
+            interface: None,
+        }
+    }
+
+    /// Announces on `interface` only.
+    #[must_use]
+    pub fn with_interface(mut self, interface: Option<&str>) -> Self {
+        self.interface = interface.map(ToOwned::to_owned);
+        self
     }
 
     /// Service instance name, always [`INSTANCE`].
@@ -245,6 +260,34 @@ pub async fn probe() -> Result<(), Error> {
     call_entry_group(&connection, &group, "Free", &()).await
 }
 
+/// Which interface index the daemon should publish on.
+///
+/// `None` means "every interface", which is what an unusable lookup falls back
+/// to so publication still succeeds: a record on the wrong interface is noise,
+/// no record at all is a lost convenience.
+fn choose_interface(lookup: Option<i32>) -> Option<i32> {
+    lookup.filter(|index| *index >= 0)
+}
+
+/// Asks Avahi which index carries `name`, warning when it cannot say.
+///
+/// Avahi answers `No such device` for a name it does not know, which is the
+/// moment to fall back to every interface instead of failing the whole group.
+async fn resolve_interface(server: &ServerProxy<'_>, name: Option<&str>) -> i32 {
+    let Some(name) = name else {
+        return IF_UNSPEC;
+    };
+
+    let index = choose_interface(server.get_network_interface_index_by_name(name).await.ok());
+    if index.is_none() {
+        warn!(
+            interface = name,
+            "Avahi no conoce la interfaz; se publica mando.local en todas"
+        );
+    }
+    index.unwrap_or(IF_UNSPEC)
+}
+
 /// The real publisher: Avahi on the system bus.
 #[derive(Debug, Clone, Default)]
 pub struct Avahi {
@@ -298,6 +341,11 @@ async fn publish_with_avahi(
         return Err(Error::NotRunning);
     }
 
+    // Both records go on the interface that actually carries the address: the
+    // daemon would otherwise advertise the HTTP service on loopback and on every
+    // VPN interface too, which a phone can resolve by mistake.
+    let interface_index = resolve_interface(&server, announcement.interface.as_deref()).await;
+
     let group = server
         .entry_group_new()
         .await
@@ -315,7 +363,7 @@ async fn publish_with_avahi(
             &group,
             "AddAddress",
             &(
-                IF_UNSPEC,
+                interface_index,
                 PROTO_INET,
                 FLAGS_NO_REVERSE,
                 HOST_NAME,
@@ -329,7 +377,7 @@ async fn publish_with_avahi(
             &group,
             "AddService",
             &(
-                IF_UNSPEC,
+                interface_index,
                 PROTO_INET,
                 FLAGS_NONE,
                 INSTANCE,
@@ -417,4 +465,31 @@ trait Server {
 
     /// New, empty entry group waiting to be filled and committed.
     fn entry_group_new(&self) -> zbus::Result<OwnedObjectPath>;
+
+    /// Index the daemon knows the interface `name` by.
+    fn get_network_interface_index_by_name(&self, name: &str) -> zbus::Result<i32>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_known_interface_index_is_used_as_answered() {
+        // Red if the resolved index is discarded or mangled: the record would go
+        // back to every interface, which is the defect this task fixes.
+        assert_eq!(choose_interface(Some(1)), Some(1));
+        assert_eq!(choose_interface(Some(2)), Some(2));
+        assert_eq!(choose_interface(Some(0)), Some(0));
+    }
+
+    #[test]
+    fn an_unusable_lookup_degrades_to_every_interface() {
+        // Red if a failed lookup or a negative index is passed through: Avahi
+        // rejects the record and the whole group, so discovery would disappear
+        // instead of degrading. `No such device` is what Avahi answers for a name
+        // it does not know.
+        assert_eq!(choose_interface(None), None);
+        assert_eq!(choose_interface(Some(-1)), None);
+    }
 }

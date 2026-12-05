@@ -57,13 +57,14 @@ pub fn local_ip() -> String {
     pick_best_ip(&network_entries())
 }
 
-/// Picks the most likely LAN address out of `entries`.
+/// The interface [`pick_best_ip`] would pick, name included, or [`None`] when
+/// there is nothing to pick.
 ///
-/// Virtual, VPN and container interfaces are dropped first (unless that would
-/// leave nothing); then a wired or wireless interface wins, then a private
-/// address, then the first candidate.
+/// The name matters as much as the address: discovery announces `mando.local`
+/// on the interface that carries it, so it has to be the same winner the panel
+/// shows.
 #[must_use]
-pub fn pick_best_ip(entries: &[NetworkEntry]) -> String {
+pub fn pick_best_entry(entries: &[NetworkEntry]) -> Option<&NetworkEntry> {
     let real: Vec<&NetworkEntry> = entries
         .iter()
         .filter(|entry| !is_likely_virtual(&entry.name))
@@ -78,17 +79,26 @@ pub fn pick_best_ip(entries: &[NetworkEntry]) -> String {
         .iter()
         .find(|entry| is_wired_or_wireless(&entry.name))
     {
-        return entry.address.clone();
+        return Some(entry);
     }
     if let Some(entry) = candidates
         .iter()
         .find(|entry| is_private_ip(&entry.address))
     {
-        return entry.address.clone();
+        return Some(entry);
     }
-    candidates
-        .first()
-        .map_or_else(|| LOOPBACK.to_owned(), |entry| entry.address.clone())
+    candidates.first().copied()
+}
+
+/// Picks the most likely LAN address out of `entries`.
+///
+/// Virtual, VPN and container interfaces are dropped first (unless that would
+/// leave nothing); then a wired or wireless interface wins, then a private
+/// address, then the first candidate. The precedence lives in
+/// [`pick_best_entry`]; this is the address-only view of it.
+#[must_use]
+pub fn pick_best_ip(entries: &[NetworkEntry]) -> String {
+    pick_best_entry(entries).map_or_else(|| LOOPBACK.to_owned(), |entry| entry.address.clone())
 }
 
 /// Whether the interface name looks like a virtual, VPN or container one.
@@ -175,6 +185,43 @@ mod tests {
             name: name.to_owned(),
             address: address.to_owned(),
         }
+    }
+
+    #[test]
+    fn the_entry_pick_returns_nothing_without_interfaces() {
+        // Red if the entry variant invents an entry for an empty list: the
+        // loopback fallback is an address, not an interface, so there is nothing
+        // to announce on.
+        assert_eq!(pick_best_entry(&[]), None);
+    }
+
+    #[test]
+    fn the_entry_pick_agrees_with_the_address_pick() {
+        // Red if the two precedence ladders ever drift apart: the address the
+        // admin panel shows and the interface the record is announced on must
+        // belong to the same interface, or the phone gets a name pointing at an
+        // address the announced interface cannot serve.
+        let entries = [
+            entry("tailscale0", "10.0.0.2"),
+            entry("wg0", "10.8.0.2"),
+            entry("docker0", "172.17.0.1"),
+            entry("eno1", "192.168.1.42"),
+        ];
+        let address = pick_best_ip(&entries);
+        let winner = pick_best_entry(&entries).expect("a candidate");
+
+        assert_eq!(winner.address, address);
+        assert_eq!(winner.name, "eno1");
+    }
+
+    #[test]
+    fn the_winning_entry_keeps_its_interface_name() {
+        // Red if the picked entry loses its name (or reports another interface's
+        // address): announcing needs the name, not only the dotted quad.
+        let entries = [entry("br0", "203.0.113.7"), entry("wlp2s0", "192.168.1.42")];
+        let winner = pick_best_entry(&entries).expect("a candidate");
+        assert_eq!(winner.name, "wlp2s0");
+        assert_eq!(winner.address, "192.168.1.42");
     }
 
     #[test]

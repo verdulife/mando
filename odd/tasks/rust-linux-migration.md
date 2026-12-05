@@ -526,3 +526,98 @@ publicado por Avahi sobre el bus de sistema, sin abrir nunca el puerto mDNS.
   8 de estáticos y QR, 6 de descubrimiento, 3 de `health`, 7 de layouts, 6 de
   status, 7 de WebSocket), con `cargo fmt` y
   `cargo clippy --workspace --all-targets -- -D warnings` limpios.
+
+**L19 (verificación T6.1, 2026-12-05):** la publicación queda clavada a la
+interfaz que lleva la IP de LAN, en vez de anunciarse en todas. Extiende L18.
+
+- **`crates/mando-server/src/network.rs`:** `pick_best_entry(&[NetworkEntry]) ->
+  Option<&NetworkEntry>` contiene ahora toda la precedencia (descartes de
+  virtuales/VPN/contenedor, cableada/inalámbrica, privada, primera candidata) y
+  `pick_best_ip` pasa a ser un envoltorio de una línea sobre ella, así que los 13
+  tests de precedencia anteriores siguen sin tocarse. Tres tests nuevos:
+  `the_entry_pick_returns_nothing_without_interfaces` (lista vacía → `None`, la
+  dirección de loopback no es una interfaz), `the_entry_pick_agrees_with_the_address_pick`
+  (mismo ganador que `pick_best_ip` con `tailscale0`/`wg0`/`docker0`/`eno1`, y el
+  ganador es `eno1`) y `the_winning_entry_keeps_its_interface_name`
+  (`wlp2s0`, no solo el cuadro de la IP).
+- **`crates/mando-server/src/lib.rs`:** el nombre viaja junto a la IP.
+  `AppState` gana `local_interface: Option<&'static str>` con
+  `with_local_interface(...)` (para tests y supervisores que fijen la topología),
+  `SharedState` gana `local_interface: Option<String>` —fuera de `/api/status`,
+  cuya forma no cambia— y `build_shared` resuelve el par en una sola enumeración:
+  `(entry.address, entry.name)` cuando detecta, o lo fijado a mano. `announce()`
+  construye `Announcement::new(ip, puerto).with_interface(...)`.
+- **`crates/mando-server/src/discovery.rs`:** `Announcement` gana
+  `interface: Option<String>` y `with_interface(...)` (deja de ser `Copy`, sigue
+  siendo `Clone`); `resolve_interface` pregunta
+  `Server.GetNetworkInterfaceIndexByName(s nombre) -> i` y su resultado pasa por
+  la función pura `choose_interface`, que descarta índices negativos; ese
+  `interface_index` es el primer argumento de **`AddAddress` y `AddService`**,
+  ambos con `PROTO_INET`. Si el nombre es desconocido (Avahi responde
+  `No such device`) o el índice no sirve, `unwrap_or(IF_UNSPEC)` y **un** aviso en
+  español que nombra la interfaz: la publicación se degrada, no falla.
+- **Tests nuevos (6) y qué entorno los pone rojos:**
+  - `the_entry_pick_returns_nothing_without_interfaces`,
+    `the_entry_pick_agrees_with_the_address_pick`,
+    `the_winning_entry_keeps_its_interface_name` (network): rojos si la escalera
+    del `entry` se separa de la de la IP o si pierde el nombre; comprobado
+    quitando la preferencia cableada/inalámbrica de `pick_best_entry`
+    (MUTACIÓN G: `wired_and_wireless_names_win_over_the_rest` en rojo, `58
+    passed; 1 failed`).
+  - `the_announcement_carries_the_interface_that_holds_the_ip` (router): rojo si
+    el cableado pierde el nombre y el `Announcement` llega con `interface: None`;
+    MUTACIÓN D comprobada quitando `.with_interface(...)` (`7 passed; 1 failed`).
+    Además fija el conjunto exacto de claves de `/api/status`, para que el nombre
+    de la interfaz no se cuele en el payload.
+  - `the_resolved_interface_index_reaches_both_dbus_records` (nivel de fuente,
+    como el test de sockets de L18): afirma que el cuerpo de `AddAddress` y el de
+    `AddService` usan `interface_index` y no `IF_UNSPEC`, y que el respaldo sigue
+    siendo `unwrap_or(IF_UNSPEC)`. Caza dos regresiones: que cualquiera de los dos
+    registros vuelva a anunciarse en todas (lo que puso el servicio en `lo` y
+    `tailscale0` en el run de L18) y que el respaldo deje de degradar, porque
+    entonces un nombre desconocido haría que Avahi rechazara el grupo entero.
+    MUTACIÓN E comprobada devolviendo `IF_UNSPEC` solo en `AddService`
+    (`7 passed; 1 failed`).
+  - `a_known_interface_index_is_used_as_answered` y
+    `an_unusable_lookup_degrades_to_every_interface` (unitarios de `discovery`):
+    rojos si el índice resuelto se descarta o si un `-1`/`None` se propaga a
+    D-Bus; MUTACIÓN F comprobada quitando el filtro de índices negativos (`58
+    passed; 1 failed`).
+- **Verificación en vivo** (`./target/debug/mando serve --port 7399`, PID exacto
+  `1810320` para el `SIGTERM`):
+  - `avahi-browse -rt _http._tcp` con el servidor en marcha:
+    ```
+    +   eno1 IPv4 mando                                         Web Site             local
+    =   eno1 IPv4 mando                                         Web Site             local
+       hostname = [mando.local]
+       address = [192.168.1.123]
+       port = [7399]
+       txt = []
+    ```
+    Ninguna línea de `mando` en `lo` ni en `tailscale0` (antes salían las tres;
+    sólo queda el otro servicio de la LAN, `shelly1-...`, en `eno1`).
+  - `/api/status`:
+    `{"status":"ok","time":"2026-12-05T15:55:19.595Z","localIp":"192.168.1.123","port":7399,"mdns":"mando.local:7399","gamepadClient":false,"activeControllers":0,"version":"0.1.0","protocol":1}`
+    — misma forma y mismas nueve claves que en L18.
+  - `getent hosts mando.local` → `192.168.1.123   mando.local`.
+  - `ss -lunp | grep 5353` antes, durante y después: sólo `0.0.0.0:5353` y
+    `[::]:5353`, sin ninguna entrada de mando.
+  - `SIGTERM` al PID `1810320`: salida 0 y «parando el servidor». Después:
+    `avahi-browse -rt _http._tcp | grep -c mando` → 0, `getent hosts mando.local`
+    → rc 2, `avahi-resolve` agota el tiempo, y `ss -ltn | grep 7399` no muestra
+    ningún listener: el puerto queda libre.
+- **Respaldo verificado en vivo** (build temporal con el nombre forzado a
+  `interfaz-inexistente`, luego revertido): aviso
+  `WARN mando_server::discovery: Avahi no conoce la interfaz; se publica
+  mando.local en todas interface="interfaz-inexistente"`, la publicación **sí**
+  tiene éxito (`"mdns":"mando.local:7399"`, `getent hosts mando.local` →
+  192.168.1.123) y el registro vuelve a verse en `eno1`, `lo` y `tailscale0`, que
+  es exactamente `IF_UNSPEC`. Al parar, el registro desaparece igual.
+- **Verificación:** `cargo run -p xtask -- ci` verde con **122 tests** (2
+  `mando-app`, 18 `mando-core`, 4 `mando-input`, 59 unitarios de `mando-server`
+  —19 de red, 2 de `discovery`, el resto de sesión, reloj, layouts y estáticos sin
+  cambios—, 8 de estáticos y QR, 8 de descubrimiento, 3 de `health`, 7 de
+  layouts, 6 de status, 7 de WebSocket), con `cargo fmt` y
+  `cargo clippy --workspace --all-targets -- -D warnings` limpios. Los 115 tests
+  de L18 siguen pasando sin cambios: ningún test existente se debilitó ni se
+  borró, y sólo se añadieron los 7 nuevos que describen la conducta nueva.

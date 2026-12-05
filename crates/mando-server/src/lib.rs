@@ -49,6 +49,10 @@ pub struct AppState {
     /// LAN address the panel hands to phones, or [`None`] to detect it at
     /// startup.
     pub local_ip: Option<&'static str>,
+    /// Interface that owns [`Self::local_ip`], or [`None`] to detect it at
+    /// startup. Discovery announces on it so the record does not also appear on
+    /// loopback and on every VPN interface.
+    pub local_interface: Option<&'static str>,
     /// Whether a virtual pad backend exists yet (task T7).
     pub pad_backend_available: bool,
 }
@@ -62,6 +66,7 @@ impl AppState {
             port,
             default_layout: DEFAULT_LAYOUT,
             local_ip: None,
+            local_interface: None,
             pad_backend_available: false,
         }
     }
@@ -78,6 +83,14 @@ impl AppState {
     #[must_use]
     pub const fn with_local_ip(mut self, local_ip: &'static str) -> Self {
         self.local_ip = Some(local_ip);
+        self
+    }
+
+    /// Fixes the interface that owns the pinned LAN address, for a test or a
+    /// supervisor that knows the topology.
+    #[must_use]
+    pub const fn with_local_interface(mut self, local_interface: &'static str) -> Self {
+        self.local_interface = Some(local_interface);
         self
     }
 
@@ -100,6 +113,9 @@ pub struct SharedState {
     pub default_layout: String,
     /// LAN address the admin panel shows and encodes in the primary QR code.
     pub local_ip: String,
+    /// Interface that owns [`Self::local_ip`], when it is known. Never part of
+    /// `/api/status`: it exists for discovery.
+    pub local_interface: Option<String>,
     /// Whether a virtual pad backend is available. Task T7 flips it on; until
     /// then `/api/status` reports no pads.
     pub pad_backend_available: bool,
@@ -195,15 +211,26 @@ pub async fn router_with_discovery(
     (build_router(&shared), shared, publication)
 }
 
-/// Shared state with the LAN address chosen once at startup.
+/// Shared state with the LAN address, and the interface that carries it, chosen
+/// once at startup.
 fn build_shared(app: AppState) -> Shared {
+    let (local_ip, local_interface) = match app.local_ip {
+        Some(local_ip) => (
+            local_ip.to_owned(),
+            app.local_interface.map(ToOwned::to_owned),
+        ),
+        None => network::pick_best_entry(&network::network_entries()).map_or_else(
+            || (network::LOOPBACK.to_owned(), None),
+            |entry| (entry.address.clone(), Some(entry.name.clone())),
+        ),
+    };
+
     Arc::new(Mutex::new(SharedState {
         version: app.version,
         port: app.port,
         default_layout: app.default_layout.to_owned(),
-        local_ip: app
-            .local_ip
-            .map_or_else(network::local_ip, std::string::ToString::to_string),
+        local_ip,
+        local_interface,
         pad_backend_available: app.pad_backend_available,
         mdns: None,
         sessions: SessionManager::new(),
@@ -228,16 +255,20 @@ fn build_router(shared: &Shared) -> Router {
 
 /// Publishes the announcement and records the endpoint the panel will show.
 async fn announce(shared: &Shared, publisher: &dyn Publisher) -> Option<Publication> {
-    let (local_ip, port) = {
+    let (local_ip, local_interface, port) = {
         let state = lock(shared);
-        (state.local_ip.clone(), state.port)
+        (
+            state.local_ip.clone(),
+            state.local_interface.clone(),
+            state.port,
+        )
     };
     let Ok(address) = local_ip.parse::<Ipv4Addr>() else {
         warn!(ip = %local_ip, "dirección de LAN desconocida: mando.local no se publica");
         return None;
     };
 
-    let announcement = Announcement::new(address, port);
+    let announcement = Announcement::new(address, port).with_interface(local_interface.as_deref());
     match discovery::publish(publisher, &announcement).await {
         Ok(publication) => {
             let endpoint = announcement.endpoint();

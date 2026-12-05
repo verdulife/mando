@@ -3,6 +3,8 @@
 //!
 //! Every test below states the environment that turns it red.
 
+use std::net::Ipv4Addr;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use axum::body::Body;
@@ -35,6 +37,34 @@ impl Publisher for Fake {
                 Outcome::Failed => Err(Error::NotRunning),
             }
         })
+    }
+}
+
+/// A publisher that records what it was asked to announce.
+#[derive(Default)]
+struct Recorder {
+    announced: Mutex<Option<Announcement>>,
+}
+
+impl Publisher for Recorder {
+    fn publish<'a>(&'a self, announcement: &'a Announcement) -> Reply<'a> {
+        let recorded = announcement.clone();
+        Box::pin(async move {
+            self.announced
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .replace(recorded);
+            Ok(Publication::nothing())
+        })
+    }
+}
+
+impl Recorder {
+    fn announced(&self) -> Option<Announcement> {
+        self.announced
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -86,6 +116,63 @@ async fn a_published_announcement_reaches_api_status() {
 
     assert_eq!(json["mdns"], "mando.local:7355");
     assert_eq!(json["localIp"], "192.168.1.42");
+}
+
+#[tokio::test]
+async fn the_announcement_carries_the_interface_that_holds_the_ip() {
+    // Red if the wiring drops the interface name, leaving `interface: None`: the
+    // publisher would then announce on every interface, which is what put the
+    // record on `lo` and `tailscale0` in the T6 live run.
+    let recorder = Recorder::default();
+    let app = AppState::new("9.9.9", 7355)
+        .with_local_ip("192.168.1.42")
+        .with_local_interface("eno1");
+    let (router, _shared, _publication) = router_with_discovery(app, &recorder).await;
+
+    let announced = recorder.announced().expect("the router publishes once");
+    assert_eq!(announced.interface.as_deref(), Some("eno1"));
+    assert_eq!(
+        announced.address,
+        "192.168.1.42".parse::<Ipv4Addr>().unwrap()
+    );
+    assert_eq!(announced.endpoint(), "mando.local:7355");
+
+    // The interface never reaches the payload: `/api/status` keeps its shape.
+    let response = router
+        .oneshot(
+            Request::builder()
+                .uri("/api/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body = axum::body::to_bytes(response.into_body(), MAX_BODY)
+        .await
+        .unwrap();
+    let json: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["mdns"], "mando.local:7355");
+    let mut keys: Vec<&str> = json
+        .as_object()
+        .expect("a status object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "activeControllers",
+            "gamepadClient",
+            "localIp",
+            "mdns",
+            "port",
+            "protocol",
+            "status",
+            "time",
+            "version",
+        ],
+    );
 }
 
 #[tokio::test]
@@ -189,4 +276,46 @@ fn discovery_never_opens_a_listening_socket() {
             "mando-server must not depend on `{forbidden}`",
         );
     }
+}
+
+#[test]
+fn the_resolved_interface_index_reaches_both_dbus_records() {
+    // Source-level, like the socket check above. The property is "both records
+    // name the interface the LAN address lives on", which no assertion can
+    // observe without a daemon. It catches two regressions: either call going
+    // back to `IF_UNSPEC` (that is what advertised the service on `lo` and
+    // `tailscale0` in the T6 live run), and the fallback ceasing to be
+    // `IF_UNSPEC` (an unknown interface name would then make Avahi reject the
+    // group, and discovery would vanish instead of degrading to every
+    // interface).
+    const SOURCE: &str = include_str!("../src/discovery.rs");
+
+    let add_address = slice_between(SOURCE, "\"AddAddress\"", "\"AddService\"");
+    let add_service = slice_between(SOURCE, "\"AddService\"", "\"Commit\"");
+    for (record, body) in [("AddAddress", add_address), ("AddService", add_service)] {
+        assert!(
+            body.contains("interface_index"),
+            "{record} must publish on the interface resolved from the LAN address",
+        );
+        assert!(
+            !body.contains("IF_UNSPEC"),
+            "{record} must not fall back to every interface when the lookup worked",
+        );
+    }
+
+    assert!(
+        SOURCE.contains("unwrap_or(IF_UNSPEC)"),
+        "a failed interface lookup must degrade to every interface, not to an error",
+    );
+}
+
+/// Text between the first `start` and the next `end`.
+fn slice_between<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
+    source
+        .split(start)
+        .nth(1)
+        .unwrap_or_default()
+        .split(end)
+        .next()
+        .unwrap_or_default()
 }
