@@ -5,6 +5,7 @@
 
 pub mod assets;
 pub mod clock;
+pub mod discovery;
 pub mod layouts;
 pub mod network;
 pub mod session;
@@ -20,12 +21,13 @@ use futures_util::{SinkExt, StreamExt};
 use mando_core::{ServerMessage, parse_client_message};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
+use crate::discovery::{Announcement, Publication, Publisher};
 use crate::layouts::LayoutSummary;
 use crate::session::{ClientSummary, Session, SessionManager};
 
@@ -101,6 +103,9 @@ pub struct SharedState {
     /// Whether a virtual pad backend is available. Task T7 flips it on; until
     /// then `/api/status` reports no pads.
     pub pad_backend_available: bool,
+    /// `host:port` of the published `mando.local`, or [`None`] when discovery is
+    /// not available.
+    pub mdns: Option<String>,
     /// Every connected client.
     pub sessions: SessionManager,
 }
@@ -137,7 +142,8 @@ pub struct Status {
     pub local_ip: String,
     /// Port in use.
     pub port: u16,
-    /// mDNS name once Avahi publication lands (task T6); always `null` for now.
+    /// mDNS name once Avahi publication succeeded (task T6), or `null` when
+    /// discovery is unavailable: the IP and the QR code keep working.
     pub mdns: Option<String>,
     /// Whether a virtual pad backend is available.
     pub gamepad_client: bool,
@@ -159,6 +165,10 @@ struct SettingsPatch {
 }
 
 /// Builds the application router with fresh state.
+///
+/// This constructor never publishes `mando.local`: it is the IP-and-QR-only
+/// path used by tests and by embedders that build the router by hand.
+/// [`router_with_discovery`] is the full one.
 pub fn router(app: AppState) -> Router {
     router_with_state(app).0
 }
@@ -166,7 +176,28 @@ pub fn router(app: AppState) -> Router {
 /// Builds the router and returns the shared state beside it, so a test or a
 /// supervisor can inspect sessions through the same handle the router uses.
 pub fn router_with_state(app: AppState) -> (Router, Shared) {
-    let shared: Shared = Arc::new(Mutex::new(SharedState {
+    let shared = build_shared(app);
+    (build_router(&shared), shared)
+}
+
+/// Builds the router and publishes `mando.local` through `publisher`.
+///
+/// The returned publication keeps the record alive: hold it while the server
+/// runs and [`Publication::release`] it to withdraw the name. A publisher
+/// failure is not an error — `/api/status` reports `mdns: null` and the server
+/// serves the IP and the QR code as usual.
+pub async fn router_with_discovery(
+    app: AppState,
+    publisher: &dyn Publisher,
+) -> (Router, Shared, Option<Publication>) {
+    let shared = build_shared(app);
+    let publication = announce(&shared, publisher).await;
+    (build_router(&shared), shared, publication)
+}
+
+/// Shared state with the LAN address chosen once at startup.
+fn build_shared(app: AppState) -> Shared {
+    Arc::new(Mutex::new(SharedState {
         version: app.version,
         port: app.port,
         default_layout: app.default_layout.to_owned(),
@@ -174,10 +205,13 @@ pub fn router_with_state(app: AppState) -> (Router, Shared) {
             .local_ip
             .map_or_else(network::local_ip, std::string::ToString::to_string),
         pad_backend_available: app.pad_backend_available,
+        mdns: None,
         sessions: SessionManager::new(),
-    }));
+    }))
+}
 
-    let router = Router::new()
+fn build_router(shared: &Shared) -> Router {
+    Router::new()
         .route("/health", get(health))
         .route("/api/status", get(status))
         .route("/api/clients", get(list_clients))
@@ -189,9 +223,33 @@ pub fn router_with_state(app: AppState) -> (Router, Shared) {
         .route("/", get(index))
         .route("/admin", get(admin))
         .route("/{*path}", get(static_asset))
-        .with_state(Arc::clone(&shared));
+        .with_state(Arc::clone(shared))
+}
 
-    (router, shared)
+/// Publishes the announcement and records the endpoint the panel will show.
+async fn announce(shared: &Shared, publisher: &dyn Publisher) -> Option<Publication> {
+    let (local_ip, port) = {
+        let state = lock(shared);
+        (state.local_ip.clone(), state.port)
+    };
+    let Ok(address) = local_ip.parse::<Ipv4Addr>() else {
+        warn!(ip = %local_ip, "dirección de LAN desconocida: mando.local no se publica");
+        return None;
+    };
+
+    let announcement = Announcement::new(address, port);
+    match discovery::publish(publisher, &announcement).await {
+        Ok(publication) => {
+            let endpoint = announcement.endpoint();
+            lock(shared).mdns = Some(endpoint.clone());
+            info!(%endpoint, "mando.local publicado");
+            Some(publication)
+        }
+        Err(error) => {
+            warn!(%error, "sin descubrimiento: sigue la IP y el código QR");
+            None
+        }
+    }
 }
 
 fn lock(shared: &Shared) -> MutexGuard<'_, SharedState> {
@@ -219,7 +277,7 @@ async fn status(State(shared): State<Shared>) -> Json<Status> {
         time: clock::iso8601_utc(SystemTime::now()),
         local_ip: state.local_ip.clone(),
         port: state.port,
-        mdns: None,
+        mdns: state.mdns.clone(),
         gamepad_client: pad_backend_available,
         // No pad exists before the `uinput` backend lands in T7.
         active_controllers: if pad_backend_available {
@@ -465,13 +523,59 @@ fn handle_client_text(shared: &Shared, player_id: u8, text: &str) {
 ///
 /// Returns the bind or accept error from the underlying listener.
 pub async fn serve(state: AppState, addr: SocketAddr) -> std::io::Result<()> {
-    let router = router(state);
+    serve_with_discovery(state, addr, &discovery::Avahi::new()).await
+}
+
+/// Binds `addr`, publishes `mando.local` through `publisher` and serves until
+/// the process is asked to stop.
+///
+/// # Errors
+///
+/// Returns the bind or accept error from the underlying listener. A discovery
+/// failure is not an error: the server runs with the IP and QR path alone.
+pub async fn serve_with_discovery(
+    state: AppState,
+    addr: SocketAddr,
+    publisher: &dyn Publisher,
+) -> std::io::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let local = listener.local_addr()?;
+    let (router, _shared, publication) = router_with_discovery(state, publisher).await;
     info!(%local, "servidor escuchando");
     axum::serve(
         listener,
         router.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .await
+    .with_graceful_shutdown(shutdown_signal())
+    .await?;
+
+    if let Some(publication) = publication {
+        if let Err(error) = publication.release().await {
+            warn!(%error, "no se pudo retirar mando.local del bus");
+        }
+    }
+    Ok(())
+}
+
+/// Resolves when the process is asked to stop, so the published name can be
+/// withdrawn instead of lingering as a stale record.
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    let terminate = async {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut handle) => {
+                handle.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = terminate => {}
+        _ = tokio::signal::ctrl_c() => {}
+    }
+    info!("parando el servidor");
 }

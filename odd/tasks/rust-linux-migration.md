@@ -48,7 +48,7 @@ compartidas, que es lo que hace válida esta afirmación.
 | T3 | Verificación reproducible: `cargo xtask ci` (fmt + clippy `-D warnings` + tests) y `mando doctor` | S1 | inline | pendiente |
 | T4 | WebSocket real: sesiones, `playerId` reciclados, `hello`/`settings`, paridad con la webapp actual | S1 | inline | ✔ L7 |
 | T5 | Estáticos embebidos (`rust-embed`) + panel admin + QR, sin bundler | S1 | inline | ✔ L11 |
-| T6 | Descubrimiento: IP + QR primario, `mando.local` vía Avahi por D-Bus, sin abrir 5353 | S4 | inline | pendiente |
+| T6 | Descubrimiento: IP + QR primario, `mando.local` vía Avahi por D-Bus, sin abrir 5353 | S4 | inline | ✔ L18 |
 | T7 | Backend `uinput`: identidad Xbox 360, actor por dispositivo, gatillos analógicos | S2 | inline | pendiente |
 | T8 | Vibración: force-feedback del kernel → mensaje al móvil | S2 | inline | pendiente |
 | T9 | `mando doctor --fix-udev` completo (regla udev, módulo, prueba funcional con mando de prueba) | S3, S7 | inline | pendiente |
@@ -424,3 +424,105 @@ es decir el proveedor no pudo verificar la ubicación citada y, con causalidad
 desconocida, escaló en lugar de exigir una corrección. La lección se queda: un
 marcador de subcadena necesita un caso que sea prefijo legítimo, no basta con un
 caso parecido.
+
+**L18 (verificación T6, 2026-12-05):** descubrimiento entregado: `mando.local`
+publicado por Avahi sobre el bus de sistema, sin abrir nunca el puerto mDNS.
+
+- **Llamadas Avahi** (`org.freedesktop.Avahi`, bus de sistema; `zbus` 5.13.2 con
+  `default-features = false, features = ["tokio"]`, declarado en
+  `[workspace.dependencies]` y usado con `.workspace = true`; es Rust puro y
+  respeta `rust-version = 1.85`, que es lo que descarta 6.6.0):
+  `Server.GetState` (sólo vale `2`, `AVAHI_SERVER_RUNNING`),
+  `Server.EntryGroupNew`, y sobre el grupo `AddAddress(-1, 0, 16, "mando.local",
+  <IP de LAN>)`, `AddService(-1, 0, 0, "mando", "_http._tcp", "", "mando.local",
+  <puerto>, aay vacío)` y `Commit`; al parar, `Free`. El grupo se crea una vez y
+  vive mientras el proceso sirve; `SIGINT`/`SIGTERM` paran el servidor con
+  `with_graceful_shutdown` y liberan el grupo explícitamente, y aun sin eso el
+  cierre de la conexión D-Bus lo libera.
+- **Hallazgo del run real (defecto encontrado y corregido):** con `flags = 0` en
+  `AddAddress`, Avahi responde `org.freedesktop.Avahi.CollisionError: Local name
+  collision`, porque también intenta reclamar el registro inverso (PTR) de la IP
+  y ese PTR ya apunta al nombre real del equipo. Se publica el registro de
+  dirección con `AVAHI_PUBLISH_NO_REVERSE` (16); el servicio sigue con flags 0.
+  Sin eso la publicación falla siempre que la IP de LAN sea del propio equipo,
+  que es el único caso real. El aviso de fallo incluye ahora el paso que falló
+  (`AddAddress`, `AddService`, `Commit`, `GetState`, `EntryGroupNew`, `Server`),
+  que es lo que permitió localizarlo.
+- **Verificación en vivo** (`./target/debug/mando serve --port 7399`):
+  - `/api/status`:
+    `{"status":"ok","time":"2026-12-05T15:28:50.670Z","localIp":"192.168.1.123","port":7399,"mdns":"mando.local:7399","gamepadClient":false,"activeControllers":0,"version":"0.1.0","protocol":1}`.
+  - `avahi-browse -rt _http._tcp` (está instalado): `mando` en `eno1`,
+    `tailscale0` y `lo`, con `hostname = [mando.local]`,
+    `address = [192.168.1.123]`, `port = [7399]`, `txt = []`. La dirección es la
+    IP de LAN, no 127.0.0.1.
+  - `getent hosts mando.local` → `192.168.1.123   mando.local` (nss-mdns está en
+    esta máquina); `avahi-resolve -n mando.local` → `mando.local	192.168.1.123`;
+    `getent ahostsv4 mando.local` → STREAM/DGRAM/RAW con la misma dirección.
+  - `ss -lunp | grep 5353` antes, durante y después: sólo `0.0.0.0:5353` y
+    `[::]:5353`, sin ninguna entrada de mando. `-p` no puede nombrar sockets de
+    otro usuario sin root, así que la propiedad se apoya en que son exactamente
+    las mismas dos entradas antes y después, y en que `org.freedesktop.Avahi` lo
+    sirve `avahi-daemon` (pid 716, `busctl --system list`), que sigue activo.
+  - Tras `SIGTERM` (código de salida 0, log «parando el servidor»):
+    `avahi-browse -rt _http._tcp | grep -c mando` → 0, `getent hosts mando.local`
+    → rc 2, `avahi-resolve` agota el tiempo. El registro desaparece.
+  - `mando doctor` con Avahi: `[OK  ] descubrimiento: Avahi activo: mando.local
+    disponible además de la IP`; con
+    `DBUS_SYSTEM_BUS_ADDRESS=unix:path=/nonexistent/does-not-exist`:
+    `[WARN] descubrimiento: sin Avahi (no hay bus de sistema: I/O error: No such
+    file or directory (os error 2)): conecta con la IP o el código QR (mando.local
+    no resolverá)`, y sigue saliendo con 0. El `serve` con esa misma variable
+    responde `"mdns":null` y sigue sirviendo.
+- **Caminos de fallo, todos no fatales** (aviso en español, `mdns: null`, el
+  servidor sigue sirviendo): sin bus de sistema (`Error::SystemBus`), Avahi
+  ausente o no listo (`Error::Avahi`/`Error::NotRunning`), permiso denegado o
+  nombre rechazado (`Error::Avahi` con el paso), IP de LAN de loopback
+  (`Error::Loopback`: no se publica nada, porque `mando.local` apuntaría al
+  propio móvil) y `local_ip` no parseable. La IP y el QR no dependen de nada de
+  esto.
+- **Tests nuevos (8; cada uno declara en su comentario el entorno que lo pone
+  rojo)**: 6 en `crates/mando-server/tests/discovery.rs` y 2 en
+  `crates/mando-app/src/doctor.rs`.
+  - `an_announcement_formats_the_hostname_and_the_endpoint_for_any_port`: rojo si
+    el endpoint pierde el puerto (mutación comprobada: `endpoint()` sin puerto →
+    fallan éste y el de éxito del router, `4 passed; 2 failed`) o si el nombre
+    deriva a `mando.localhost`.
+  - `a_published_announcement_reaches_api_status`: rojo si el router ignora al
+    publisher o el endpoint no lleva el puerto del estado.
+  - `a_failed_publication_leaves_mdns_null_and_the_server_answering`: rojo si un
+    fallo de descubrimiento deja de ser no fatal o si `mdns` se rellena igual
+    (mutación comprobada rellenando `mdns` sin publicar: `5 passed; 1 failed`).
+  - `loopback_is_never_published`: rojo si desaparece el guard de loopback.
+  - `an_unreachable_bus_fails_fast_instead_of_hanging`: publisher real contra
+    `unix:path=/nonexistent/does-not-exist` envuelto en un `timeout` de 5 s; rojo
+    en una máquina donde el cliente D-Bus reintente, bloquee o entre en pánico en
+    vez de devolver el error de conexión (tarda 0,02 s y devuelve `SystemBus`).
+    Usa `Avahi::at(...)` en vez de la variable de entorno porque en edición 2024
+    `set_var` es `unsafe` y el workspace lo prohíbe; es el mismo camino
+    (`Builder::address`) y el de la variable se comprobó en vivo.
+  - `discovery_never_opens_a_listening_socket`: comprobación a nivel de fuente y
+    lo dice; rojo si alguien reintroduce un responder propio. `discovery.rs` no
+    contiene `UdpSocket`, `TcpListener`, `TcpStream`, `SocketAddr`, `.bind(`,
+    `join_multicast` ni el número del puerto mDNS, y el manifiesto no depende de
+    ninguna librería mDNS, `socket2` ni `async-io`. Incluye que la llamada
+    `AddAddress` lleve `FLAGS_NO_REVERSE` (mutación comprobada: quitarlo pone el
+    test rojo con «AddAddress must publish without a reverse record»).
+  - `a_reachable_discovery_daemon_is_reported_as_ok` y
+    `a_missing_discovery_daemon_is_only_a_warning` (mando-app): rojos si el
+    resultado de la sonda deja de ser `OK`/`WARN`, o si el detalle deja de
+    apuntar a la IP y al QR. La sonda se inyecta, así que corren con o sin Avahi.
+- **`/api/status`**: `mdns` es `Some("mando.local:<puerto>")` sólo si la
+  publicación tuvo éxito; `router()`/`router_with_state()` no publican (tests y
+  quien monta el router a mano) y siguen dando `null`, que es lo que fija el test
+  de PRESERVE de `tests/status.rs` (comentario actualizado). `/health` no cambia.
+- **Detalle de implementación:** `AddService` tiene nueve argumentos y una
+  función generada de ese tamaño choca con `clippy::too_many_arguments`, así que
+  las llamadas al grupo se escriben a mano con `Connection::call_method`, sin
+  `#[allow]` ni lint relajado. Se publica en todas las interfaces (`IF_UNSPEC`),
+  así que `avahi-browse` lo ve también en `tailscale0` y `lo`, con la IP de LAN en
+  los tres.
+- **Verificación:** `cargo run -p xtask -- ci` verde con **115 tests** (2
+  `mando-app`, 18 `mando-core`, 4 `mando-input`, 54 unitarios de `mando-server`,
+  8 de estáticos y QR, 6 de descubrimiento, 3 de `health`, 7 de layouts, 6 de
+  status, 7 de WebSocket), con `cargo fmt` y
+  `cargo clippy --workspace --all-targets -- -D warnings` limpios.

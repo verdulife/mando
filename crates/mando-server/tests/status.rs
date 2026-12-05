@@ -67,7 +67,10 @@ async fn status_carries_every_field_the_panel_reads() {
     assert_eq!(json["port"], 7355);
     assert_eq!(json["version"], "9.9.9");
     assert_eq!(json["protocol"], 1);
-    assert!(json["mdns"].is_null(), "mDNS arrives with task T6");
+    // `router` is the IP-and-QR-only path: it never publishes, so the panel gets
+    // no name to offer. `/api/status` reports the name only when a publisher
+    // succeeded, which `tests/discovery.rs` drives through the same handler.
+    assert!(json["mdns"].is_null(), "no publisher, no mDNS name");
     assert_eq!(json["gamepadClient"], false, "no pad backend before T7");
     assert_eq!(json["activeControllers"], 0);
 }

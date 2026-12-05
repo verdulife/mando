@@ -6,6 +6,10 @@
 use anyhow::{Result, bail};
 use std::net::TcpListener;
 use std::path::Path;
+use std::time::Duration;
+
+/// How long `doctor` waits for the discovery daemon before calling it missing.
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Result of a single check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,19 +127,46 @@ fn check_device_writable() -> Check {
 }
 
 fn check_mdns() -> Check {
-    if Path::new("/run/avahi-daemon/socket").exists() {
-        Check {
+    discovery_check(probe_discovery())
+}
+
+/// Turns the discovery probe into the check the installer prints.
+///
+/// Discovery is never blocking: without it the IP address and the QR code still
+/// reach the phone from the admin panel.
+fn discovery_check(result: Result<(), String>) -> Check {
+    match result {
+        Ok(()) => Check {
             name: "descubrimiento",
             outcome: Outcome::Ok,
             detail: "Avahi activo: mando.local disponible además de la IP".into(),
-        }
-    } else {
-        Check {
+        },
+        Err(reason) => Check {
             name: "descubrimiento",
             outcome: Outcome::Warn,
-            detail: "sin Avahi: conecta con la IP o el código QR (mando.local no resolverá)".into(),
-        }
+            detail: format!(
+                "sin Avahi ({reason}): conecta con la IP o el código QR (mando.local no resolverá)"
+            ),
+        },
     }
+}
+
+/// Asks Avahi through the system bus, with a deadline so `doctor` never hangs.
+fn probe_discovery() -> Result<(), String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("no se pudo preparar la comprobación de Avahi: {error}"))?;
+    runtime.block_on(async {
+        match tokio::time::timeout(DISCOVERY_TIMEOUT, mando_server::discovery::probe()).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(error.to_string()),
+            Err(_) => Err(format!(
+                "Avahi no respondió en {} segundos",
+                DISCOVERY_TIMEOUT.as_secs()
+            )),
+        }
+    })
 }
 
 fn check_port(port: u16) -> Check {
@@ -150,5 +181,38 @@ fn check_port(port: u16) -> Check {
             outcome: Outcome::Warn,
             detail: format!("{port} no disponible ({error}); ¿hay otra instancia en marcha?"),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reachable_discovery_daemon_is_reported_as_ok() {
+        // Red if the working case is reported as anything but OK, which is what
+        // the user sees when `mando.local` actually resolves.
+        let check = discovery_check(Ok(()));
+        assert_eq!(check.name, "descubrimiento");
+        assert_eq!(check.outcome, Outcome::Ok);
+        assert!(check.detail.contains("mando.local"), "{}", check.detail);
+    }
+
+    #[test]
+    fn a_missing_discovery_daemon_is_only_a_warning() {
+        // Red if discovery becomes blocking (Outcome::Fail makes `doctor` exit
+        // non-zero and the installer abort) or if the detail stops pointing at
+        // the primary path. The probe result is injected, so this runs on any
+        // machine, with or without Avahi.
+        let check = discovery_check(Err("no hay bus de sistema".to_owned()));
+        assert_eq!(check.name, "descubrimiento");
+        assert_eq!(check.outcome, Outcome::Warn);
+        assert!(
+            check.detail.contains("no hay bus de sistema"),
+            "{}",
+            check.detail
+        );
+        assert!(check.detail.contains("IP"), "{}", check.detail);
+        assert!(check.detail.contains("QR"), "{}", check.detail);
     }
 }
