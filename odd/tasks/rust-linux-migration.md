@@ -951,3 +951,29 @@ por casualidad; eso es exactamente lo que esta tarea deja de necesitar.
   instalador, que es T11: ahí debe ejecutarse después de aplicar la regla para
   que el gate del instalador compruebe la creación real del dispositivo. Tampoco
   se tocó `web/`, los layouts, `build.rs`, `discovery.rs` ni `uinput.rs`.
+
+**L23 (verificación independiente de T9, 2026-12-05):** veredicto favorable, sin
+bloqueantes. Comprobado de forma independiente: `mando doctor` sigue diciendo lo
+mismo (mismos cinco textos, mismo código de salida, `probe_device` es el mismo
+`OpenOptions`), ningún test puede escalar privilegios ni escribir en `/etc`, y
+`--dry-run` no puede alcanzar el ejecutor **por la ruta del código**, no por el
+nombre del test. 154 tests verdes con `CARGO_NET_OFFLINE=true`.
+
+Avisos que quedan como T9.1, decididos ahora y no arreglados a medias:
+
+- **A1 (real, afecta al instalador):** tras `udevadm trigger` se sondea
+  inmediatamente, y `trigger` solo encola eventos: una instalación correcta puede
+  reportarse como `falló…/sigue sin ser escribible` con código 1. T11 no puede
+  colgar su puerta de esto. Arreglo: `udevadm settle` acotado o reintento del
+  sondeo con espera, con el sondeo y el reloj inyectables para poder probarlo.
+- **A2 (mensaje):** `uaccess` solo da ACL al usuario de la sesión logind activa,
+  así que en un equipo sin sesión gráfica el arreglo nunca funciona y el consejo
+  («cierra la sesión o reinicia») es falso. Hay que nombrar el caso.
+- **A3 (alcance):** `device_writable` implica «nada que hacer», así que en una
+  máquina como esta —donde ya es escribible por otra vía— nunca se instala el
+  fichero de `modules-load.d` y la persistencia tras reiniciar queda al azar. La
+  detección de envoltorios también es solo por `PATH`. El instalador de T11 debe
+  instalar siempre ambos ficheros, sin depender del estado actual.
+- **Alcance aceptado:** la «prueba funcional con mando de prueba» de la fila T9
+  no se implementa en `doctor`; se queda en el instalador (T11), que es donde
+  ADR 0004 la sitúa. La parte `--fix-udev` de T9 sí está hecha.
