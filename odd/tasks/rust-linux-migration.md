@@ -827,3 +827,127 @@ Consecuencia práctica para los próximos slices: mientras el `start` siga
 fallando, ningún candidato obtendrá veredicto. Antes de escribir más código hay
 que probar un `start` con 2 lentes en un candidato nuevo; si también falla, la
 vía es desactivar RDD para el clon, no seguir acumulando actas sin firma.
+
+**L22 (verificación T9, 2026-12-05):** regla udev y `mando doctor --fix-udev`
+entregados. Es la spec S3 (el instalador lo hace todo, sin configuración
+técnica) sobre S7 (el mismo `install.sh` sirve en cualquier distro): sin esta
+regla, en una instalación limpia `/dev/uinput` es `root:root 0600`, no se crea
+ningún mando virtual y la app no funciona. En esta máquina el nodo es
+`crw-rw----+ root:input` y el usuario está en `input`, así que todo funcionaba
+por casualidad; eso es exactamente lo que esta tarea deja de necesitar.
+
+- **Archivos nuevos, y única fuente de verdad.** `packaging/` (raíz del repo) es
+  lo que empaquetará también T11, y el binario embebe los mismos bytes con
+  `include_str!("../../../packaging/…")`: no hay una segunda copia del contenido
+  en el árbol Rust. `60-mando-uinput.rules` (sha256
+  `ef64a634c3f04e8dbc32efd3113d23d53b4ed064ad9cb02faa46a96a4c6fd84b`) es un
+  comentario y las tres directivas exactas, sin `GROUP=` y sin `MODE=`:
+
+  ```
+  # TAG+="uaccess" is deliberate: logind grants the ACL to the user of the
+  # active session, so nobody has to be added anywhere and daily use needs no
+  # root at all. OPTIONS+="static_node=uinput" creates the node even before the
+  # module has been autoloaded.
+  KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"
+  ```
+
+  `mando-uinput.conf` (sha256
+  `a771c9695d7283f7771adc00b680bd27391e6ac00e9fd026f4796067ee9a87eb`) contiene
+  una sola línea, `uinput`.
+- **Forma del plan** (`crates/mando-app/src/udev.rs`), función pura sobre un
+  `State { device_writable, files{rules,module}, wrappers{pkexec,sudo} }`.
+  Escribible → `Plan::NothingToDo`. Si no, tres pasos como máximo: `tee` de la
+  regla a `/etc/udev/rules.d/60-mando-uinput.rules`, `tee` del módulo a
+  `/etc/modules-load.d/mando-uinput.conf`, y un tercer paso con las dos
+  invocaciones `udevadm control --reload-rules` y `udevadm trigger
+  --name-match=uinput`. Un archivo cuyo contenido ya coincide no genera paso, y
+  el paso de recarga **siempre** se emite (los archivos pueden estar bien y la
+  ACL sin aplicar todavía). El envoltorio de privilegios se elige ahí mismo:
+  `pkexec` si existe, `sudo` si no, y `FixError::NoEscalation` si no hay
+  ninguno, en vez de fingir una escritura sin privilegios. El contenido viaja
+  por la entrada estándar de `tee`, así que no hay archivo temporal ni `sh -c`
+  con rutas entrecomilladas a mano.
+- **Ejecución separada de la decisión.** `apply(&plan, dry_run, &executor)` es
+  genérico sobre el trait `Executor`; el único ejecutor real es
+  `SystemExecutor`, que es el único sitio del árbol que hace `spawn`. Con
+  `dry_run` la función vuelve antes de tocar el ejecutor.
+- **Salida real de `--dry-run` con `/dev/uinput` no escribible**, capturada
+  dentro de `unshare -rm` con un `tmpfs` sobre `/dev` (el `/dev/uinput` real
+  nunca se tocó, y `--fix-udev` no se ejecutó nunca sin `--dry-run`):
+
+  ```
+  Plan para arreglar /dev/uinput (no escribible), con «pkexec»:
+    1. instalar /etc/udev/rules.d/60-mando-uinput.rules
+       $ pkexec tee /etc/udev/rules.d/60-mando-uinput.rules
+         (el contenido va por la entrada estándar)
+    2. instalar /etc/modules-load.d/mando-uinput.conf
+       $ pkexec tee /etc/modules-load.d/mando-uinput.conf
+         (el contenido va por la entrada estándar)
+    3. recargar las reglas de udev y volver a activar uinput
+       $ pkexec udevadm control --reload-rules
+       $ pkexec udevadm trigger --name-match=uinput
+
+  Simulación: no se ha escrito nada ni se ha pedido ninguna contraseña.
+  ```
+
+  Mismo escenario con `PATH` sin `pkexec` ni `sudo`: error
+  `no hay «pkexec» ni «sudo»: …` y salida 1. En esta máquina, sin namespace,
+  `--fix-udev --dry-run` imprime `Nada que hacer: /dev/uinput ya es escribible
+  por el usuario actual.` y sale con 0; `mando doctor` sin banderas sigue
+  imprimiendo las cinco comprobaciones de siempre, con los mismos textos.
+- **`--dry-run` sin `--fix-udev`** se rechaza con
+  `«--dry-run» solo tiene sentido junto a «--fix-udev»` y salida 1. Antes de esa
+  guarda el flag se ignoraba en silencio y se imprimía el informe normal: es el
+  RED observado de su test.
+- **Cómo se prueba que ningún test puede escalar.** Todo test que llega a
+  ejecutar usa el `Recorder` inyectado, que sólo apunta la línea de órdenes y
+  devuelve el fallo simulado que se le pida; el único test que usa
+  `SystemExecutor` ejecuta `tee` sobre un archivo de un directorio temporal
+  propio, nunca `sudo`, `pkexec` ni `udevadm`, y nunca escribe bajo `/etc`. Los
+  directorios temporales se crean con `std::env::temp_dir()` y un `Drop` los
+  borra aunque falle una aserción.
+- **Tests nuevos (16; cada uno declara en su comentario qué lo pone rojo)**:
+  - `the_rules_file_grants_access_through_uaccess_and_never_a_group` y
+    `the_module_file_is_exactly_uinput`: fijan el contenido embebido. RED
+    comprobado por mutación, no supuesto: sustituyendo la regla por
+    `GROUP="input", MODE="0660"` y el módulo por `uinput\ndrm`, los dos fallan;
+    restaurados los archivos, los sha256 vuelven a ser los de arriba.
+  - `a_locked_device_gets_the_three_steps_in_order`,
+    `a_writable_device_needs_no_step`,
+    `a_rules_file_that_already_matches_is_not_written_again`,
+    `matching_files_still_need_the_udev_reload`, `pkexec_is_preferred_over_sudo`,
+    `sudo_is_used_when_pkexec_is_absent`, `no_escalation_tool_at_all_is_an_error`:
+    RED observado con `plan` en `todo!()` (`not yet implemented: RED: no plan is
+    built yet`).
+  - `a_dry_run_prints_the_plan_and_runs_nothing`,
+    `a_dry_run_of_a_writable_device_says_so`,
+    `applying_the_plan_runs_every_command_in_order`,
+    `a_failing_command_stops_the_plan`: RED observado con `render` y `apply` en
+    `todo!()`.
+  - `a_file_only_matches_the_content_the_plan_would_write`: RED observado con
+    `file_matches` en `todo!()`. `the_real_executor_feeds_the_file_content_through_stdin`:
+    RED observado con `SystemExecutor::run` en `todo!()`.
+  - `a_dry_run_without_the_fix_flag_is_rejected` (en `doctor.rs`): RED observado
+    en la CLI real, que ignoraba el flag.
+  - Total de la ejecución en rojo: `4 passed; 13 failed` con los cuerpos en
+    `todo!()`; después, verde.
+- **Decisión para el revisor:** el estado de entrada se agrupó en
+  `State{device_writable, files: Files{rules,module}, wrappers: Wrappers{pkexec,sudo}}`
+  porque `clippy::struct_excessive_bools` (pedantic, `-D warnings`) rechaza más
+  de tres `bool` en una estructura. No hay ningún `#[allow]` ni lint relajado
+  en el slice; también se ajustó `check_device_writable` para sondear el nodo
+  con `udev::probe_device()`, de modo que el informe y el arreglo no puedan
+  discrepar sobre qué significa «escribible».
+- **Verificación:** `cargo run -p xtask -- ci` verde con **154 tests** (18
+  `mando-app` —16 nuevos—, 18 `mando-core`, 11 `mando-input`, 5 de integración
+  de `mando-input`, 61 unitarios de `mando-server`, 8 de estáticos y QR, 8 de
+  descubrimiento, 3 de `health`, 7 de layouts, 2 de mando, 6 de status, 7 de
+  WebSocket), con `cargo fmt --all --check` y
+  `cargo clippy --workspace --all-targets -- -D warnings` limpios. Los 138 tests
+  de L20 siguen pasando; ninguno se debilitó ni se borró.
+- **Pendiente de T9:** la «prueba funcional con mando de prueba» de la fila de
+  la tabla no vive en `doctor`. La sonda de arranque que crea y destruye un
+  mando ya existe desde T7 (`build_shared`), y ADR 0004 la sitúa en el
+  instalador, que es T11: ahí debe ejecutarse después de aplicar la regla para
+  que el gate del instalador compruebe la creación real del dispositivo. Tampoco
+  se tocó `web/`, los layouts, `build.rs`, `discovery.rs` ni `uinput.rs`.

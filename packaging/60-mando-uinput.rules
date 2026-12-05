@@ -1,0 +1,5 @@
+# TAG+="uaccess" is deliberate: logind grants the ACL to the user of the
+# active session, so nobody has to be added anywhere and daily use needs no
+# root at all. OPTIONS+="static_node=uinput" creates the node even before the
+# module has been autoloaded.
+KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"

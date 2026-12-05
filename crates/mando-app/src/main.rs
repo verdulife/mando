@@ -1,6 +1,7 @@
 //! Mando command line entry point.
 
 mod doctor;
+mod udev;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -29,14 +30,21 @@ enum Command {
         port: u16,
     },
     /// Check whether this machine can run Mando. Exits non-zero if it cannot.
-    Doctor,
+    Doctor {
+        /// Install the udev rule and the module file that make /dev/uinput usable.
+        #[arg(long = "fix-udev")]
+        fix_udev: bool,
+        /// Print what --fix-udev would do, without writing or escalating anything.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command.unwrap_or(Command::Serve { port: DEFAULT_PORT }) {
         Command::Serve { port } => serve(port),
-        Command::Doctor => doctor::run(),
+        Command::Doctor { fix_udev, dry_run } => doctor::run(fix_udev, dry_run),
     }
 }
 

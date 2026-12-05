@@ -45,10 +45,24 @@ pub struct Check {
 
 /// Runs every check, prints a report and fails if any is blocking.
 ///
+/// Without `--fix-udev` this is the whole command. With it, [`crate::udev::fix`]
+/// takes over: it installs what is missing, reloads udev and reports the
+/// resulting state of the device instead of the report below.
+///
 /// # Errors
 ///
 /// Returns an error when at least one check reports [`Outcome::Fail`].
-pub fn run() -> Result<()> {
+pub fn run(fix_udev: bool, dry_run: bool) -> Result<()> {
+    if dry_run && !fix_udev {
+        bail!("«--dry-run» solo tiene sentido junto a «--fix-udev»");
+    }
+    if fix_udev {
+        return crate::udev::fix(dry_run);
+    }
+    report()
+}
+
+fn report() -> Result<()> {
     let checks = collect(mando_server::DEFAULT_PORT);
     for check in &checks {
         println!(
@@ -110,8 +124,8 @@ fn check_device_node() -> Check {
 }
 
 fn check_device_writable() -> Check {
-    match std::fs::OpenOptions::new().write(true).open("/dev/uinput") {
-        Ok(_) => Check {
+    match crate::udev::probe_device() {
+        Ok(()) => Check {
             name: "permisos de /dev/uinput",
             outcome: Outcome::Ok,
             detail: "escribible por el usuario actual".into(),
@@ -187,6 +201,15 @@ fn check_port(port: u16) -> Check {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dry_run_without_the_fix_flag_is_rejected() {
+        // Red if `--dry-run` alone is silently ignored: a user who believes they
+        // asked for a simulation would get the plain report, and a user who
+        // typo'd the fix flag would never learn why nothing was installed.
+        let error = run(false, true).expect_err("--dry-run alone must be refused");
+        assert!(error.to_string().contains("--fix-udev"), "{error}");
+    }
 
     #[test]
     fn a_reachable_discovery_daemon_is_reported_as_ok() {
