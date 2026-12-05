@@ -47,7 +47,7 @@ compartidas, que es lo que hace válida esta afirmación.
 | T2 | ADRs 0001–0004 y este documento | S1–S7 | inline | pendiente |
 | T3 | Verificación reproducible: `cargo xtask ci` (fmt + clippy `-D warnings` + tests) y `mando doctor` | S1 | inline | pendiente |
 | T4 | WebSocket real: sesiones, `playerId` reciclados, `hello`/`settings`, paridad con la webapp actual | S1 | inline | ✔ L7 |
-| T5 | Estáticos embebidos (`rust-embed`) + panel admin + QR, sin bundler | S1 | inline | pendiente |
+| T5 | Estáticos embebidos (`rust-embed`) + panel admin + QR, sin bundler | S1 | inline | ✔ L11 |
 | T6 | Descubrimiento: IP + QR primario, `mando.local` vía Avahi por D-Bus, sin abrir 5353 | S4 | inline | pendiente |
 | T7 | Backend `uinput`: identidad Xbox 360, actor por dispositivo, gatillos analógicos | S2 | inline | pendiente |
 | T8 | Vibración: force-feedback del kernel → mensaje al móvil | S2 | inline | pendiente |
@@ -109,3 +109,39 @@ un par desconocido.
 con 2600 líneas autoradas acumuladas en la rama. Rebasado el criterio: T5 en
 adelante van de una tarea por commit, y la entrega se publicará como PR por
 slices, no como una rama entera de golpe.
+
+**L10 (decisión del usuario sobre el frontend, verbatim de la elección):**
+«Copiar a web/ y congelar la app Bun». Consecuencias: el frontend se copia de
+`src/public/` a `web/` y `web/` pasa a ser la copia que mantiene el árbol Rust;
+`src/public/` se queda intacto y la app Bun queda congelada como legacy (no se
+le añaden funciones). La duplicación es deliberada y temporal: desaparece en T12,
+cuando se retire la vía Bun. El `styles.css` generado se copia tal cual; el
+pipeline PostCSS con `@source` de ruta absoluta es problema de T12, no de T5.
+
+**L11 (verificación T5, 2026-12-05):** estáticos embebidos, panel admin y QR
+entregados. `web/` es igual a `src/public/` salvo dos cosas: las dos líneas
+`@source` de `web/styles-input.css`, que pasan de rutas absolutas de Windows a
+rutas relativas al propio archivo (`./**/*.html` y `./components/**/*.js`), y
+`web/styles.css`, que no existía en `src/public/` porque está generado y
+sigue en `.gitignore`. Se genera con la CLI de Tailwind v4, sin PostCSS:
+`npx --yes @tailwindcss/cli@^4 -i web/styles-input.css -o web/styles.css
+--minify` (CLI y motor resueltos 4.3.5; 15925 bytes), envuelto en
+`web/build-css.sh` para que sea reproducible sin Bun. La CLI resuelve
+`@import "tailwindcss"` hacia arriba desde la hoja, así que el motor se instala
+en `web/node_modules` (ignorado por git) y el generado sí queda rastreado:
+`git check-ignore web/styles.css` no coincide. Rutas nuevas, todas en
+`crates/mando-server/src/lib.rs` sobre `assets.rs` (`rust-embed` 8.14.0): `/` →
+`index.html` y `/admin` → `admin.html` como `text/html; charset=utf-8`;
+`/<path>` sirve un estático embebido sólo si la extensión es una de las doce de
+la webapp (`.html .json .js .png .svg .ico .css .woff2 .woff .ttf .otf .eot`),
+con su `Content-Type`, y devuelve 404 en cualquier otra extensión o en una ruta
+con segmento `..` (comprobado antes de tocar el conjunto embebido, incluido
+`%2f`); `/api/qr` → SVG con `image/svg+xml`, codificando `?url=` o, sin él,
+`http://localhost:{puerto}/` (`qrcode` 0.15.0, sin la declaración XML que el
+renderizador antepone para que el cuerpo empiece en `<svg`).
+`cargo run -p xtask -- ci` verde: 54 tests (18 `mando-core`, 4 `mando-input`,
+15 unitarios de `mando-server`, 7 de estáticos y QR, 3 de `health`, 7 de
+WebSocket), con `fmt` y `clippy -D warnings` limpios. `scripts/build-css.ts` ya
+no aplica al árbol Rust: no hay bundler ni PostCSS, y el CSS se genera con la
+CLI. Eso cierra la parte de T12 referida al CSS; la retirada de la vía Bun
+sigue pendiente allí.

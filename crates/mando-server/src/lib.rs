@@ -3,12 +3,14 @@
 //! The router is built separately from the listener so tests can drive it with
 //! an in-memory request, or over a real socket, without duplicating setup.
 
+pub mod assets;
 pub mod session;
 
 use axum::extract::rejection::JsonRejection;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{ConnectInfo, Path, State};
+use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::StatusCode;
+use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -117,7 +119,11 @@ pub fn router_with_state(app: AppState) -> (Router, Shared) {
         .route("/api/status", get(health))
         .route("/api/clients", get(list_clients))
         .route("/api/clients/{player_id}/settings", post(update_settings))
+        .route("/api/qr", get(qr_code))
         .route("/ws", get(websocket_upgrade))
+        .route("/", get(index))
+        .route("/admin", get(admin))
+        .route("/{*path}", get(static_asset))
         .with_state(Arc::clone(&shared));
 
     (router, shared)
@@ -141,6 +147,67 @@ async fn health(State(shared): State<Shared>) -> Json<Health> {
 
 async fn list_clients(State(shared): State<Shared>) -> Json<Vec<ClientSummary>> {
     Json(lock(&shared).sessions.summaries())
+}
+
+/// Frontend entry point, served at the root of the site.
+async fn index() -> Response {
+    asset_response("index.html")
+}
+
+/// Administration panel, served at `/admin`.
+async fn admin() -> Response {
+    asset_response("admin.html")
+}
+
+/// Any other path is an embedded asset, or a `404`.
+async fn static_asset(Path(path): Path<String>) -> Response {
+    asset_response(path.trim_start_matches('/'))
+}
+
+/// Builds a `200` with the asset at `path`, or a bare `404`.
+fn asset_response(path: &str) -> Response {
+    let Some(asset) = assets::get(path) else {
+        debug!(path, "estático no encontrado");
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    ([(header::CONTENT_TYPE, asset.content_type)], asset.bytes).into_response()
+}
+
+/// Query string of `/api/qr`.
+#[derive(Debug, Deserialize)]
+struct QrQuery {
+    url: Option<String>,
+}
+
+/// SVG QR code for the URL a device should open.
+///
+/// Without `?url=` it encodes the loopback address and the port the server
+/// believes it serves on.
+async fn qr_code(State(shared): State<Shared>, Query(query): Query<QrQuery>) -> Response {
+    let url = query.url.unwrap_or_else(|| {
+        let state = lock(&shared);
+        format!("http://localhost:{}/", state.port)
+    });
+
+    match render_qr(&url) {
+        Ok(svg) => ([(header::CONTENT_TYPE, "image/svg+xml")], svg).into_response(),
+        Err(error) => {
+            warn!(%error, "no se pudo generar el QR");
+            (StatusCode::INTERNAL_SERVER_ERROR, "Error generando QR").into_response()
+        }
+    }
+}
+
+/// Renders `url` as an SVG QR code.
+///
+/// The renderer prepends an XML declaration, which an SVG served inline as
+/// `image/svg+xml` does not need; dropping it lets the markup start at `<svg`.
+fn render_qr(url: &str) -> Result<String, qrcode::types::QrError> {
+    const XML_DECLARATION: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#;
+
+    let code = qrcode::QrCode::new(url.as_bytes())?;
+    let svg = code.render::<qrcode::render::svg::Color>().build();
+    Ok(svg.strip_prefix(XML_DECLARATION).unwrap_or(&svg).to_owned())
 }
 
 async fn update_settings(
