@@ -785,3 +785,45 @@ cada cliente tiene el suyo, con liberación por diseño al desconectar.
   7 de WebSocket), con `cargo fmt --all --check` y
   `cargo clippy --workspace --all-targets -- -D warnings` limpios. Los 122 tests
   de L19 siguen pasando; ninguno se debilitó ni se borró.
+
+**L21 (T7 verificado; revisión bloqueada por el proveedor, 2026-12-05):** el
+mando virtual funciona y lo comprobé contra el kernel, no contra el informe del
+escritor:
+
+| Comprobación | Resultado |
+|---|---|
+| sysfs | `name: Microsoft X-Box 360 pad`, `bustype 0003`, `vendor 045e`, `product 028e`, `version 0114` |
+| botón A desde un cliente WebSocket | el kernel recibió `KEY 0x130 = 1` (BTN_SOUTH) |
+| `leftX = 1.0` | el kernel recibió `ABS 0x0 = 32767` |
+| `/api/status` con cliente | `gamepadClient: true`, `activeControllers: 1` |
+| al desconectar | dispositivo fuera de sysfs, `activeControllers: 0` |
+| puerto 5353 | intacto, solo `avahi-daemon` |
+| `cargo run -p xtask -- ci` | 138 tests, 0 fallos |
+
+**La revisión nativa de este candidato no existe.** Dos `review start` (forwards
+`gentle_review_run`, 3 lentes) devolvieron `native-operation-failed` /
+`provider-unavailable` en ~180 ms, con `lineage_created: false`,
+`mutation_performed: false` y **sin diagnósticos**, mientras el propio bloqueo
+pedía inspeccionar unos «diagnósticos sanitizados devueltos» que no venían.
+
+Descartado como causa: se eliminó un `REVIEW-MAINTENANCE.lock` huérfano de 0
+bytes entre el primer intento y el segundo (ningún proceso lo tenía abierto) y el
+resultado fue idéntico. Diferencias observadas respecto a los tres `start` que sí
+funcionaron: 3 lentes en vez de 2, y un lineage compacto en estado `escalated` en
+el store. No se afirma causa raíz.
+
+Autoridad comprobada sana tras los fallos: `inspect-authority` válido y completo,
+1 entrada, 0 aristas, 0 diagnósticos, 0 salidas sancionadas; `repair --preflight`
+`unsupported` con 0 candidatos elegibles.
+
+**Disposición del usuario:** se redactó el informe del defecto con evidencia
+saneada y **se decidió no reportarlo** (`continue_without_reporting`): ninguna
+operación en GitHub, ninguna búsqueda, ningún comentario. Como el fallo ocurrió
+antes de cualquier envelope de consentimiento, la invocación de declive exigida
+por el skill no existe, así que se cierra en fallo cerrado sin sustituirla. La
+revisión de T7 queda sin acta, junto a la de T5.2.
+
+Consecuencia práctica para los próximos slices: mientras el `start` siga
+fallando, ningún candidato obtendrá veredicto. Antes de escribir más código hay
+que probar un `start` con 2 lentes en un candidato nuevo; si también falla, la
+vía es desactivar RDD para el clon, no seguir acumulando actas sin firma.
