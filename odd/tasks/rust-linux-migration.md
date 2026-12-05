@@ -265,3 +265,36 @@ T5.1-a, T5.1-b y T5.1-c quedan cerrados en `crates/mando-server` y en
   `clippy --workspace --all-targets -D warnings` limpios. `if-addrs` declarado
   como `if-addrs = "0.15"` en `[workspace.dependencies]` y usado con
   `.workspace = true`.
+
+**L15 (revisión nativa de T5.1, 2026-12-05):** `review-60b7080f4d43f183`
+cerrada aprobada, autoridad consumida. Siete hallazgos no bloqueantes; **seis son
+defectos reales** y tres nacen de instrucciones mías, no del escritor. Van a T5.2
+como slice nuevo (no se re-revisa este candidato, según la propia declaración del
+revisor):
+
+- **R3-002 (el más grave, mío):** el test centinela de `node_modules` **no
+  prueba la exclusión en un checkout limpio**, porque crea el centinela en tiempo
+  de ejecución y `rust-embed` fija su conjunto en tiempo de compilación: en CI el
+  test pasa aunque se quite el `#[exclude]`. Criterio de aceptación inválido.
+  T5.2 debe probarlo con un fixture presente antes de compilar o con una
+  aserción a nivel de build.
+- **R3-001:** la lista de interfaces virtuales no incluye `wg0`, `tun0`, `tap0`,
+  `veth*` ni `br-*` de Docker, así que en equipos con VPN el `localIp` publicado
+  puede ser inalcanzable para el móvil, y con él el QR primario.
+- **R3-005:** `find` devuelve un layout de usuario sin validar; un override
+  corrupto del layout por defecto hace que `/api/layouts/default` responda 200
+  con JSON inválido y la página no renderice, en lugar de caer al embebido.
+- **R3-004:** el catálogo de layouts confía en el campo `id` del archivo mientras
+  la recuperación usa el nombre de archivo: un archivo con `id` distinto del
+  nombre se anuncia con un id que luego da 404.
+- **R1-002 / R3-003 (mías):** `web/build-css.sh` borra y recrea el paquete
+  `tailwindcss` del `node_modules` de la raíz, que es el árbol de dependencias
+  compartido con la app Bun congelada, y un motor viejo en `web/node_modules`
+  puede ensombrecer al nuevo. Hay que instalar en un directorio propio, fuera de
+  la raíz compartida y fuera de `web/`.
+- **R1-001:** el `Drop` del test centinela borra el directorio entero que
+  hardcodea, no solo lo que creó.
+
+Lección transversal para los próximos slices: **un test que no puede fallar en
+CI no es un test**. Los criterios de aceptación deben declarar qué entorno los
+haría rojos, y si ese entorno no existe en CI, el criterio no vale.
