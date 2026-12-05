@@ -103,7 +103,7 @@ pub fn pick_best_ip(entries: &[NetworkEntry]) -> String {
 /// reach, and with it the primary QR code, so the list errs on the side of
 /// dropping a name it does not recognise as LAN.
 fn is_likely_virtual(name: &str) -> bool {
-    const MARKERS: [&str; 20] = [
+    const MARKERS: [&str; 19] = [
         "virtual",
         "virbr",
         "vpn",
@@ -119,14 +119,29 @@ fn is_likely_virtual(name: &str) -> bool {
         "tun",
         "tap",
         "veth",
-        "br-",
         "podman",
         "cni",
         "flannel",
         "cali",
     ];
     let name = name.to_lowercase();
+    if is_docker_bridge(&name) {
+        return true;
+    }
     MARKERS.iter().any(|marker| name.contains(marker))
+}
+
+/// Whether `name` is a Docker bridge: the `br-` prefix plus exactly twelve hex
+/// digits.
+///
+/// The shape is matched instead of the bare prefix because `br-lan` is what
+/// `OpenWrt` and kindred distributions call the legitimate LAN bridge: dropping
+/// it would remove the only routable address such a host has and send the
+/// primary QR code to a VPN tunnel.
+fn is_docker_bridge(name: &str) -> bool {
+    name.strip_prefix("br-").is_some_and(|suffix| {
+        suffix.len() == 12 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+    })
 }
 
 /// Whether the interface name looks like a wired or wireless one.
@@ -248,11 +263,26 @@ mod tests {
     }
 
     #[test]
-    fn a_plain_bridge_is_not_guessed_as_virtual() {
-        // Red if `br` becomes a marker: `br0` carries real LAN traffic on a VM
-        // host, the name alone cannot tell it apart from a container bridge, and
-        // dropping it would leave such a host with nothing to publish.
-        assert!(!is_likely_virtual("br0"));
+    fn a_legitimate_lan_bridge_is_never_dropped() {
+        // Red if `br-` goes back to being a bare substring marker: `br-lan` is
+        // the LAN bridge on OpenWrt and kindred systems, so that regression
+        // discards the only routable address such a host has.
+        for name in ["br0", "br-lan", "bridge0"] {
+            assert!(!is_likely_virtual(name), "{name}");
+        }
+        // A real Docker bridge keeps being recognised by its shape.
+        for name in ["br-1a2b3c4d5e6f", "br-02f4b9a7c1de"] {
+            assert!(is_likely_virtual(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn an_openwrt_lan_bridge_beats_a_vpn_tunnel() {
+        // Red with a bare `br-` marker: `br-lan` is dropped, nothing is left as a
+        // real interface, and the first private address becomes the tunnel one
+        // (`10.8.0.2`), which the phone cannot reach.
+        let entries = [entry("wg0", "10.8.0.2"), entry("br-lan", "192.168.1.42")];
+        assert_eq!(pick_best_ip(&entries), "192.168.1.42");
     }
 
     #[test]

@@ -392,3 +392,35 @@ checkout limpio.
   `mando-core`, 4 `mando-input`, 53 unitarios de `mando-server`, 8 de estáticos
   y QR, 3 de `health`, 7 de layouts por HTTP, 6 de status, 7 de WebSocket), con
   `fmt` y `clippy --workspace --all-targets -D warnings` limpios.
+
+**L17 (T5.3: el defecto `br-`, 2026-12-05):** el stop terminal de T5.2 era un
+hallazgo real, no un falso positivo. `R3-001` (lente `reliability`,
+`network.rs:117`, CRITICAL, `inferential`) decía, verbatim:
+
+> The new `br-` marker is a bare substring, so it also classifies legitimate LAN
+> bridges such as `br-lan` as virtual. On a host whose LAN address lives on
+> `br-lan` and which also has WireGuard/TUN interfaces, every candidate becomes
+> virtual and `pick_best_ip` can fall back to the first private address, which
+> may be the VPN; the primary QR then points to an address the phone cannot
+> reach. This is a regression from the baseline, where `br-lan` was not virtual.
+
+Comprobado: `"br-lan".contains("br-") == true`, y `"br0".contains("br-") == false`,
+que es exactamente por qué el test que ordené escribir pasaba. El fallo fue mío
+al pedir `br-` como marcador desnudo.
+
+Arreglo: `br-` sale de `MARKERS` y un puente Docker se reconoce por su forma
+(`br-` + 12 dígitos hexadecimales) mediante `is_docker_bridge`. `br-lan`, `br0` y
+`bridge0` siguen siendo candidatos; `br-1a2b3c4d5e6f` y `br-02f4b9a7c1de` se
+descartan. Tests nuevos: `a_legitimate_lan_bridge_is_never_dropped` y
+`an_openwrt_lan_bridge_beats_a_vpn_tunnel`. RED observado reescribiendo la
+condición al `br-` desnudo: los dos fallan (`52 passed; 2 failed`). GREEN con
+`cargo run -p xtask -- ci`: **107 tests**, 0 fallos, `web/styles.css` con el
+mismo `sha256 e57c93d8…`.
+
+El lineage `review-eae32f3c666c079a` sigue terminal en `escalated`: este arreglo
+es un candidato nuevo, no una corrección de aquel. La causa del stop fue
+`downgraded_causal_findings: [{finding_id: R3-001, reason: unverified_location}]`,
+es decir el proveedor no pudo verificar la ubicación citada y, con causalidad
+desconocida, escaló en lugar de exigir una corrección. La lección se queda: un
+marcador de subcadena necesita un caso que sea prefijo legítimo, no basta con un
+caso parecido.
