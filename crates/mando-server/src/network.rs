@@ -93,10 +93,17 @@ pub fn pick_best_ip(entries: &[NetworkEntry]) -> String {
 
 /// Whether the interface name looks like a virtual, VPN or container one.
 ///
-/// Same marker list as the legacy Bun server, plus `virbr` for the libvirt
-/// bridges that hold VM and container traffic on Linux.
+/// Same marker list as the legacy Bun server, plus the Linux tunnels, container
+/// bridges and overlay networks it missed: `virbr` for the libvirt bridges, `wg`
+/// for `WireGuard`, `tun`/`tap` for point-to-point tunnels, `veth` for container
+/// pairs, `br-` for Docker's bridge ids, and `podman`, `cni`, `flannel` and
+/// `cali` for the container network plugins.
+///
+/// A host whose VPN won this filter published an address the phone could not
+/// reach, and with it the primary QR code, so the list errs on the side of
+/// dropping a name it does not recognise as LAN.
 fn is_likely_virtual(name: &str) -> bool {
-    const MARKERS: [&str; 11] = [
+    const MARKERS: [&str; 20] = [
         "virtual",
         "virbr",
         "vpn",
@@ -108,6 +115,15 @@ fn is_likely_virtual(name: &str) -> bool {
         "docker",
         "zerotier",
         "tailscale",
+        "wg",
+        "tun",
+        "tap",
+        "veth",
+        "br-",
+        "podman",
+        "cni",
+        "flannel",
+        "cali",
     ];
     let name = name.to_lowercase();
     MARKERS.iter().any(|marker| name.contains(marker))
@@ -210,10 +226,46 @@ mod tests {
     }
 
     #[test]
-    fn plain_bridges_and_tunnels_are_not_guessed_as_virtual() {
-        for name in ["br0", "br-1a2b3c", "veth1a2b", "tap0", "tun0"] {
-            assert!(!is_likely_virtual(name), "{name}");
+    fn linux_tunnels_bridges_and_container_networks_are_dropped() {
+        // Red in any checkout whose marker list is the previous eleven names:
+        // `is_likely_virtual` is a pure function, so restoring that list is the
+        // only fixture this test needs, and `wg0` is the first case that fails.
+        // Before those markers a host with a VPN published the tunnel address,
+        // and with it the primary QR code, unreachable from the phone.
+        for name in [
+            "wg0",
+            "tun0",
+            "tap0",
+            "veth1a2b3c",
+            "br-1a2b3c4d5e6f",
+            "podman0",
+            "cni0",
+            "flannel.1",
+            "cali0123456789a",
+        ] {
+            assert!(is_likely_virtual(name), "{name}");
         }
+    }
+
+    #[test]
+    fn a_plain_bridge_is_not_guessed_as_virtual() {
+        // Red if `br` becomes a marker: `br0` carries real LAN traffic on a VM
+        // host, the name alone cannot tell it apart from a container bridge, and
+        // dropping it would leave such a host with nothing to publish.
+        assert!(!is_likely_virtual("br0"));
+    }
+
+    #[test]
+    fn a_vpn_tunnel_never_becomes_the_published_address() {
+        // Red with the previous marker list: the LAN hangs off a plain bridge and
+        // the VPN is listed first, so the first private address was the tunnel
+        // one (`10.8.0.2`) and the phone could not reach the published address.
+        let entries = [
+            entry("wg0", "10.8.0.2"),
+            entry("tun0", "10.9.0.2"),
+            entry("br0", "192.168.1.42"),
+        ];
+        assert_eq!(pick_best_ip(&entries), "192.168.1.42");
     }
 
     #[test]

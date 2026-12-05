@@ -298,3 +298,97 @@ revisor):
 Lección transversal para los próximos slices: **un test que no puede fallar en
 CI no es un test**. Los criterios de aceptación deben declarar qué entorno los
 haría rojos, y si ese entorno no existe en CI, el criterio no vale.
+
+**L16 (verificación T5.2 y cierre de los seis defectos de L15, 2026-12-05):**
+los seis hallazgos reales de L15 quedan cerrados. Cada test nuevo declara en su
+propio comentario qué entorno lo pone rojo, y ese entorno está al alcance de un
+checkout limpio.
+
+- **R3-002 (la exclusión ahora se demuestra con algo que puede fallar):** se
+  borró el test centinela, que creaba el fixture en tiempo de ejecución —después
+  de que `rust-embed` fijara su conjunto— y por eso pasaba con el `#[exclude]`
+  quitado (y de paso hacía `remove_dir_all` de un directorio que no había
+  creado, R1-001). En su lugar hay dos piezas: `crates/mando-server/build.rs`,
+  sin dependencias, resuelve `web/node_modules` desde `CARGO_MANIFEST_DIR` y
+  hace fallar la compilación con un mensaje en español si existe, con
+  `cargo:rerun-if-changed=../../web` para que lo note también cuando el
+  directorio aparece después de un build correcto; y el test
+  `the_web_tree_contains_no_dependency_directory` afirma que
+  `web/node_modules` no existe en disco y que
+  `assets::get("node_modules/tailwindcss/package.json")` es `None`. Entorno
+  rojo declarado y comprobado en una copia del workspace en `/tmp`:
+  `mkdir -p web/node_modules/pkg` antes de compilar; `cargo build -p
+  mando-server` sale con 101 y el mensaje en español, y `cargo test -p
+  mando-server --test assets` en ese estado tampoco compila. El `#[exclude]`
+  sigue como defensa en profundidad.
+- **R3-001 (túneles y puentes de Linux):** los marcadores de
+  `is_likely_virtual` pasan de once a veinte: `wg`, `tun`, `tap`, `veth`,
+  `br-`, `podman`, `cni`, `flannel` y `cali`. Tests nuevos
+  `linux_tunnels_bridges_and_container_networks_are_dropped` (un caso por
+  marcador) y `a_vpn_tunnel_never_becomes_the_published_address` (LAN en `br0`
+  con `wg0` y `tun0` delante: sin el cambio se publicaba `10.8.0.2`, la
+  dirección del túnel). Rojo sin el cambio: el primero falla en `wg0`, el
+  segundo devolvía la dirección de la VPN. El test que fijaba la conducta
+  equivocada (`plain_bridges_and_tunnels_are_not_guessed_as_virtual`) se
+  sustituye por `a_plain_bridge_is_not_guessed_as_virtual`, que conserva el
+  único caso defendible: `br0` puede ser el puente LAN de un host con VMs y el
+  nombre no basta para descartarlo.
+- **R3-005 (`find` valida el override):** el cuerpo de un layout se valida con
+  `LayoutBody` (`name` opcional y `areas` como lista de cadenas, que es lo que
+  `grid-engine.js` recorre al renderizar). `validated_user_layout` sólo sirve el
+  archivo de usuario si pasa esa validación; si no, cae al layout embebido, y
+  sólo hay 404 cuando no existe ninguno de los dos. Tests:
+  `a_corrupt_user_override_falls_back_to_the_embedded_layout`,
+  `a_user_file_that_is_not_a_layout_object_falls_back_to_the_embedded_one`
+  (JSON válido con `areas` de tipo equivocado),
+  `a_corrupt_user_file_without_an_embedded_twin_is_not_found` y, por HTTP,
+  `a_corrupt_user_override_serves_the_builtin_layout`, que compara los bytes con
+  el cuerpo exacto que sirve `/api/layouts/default` sin override. Rojo sin el
+  cambio: los tres primeros devolvían los bytes corruptos y el de HTTP también.
+  En el test de archivos ajenos, `nameless.json` (`{"areas":[]}`) se sustituye
+  por `not-a-layout.json` (`{"hello":"world"}`): el campo `id` ya no es el
+  criterio del catálogo y el caso que importa es un JSON válido sin `areas`.
+- **R3-004 (el catálogo se indexa por nombre de archivo):** `summary_of` toma el
+  nombre del archivo, lo valida con `is_valid_id` y descarta los nombres que no
+  sirven como id; `find` sigue buscando por nombre, así que todo id anunciado se
+  puede pedir. Tests `the_catalogue_keys_on_the_file_name_not_the_content_id`
+  (un archivo `custom.json` con `id: "other"` se anuncia como `custom`, se sirve
+  por `custom` y `other` da 404) y
+  `user_files_whose_names_are_not_valid_ids_are_skipped` (`Mayusculas.json` y
+  `con espacio.json` quedan fuera, `bien.json` entra). Rojos sin el cambio: el
+  catálogo anunciaba `other`, y los dos nombres inválidos entraban. El test puro
+  de fusión se ajustó en la misma dirección: el archivo antes llamado
+  `shadow.json` (contenido con `id: default`) pasa a `mismatch.json` y ahora se
+  anuncia como `mismatch`, mientras el layout de fábrica conserva su nombre.
+- **R1-002 / R3-003 (el motor del CSS ya no toca el árbol compartido):**
+  `web/build-css.sh` instala `tailwindcss@4.3.5` y `@tailwindcss/cli@4.3.5` con
+  `npm install --prefix .css-engine` (sin `package.json`, sin lockfile,
+  `--ignore-scripts`) y ejecuta la CLI con `NODE_PATH=.css-engine/node_modules`.
+  `NODE_PATH` **funciona, pero no gana**: `enhanced-resolve` prueba
+  `<dir>/node_modules` en cada ancestro de la hoja antes de la lista de
+  `NODE_PATH`, así que una copia del motor en la raíz o en `web/` taparía al
+  fijado. Por eso el script pregunta antes a node
+  (`require.resolve("tailwindcss/package.json")` desde `web/`, mismo orden de
+  búsqueda) qué copia gana, y aborta con mensaje en español si no es la de
+  `.css-engine/`, en vez de regenerar la hoja con una versión desconocida.
+  `.css-engine/` está en `.gitignore`. Verificado en una copia limpia del
+  repositorio en `/tmp` (sin `node_modules` de raíz ni `web/node_modules`): el
+  script deja la raíz sin `node_modules`, `web/` sin `node_modules`, el motor
+  instalado en 4.3.5 y `web/styles.css` byte a byte igual
+  (`sha256 e57c93d8d877ab1b30c73752259580664b1430afb86c21b4194b6495d87c32c5`).
+  Con una copia 4.3.2 en el `node_modules` de la raíz, el script sale con 1 y
+  nombra las dos rutas. Aviso: en este checkout sigue el `node_modules/tailwindcss`
+  que dejó el script anterior (sólo ese paquete); el script nuevo no lo crea y se
+  niega a ejecutarse mientras esté ahí, así que hay que borrarlo a mano.
+- **R1-001 (limpieza destructiva):** ningún test borra un directorio que no creó.
+  El único `remove_dir_all` de los tests es el de `Scratch`, sobre el directorio
+  temporal que crea él mismo.
+- **Trampa confirmada de la detección de fuentes:** Tailwind recorre el
+  repositorio entero, no sólo `web/`, así que dos palabras inglesas nuevas en
+  textos de este slice añadieron utilidades y rompieron la igualdad de bytes; se
+  reescribieron y la hoja volvió a coincidir. Cualquier texto nuevo del
+  repositorio puede cambiar `styles.css`.
+- **Verificación:** `cargo run -p xtask -- ci` verde con **106 tests** (18
+  `mando-core`, 4 `mando-input`, 53 unitarios de `mando-server`, 8 de estáticos
+  y QR, 3 de `health`, 7 de layouts por HTTP, 6 de status, 7 de WebSocket), con
+  `fmt` y `clippy --workspace --all-targets -D warnings` limpios.

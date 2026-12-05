@@ -27,9 +27,13 @@ const CONTENT_TYPES: [(&str, &str); 12] = [
 
 /// The `web/` directory compiled into the binary.
 ///
-/// `node_modules` is excluded because the stylesheet build installs tooling at
-/// the repository root: nothing that lives in a dependency tree may end up
-/// inside the served tree, neither embedded in a release nor readable in debug.
+/// `node_modules` is excluded because a dependency tree must never reach a
+/// device: in a release it would be embedded, and in a debug build it would be
+/// readable. The exclusion is only defence in depth, because `rust-embed` fixes
+/// the embedded set while compiling and cannot see a directory created later;
+/// the real guarantee is `build.rs`, which fails the build when
+/// `web/node_modules` exists. `web/build-css.sh` installs the Tailwind engine in
+/// `.css-engine/` for exactly this reason.
 #[derive(RustEmbed)]
 #[folder = "../../web"]
 #[exclude = "node_modules/**"]

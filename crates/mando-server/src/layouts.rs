@@ -4,6 +4,15 @@
 //! embedded in the binary; the user directory adds and overrides them. Writing,
 //! deleting and per-device persistence are task T10.
 //!
+//! Two rules hold the catalogue together, because the frontend fetches a layout
+//! by name and parses the body while it renders:
+//!
+//! - The catalogue is keyed by the file name, never by the `id` field inside the
+//!   file, so an advertised identifier is always one [`find`] can serve.
+//! - A user file is served only when it parses as a layout object; a corrupt
+//!   override falls back to the embedded layout instead of answering `200` with
+//!   a body the browser cannot use.
+//!
 //! Every function takes the user directory as a parameter instead of reading the
 //! environment itself, so the whole module is testable without mutating process
 //! state.
@@ -23,20 +32,28 @@ pub struct LayoutSummary {
     pub name: String,
 }
 
-/// Header of a layout file: enough to list it without shipping the whole body.
+/// A layout file that passed validation: exactly what the renderer consumes.
+///
+/// `areas` must be present because `web/components/grid-engine.js` maps over it,
+/// so a body without that list of grid rows fails in the browser even when it is
+/// perfectly valid JSON. `name` only feeds the catalogue.
+///
+/// The `id` field of the file is deliberately not part of this shape: the
+/// catalogue keys on the file name (see [`list`]), so a file whose content id
+/// differs from its name cannot advertise an identifier that [`find`] would
+/// answer with a `404`.
 #[derive(Debug, Deserialize)]
-struct LayoutHeader {
-    id: String,
+struct LayoutBody {
     #[serde(default)]
     name: Option<String>,
+    /// CSS grid template rows.
+    areas: Option<Vec<String>>,
 }
 
-impl LayoutHeader {
-    fn summary(self) -> LayoutSummary {
-        LayoutSummary {
-            name: self.name.unwrap_or_else(|| self.id.clone()),
-            id: self.id,
-        }
+impl LayoutBody {
+    /// Whether this is a layout the renderer can actually use.
+    fn is_usable(&self) -> bool {
+        self.areas.is_some()
     }
 }
 
@@ -90,18 +107,29 @@ pub fn list(user_directory: Option<&Path>) -> Vec<LayoutSummary> {
 /// in the embedded set.
 ///
 /// `id` is validated before it is used to build a path, so it can never leave
-/// the layouts directory.
+/// the layouts directory. A user file that does not parse as a layout object is
+/// ignored rather than served, so the answer is either a usable layout or [`None`].
 #[must_use]
 pub fn find(user_directory: Option<&Path>, id: &str) -> Option<Vec<u8>> {
     if !is_valid_id(id) {
         return None;
     }
     if let Some(directory) = user_directory {
-        if let Ok(bytes) = std::fs::read(directory.join(format!("{id}.json"))) {
+        if let Some(bytes) = validated_user_layout(directory, id) {
             return Some(bytes);
         }
     }
     assets::layout_bytes(id)
+}
+
+/// The bytes of the user layout `id`, but only when they parse as a layout.
+///
+/// The frontend calls `res.json()` and renders `config.areas`, so serving a
+/// corrupt override would break the page instead of falling back to the
+/// built-in layout.
+fn validated_user_layout(directory: &Path, id: &str) -> Option<Vec<u8>> {
+    let bytes = std::fs::read(directory.join(format!("{id}.json"))).ok()?;
+    body_of(&bytes).map(|_| bytes)
 }
 
 /// Whether `id` is usable as a file name: `a-z`, `0-9` and dashes only.
@@ -117,21 +145,38 @@ pub fn is_valid_id(id: &str) -> bool {
 fn summary_from_pairs(files: &[(String, Vec<u8>)]) -> Vec<LayoutSummary> {
     files
         .iter()
-        .filter_map(|(_, bytes)| header_of(bytes))
-        .map(|header| {
-            let summary = header.summary();
-            (summary.id.clone(), summary)
-        })
+        .filter_map(|(file_name, bytes)| summary_of(Path::new(file_name), bytes))
+        .map(|summary| (summary.id.clone(), summary))
         .collect::<BTreeMap<_, _>>()
         .into_values()
         .collect()
 }
 
-fn header_of(bytes: &[u8]) -> Option<LayoutHeader> {
-    serde_json::from_slice(bytes).ok()
+/// The summary of one layout file, keyed by its file name.
+///
+/// The file name wins over the `id` field inside the file: [`find`] retrieves by
+/// file name, so keying on the content id would announce identifiers that later
+/// answer `404`. A name that is not a valid id is skipped, because it cannot be
+/// addressed through `/api/layouts/{id}` anyway.
+fn summary_of(path: &Path, bytes: &[u8]) -> Option<LayoutSummary> {
+    let id = path.file_stem()?.to_str()?;
+    if !is_valid_id(id) {
+        return None;
+    }
+    let body = body_of(bytes)?;
+    Some(LayoutSummary {
+        name: body.name.unwrap_or_else(|| id.to_owned()),
+        id: id.to_owned(),
+    })
 }
 
-/// Every readable `.json` layout of the user directory, in directory order.
+/// A layout file, if it parses as one the renderer can use.
+fn body_of(bytes: &[u8]) -> Option<LayoutBody> {
+    let body: LayoutBody = serde_json::from_slice(bytes).ok()?;
+    body.is_usable().then_some(body)
+}
+
+/// Every readable `.json` layout of the user directory.
 fn summaries_in(directory: Option<&Path>) -> Vec<LayoutSummary> {
     let Some(directory) = directory else {
         return Vec::new();
@@ -146,9 +191,10 @@ fn summaries_in(directory: Option<&Path>) -> Vec<LayoutSummary> {
             path.extension()
                 .is_some_and(|extension| extension == "json")
         })
-        .filter_map(|path| std::fs::read(path).ok())
-        .filter_map(|bytes| header_of(&bytes))
-        .map(LayoutHeader::summary)
+        .filter_map(|path| {
+            let bytes = std::fs::read(&path).ok()?;
+            summary_of(&path, &bytes)
+        })
         .collect()
 }
 
@@ -273,7 +319,8 @@ mod tests {
         let scratch = Scratch::new();
         scratch.write("broken.json", b"{ not json");
         scratch.write("notes.txt", b"hola");
-        scratch.write("nameless.json", br#"{"areas":[]}"#);
+        // Valid JSON, but not a layout the renderer can use: it has no `areas`.
+        scratch.write("not-a-layout.json", br#"{"hello":"world"}"#);
 
         assert_eq!(list(Some(&scratch.path)), builtin());
     }
@@ -322,6 +369,87 @@ mod tests {
     #[test]
     fn unknown_layouts_are_not_found() {
         assert_eq!(find(None, "does-not-exist"), None);
+    }
+
+    #[test]
+    fn a_corrupt_user_override_falls_back_to_the_embedded_layout() {
+        // Red while `find` returns the user file without validating it: the
+        // browser calls `res.json()` and renders `config.areas`, so an override
+        // answered unvalidated breaks the page instead of falling back. The
+        // fixture is the scratch directory itself, so this is red in any
+        // checkout, no environment needed.
+        let scratch = Scratch::new();
+        scratch.write("default.json", b"{ not json");
+
+        assert_eq!(
+            find(Some(&scratch.path), "default"),
+            assets::layout_bytes("default"),
+            "a corrupt override must fall back to the built-in layout"
+        );
+    }
+
+    #[test]
+    fn a_user_file_that_is_not_a_layout_object_falls_back_to_the_embedded_one() {
+        // Red without the shape check: this body parses as JSON, so a `find`
+        // that only read the bytes would serve it, and the renderer fails on a
+        // string where it iterates grid rows.
+        let scratch = Scratch::new();
+        scratch.write(
+            "default.json",
+            br#"{"id":"default","name":"Roto","areas":"no"}"#,
+        );
+
+        assert_eq!(
+            find(Some(&scratch.path), "default"),
+            assets::layout_bytes("default")
+        );
+    }
+
+    #[test]
+    fn a_corrupt_user_file_without_an_embedded_twin_is_not_found() {
+        // Red without validation: the corrupt bytes would be served with `200`.
+        // A fallback to the embedded set is not optional here either, because
+        // there is nothing to fall back to and the answer has to be a `404`.
+        let scratch = Scratch::new();
+        scratch.write("custom.json", b"{ not json");
+
+        assert_eq!(find(Some(&scratch.path), "custom"), None);
+    }
+
+    #[test]
+    fn the_catalogue_keys_on_the_file_name_not_the_content_id() {
+        // Red while the catalogue trusts the content id: it announced `other`,
+        // which `find`, looking up by file name, answers with a `404`.
+        let scratch = Scratch::new();
+        scratch.write("custom.json", &header("other", "Otro"));
+
+        let layouts = list(Some(&scratch.path));
+        let ids: Vec<&str> = layouts.iter().map(|layout| layout.id.as_str()).collect();
+        assert!(ids.contains(&"custom"), "{ids:?}");
+        assert!(!ids.contains(&"other"), "{ids:?}");
+        assert_eq!(
+            find(Some(&scratch.path), "custom"),
+            Some(header("other", "Otro"))
+        );
+        assert_eq!(find(Some(&scratch.path), "other"), None);
+    }
+
+    #[test]
+    fn user_files_whose_names_are_not_valid_ids_are_skipped() {
+        // Red while the file name is not validated: `Mayusculas` and
+        // `con espacio` reached the catalogue although their URL form cannot be
+        // requested. `bien.json` keeps the skip from being over-broad.
+        let scratch = Scratch::new();
+        scratch.write("Mayusculas.json", &header("mayusculas", "Mayúsculas"));
+        scratch.write("con espacio.json", &header("con-espacio", "Espacio"));
+        scratch.write("bien.json", &header("bien", "Bien"));
+
+        let layouts = list(Some(&scratch.path));
+        let ids: Vec<&str> = layouts.iter().map(|layout| layout.id.as_str()).collect();
+        assert_eq!(ids.iter().filter(|id| **id == "bien").count(), 1);
+        assert!(!ids.contains(&"mayusculas"), "{ids:?}");
+        assert!(!ids.contains(&"con-espacio"), "{ids:?}");
+        assert_eq!(layouts.len(), builtin().len() + 1);
     }
 
     #[test]

@@ -189,14 +189,18 @@ impl Drop for Scratch {
 #[test]
 fn the_pure_catalogue_merges_the_user_directory_with_the_embedded_one() {
     // The route handlers read the real user directory, which a test must not
-    // create; the merging itself is asserted against a scratch directory.
+    // create; the merging itself is asserted against a scratch directory, so the
+    // red state is the code itself: red while the catalogue takes the content id
+    // as the key, which the two last assertions below catch.
     let scratch = Scratch::new();
     scratch.write(
         "custom.json",
         r#"{"id":"custom","name":"Propio","areas":[]}"#,
     );
+    // The content id says `default`, the file name does not: the catalogue keys
+    // on the file name, because that is what `find` looks up.
     scratch.write(
-        "shadow.json",
+        "mismatch.json",
         r#"{"id":"default","name":"Secuestrado","areas":[]}"#,
     );
     scratch.write("broken.json", "{ not json");
@@ -204,19 +208,25 @@ fn the_pure_catalogue_merges_the_user_directory_with_the_embedded_one() {
     let builtin = mando_server::layouts::builtin();
     let merged = mando_server::layouts::list(Some(&scratch.path));
 
-    assert_eq!(merged.len(), builtin.len() + 1);
+    assert_eq!(merged.len(), builtin.len() + 2);
     assert_eq!(
         merged
             .iter()
             .find(|layout| layout.id == "default")
             .map(|layout| layout.name.as_str()),
         Some("Xbox"),
-        "the built-in layout wins over a user file with the same id"
+        "the built-in layout wins over a user file that reuses its id"
     );
     assert!(
         merged
             .iter()
             .any(|layout| layout.id == "custom" && layout.name == "Propio")
+    );
+    assert!(
+        merged
+            .iter()
+            .any(|layout| layout.id == "mismatch" && layout.name == "Secuestrado"),
+        "the file name is the catalogue key, so the content id is not advertised"
     );
 
     assert_eq!(
@@ -227,5 +237,29 @@ fn the_pure_catalogue_merges_the_user_directory_with_the_embedded_one() {
         mando_server::layouts::find(Some(&scratch.path), "../Cargo.toml"),
         None,
         "an id that could traverse is rejected before touching the disk"
+    );
+}
+
+#[tokio::test]
+async fn a_corrupt_user_override_serves_the_builtin_layout() {
+    // The page fetches `/api/layouts/default` while rendering and parses the body
+    // as JSON; a corrupt override answered verbatim would break the frontend.
+    // The reference body is what the server serves with no override at all, so
+    // the test asserts the exact bytes a fallback must produce. Red while `find`
+    // serves the user file unvalidated: the comparison would return the corrupt
+    // bytes instead.
+    let served = get("/api/layouts/default").await;
+    assert_eq!(served.status, StatusCode::OK);
+    let builtin: Value = served.json();
+    assert_eq!(builtin["id"], "default");
+    assert!(builtin["areas"].is_array(), "the renderer needs `areas`");
+
+    let scratch = Scratch::new();
+    scratch.write("default.json", "{ esto no es un layout");
+
+    assert_eq!(
+        mando_server::layouts::find(Some(&scratch.path), "default"),
+        Some(served.body.clone()),
+        "a corrupt override must fall back to the body the server serves without one"
     );
 }

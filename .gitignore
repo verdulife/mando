@@ -1,6 +1,10 @@
 # Dependencies
 node_modules/
 
+# Tailwind engine of `web/build-css.sh`, kept out of both `web/` (it is embedded
+# into the binary) and the Bun app's dependency tree
+/.css-engine/
+
 # Build output
 dist/
 tools/

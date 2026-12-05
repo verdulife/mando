@@ -3,7 +3,7 @@
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use mando_server::{AppState, router};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use tower::ServiceExt;
 
 const MAX_BODY: usize = 1024 * 1024;
@@ -113,77 +113,35 @@ async fn parent_segments_never_escape_the_web_directory() {
     }
 }
 
-/// A file placed under `web/node_modules` that deletes itself, even when an
-/// assertion fails, so a failed test never leaves the tree dirty.
-struct NodeModulesSentinel {
-    directory: PathBuf,
-    created_parent: bool,
-}
-
-impl NodeModulesSentinel {
-    /// Creates `web/node_modules/pkg/<name>` with `contents`.
-    fn create(name: &str, contents: &str) -> Self {
-        let web = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web");
-        let parent = web.join("node_modules");
-        let created_parent = !parent.exists();
-        let directory = parent.join("pkg");
-        std::fs::create_dir_all(&directory).expect("sentinel directory");
-        std::fs::write(directory.join(name), contents).expect("sentinel file");
-        Self {
-            directory,
-            created_parent,
-        }
-    }
-}
-
-impl Drop for NodeModulesSentinel {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.directory);
-        if self.created_parent {
-            let _ = self.directory.parent().map(std::fs::remove_dir);
-        }
-    }
-}
-
-#[tokio::test]
-async fn nothing_under_node_modules_is_ever_served() {
-    // `rust-embed` embeds the whole `web/` tree and the stylesheet build once
-    // installed Tailwind inside it, which would ship a dependency tree to every
-    // device. The sentinel is nested on purpose: a one-level exclusion pattern
-    // would pass a shallower test.
-    let sentinel = NodeModulesSentinel::create("sentinel.txt", "no debe servirse");
-    let script = NodeModulesSentinel::create("sentinel.js", "// no debe servirse");
+/// The served tree must never contain a dependency tree.
+///
+/// The exclusion cannot be proven by a fixture created while a test runs:
+/// `rust-embed` fixes the embedded set at compile time, so a directory created
+/// afterwards is invisible to it and the assertion would pass with the
+/// `#[exclude]` removed. The guard is structural instead: `build.rs` fails the
+/// build when `web/node_modules` exists, so the only environment that turns this
+/// test red is one where the directory was created before compiling.
+///
+/// Reachable from a clean checkout:
+///
+/// ```sh
+/// mkdir -p web/node_modules/pkg   # build fails, and this assertion fails too
+/// ```
+///
+/// `web/build-css.sh` installs the CSS engine in `.css-engine/`, outside the
+/// embedded tree, so a clean checkout has no `web/node_modules`.
+#[test]
+fn the_web_tree_contains_no_dependency_directory() {
+    let node_modules = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/node_modules");
     assert!(
-        sentinel.directory.join("sentinel.txt").is_file()
-            && script.directory.join("sentinel.js").is_file(),
-        "the sentinels must exist, or the 404s below would prove nothing"
+        !node_modules.exists(),
+        "{} must not exist: a dependency tree inside web/ is embedded into the \
+         binary and served to every device",
+        node_modules.display()
     );
-
-    let not_served = get("/node_modules/pkg/sentinel.txt").await;
-    assert_eq!(not_served.status, StatusCode::NOT_FOUND);
-    assert!(not_served.body.is_empty(), "a 404 must have no body");
-
-    // A `.js` sentinel rules out the extension filter as the reason for the 404:
-    // `.js` is one of the twelve servable types.
-    let script_not_served = get("/node_modules/pkg/sentinel.js").await;
-    assert_eq!(script_not_served.status, StatusCode::NOT_FOUND);
-    assert!(script_not_served.body.is_empty(), "a 404 must have no body");
-
     assert!(
-        mando_server::assets::get("node_modules/pkg/sentinel.js").is_none(),
-        "the embedded set must not contain it either"
-    );
-
-    // A real asset is still served, so the exclusion is not over-broad.
-    assert_eq!(get("/admin").await.status, StatusCode::OK);
-
-    drop(sentinel);
-    drop(script);
-    assert!(
-        !Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../web/node_modules/pkg")
-            .exists(),
-        "the sentinel directory must be gone"
+        mando_server::assets::get("node_modules/tailwindcss/package.json").is_none(),
+        "the embedded set must never contain a dependency tree"
     );
 }
 
