@@ -10,6 +10,7 @@ repository.workspace = true
 [dependencies]
 axum.workspace = true
 futures-util.workspace = true
+if-addrs.workspace = true
 mando-core.workspace = true
 mando-input.workspace = true
 qrcode.workspace = true

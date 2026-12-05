@@ -186,3 +186,82 @@ WebSocket), con `fmt` y `clippy -D warnings` limpios. `scripts/build-css.ts` ya
 no aplica al árbol Rust: no hay bundler ni PostCSS, y el CSS se genera con la
 CLI. Eso cierra la parte de T12 referida al CSS; la retirada de la vía Bun
 sigue pendiente allí.
+
+**L14 (verificación T5.1 y cierre de los tres defectos de T5, 2026-12-05):**
+T5.1-a, T5.1-b y T5.1-c quedan cerrados en `crates/mando-server` y en
+`web/build-css.sh`, sin tocar el frontend copiado ni la app Bun legacy.
+
+- **T5.1-c (motor del CSS fuera del árbol servido):** el `RustEmbed` lleva ahora
+  `#[exclude = "node_modules/**"]` (feature `include-exclude`) y
+  `web/build-css.sh` instala el motor en la raíz del repositorio en vez de en
+  `web/`. La instalación es a propósito la mínima: `npm pack` del único paquete
+  `tailwindcss@4.3.5` y extracción en `node_modules/tailwindcss`, porque un
+  `npm install` en la raíz arrastraría también las dependencias de la app Bun.
+  Comprobado en un proyecto de usar y tirar dentro de `/tmp`: con el motor en la
+  raíz la CLI compila la hoja; sin él falla con `Can't resolve 'tailwindcss' in
+  '…/web'`, así que la resolución ascendente desde la hoja funciona. `web/styles.css`
+  se regeneró byte a byte igual (`sha256
+  e57c93d8d877ab1b30c73752259580664b1430afb86c21b4194b6495d87c32c5`), sin diff.
+  Aviso para el futuro: la detección de fuentes de Tailwind recorre el
+  repositorio entero, no sólo `web/`, así que una palabra suelta en un
+  comentario del árbol Rust puede añadir una utilidad y romper esa igualdad; pasó
+  con la palabra inglesa de `text-transform` y se corrigió reescribiendo el
+  comentario. Sigue en disco el `web/node_modules` que dejó el build anterior
+  (ignorado por git y ya excluido del embed): el nuevo script no lo crea, pero
+  conviene borrarlo a mano, porque tapa la copia de la raíz al regenerar.
+- **T5.1-c (prueba):** `crates/mando-server/tests/assets.rs` crea
+  `web/node_modules/pkg/sentinel.txt` **y** `…/sentinel.js` (anidados, y con una
+  extensión servible el segundo, para que el 404 no se explique por el filtro de
+  extensiones), afirma 404 con cuerpo vacío en los dos y que
+  `assets::get("node_modules/pkg/sentinel.js")` no existe; un `Drop` borra el
+  directorio creado aunque falle una aserción, y sólo borra el padre si lo creó
+  el test. Comprueba además que `/admin` sigue sirviéndose, para que la exclusión
+  no sea demasiado ancha.
+- **T5.1-a (`/api/status`):** deja de ser un alias de `/health`. Forma exacta
+  (`/health` queda intacto):
+
+  ```json
+  {"status":"ok","time":"2026-12-05T11:58:47.320Z","localIp":"192.168.1.123","port":7399,"mdns":null,"gamepadClient":false,"activeControllers":0,"version":"0.1.0","protocol":1}
+  ```
+
+  `time` sale de `clock::iso8601_utc` (`SystemTime` → días civiles con la
+  fórmula de Hinnant, sin crate de fechas), con test contra valores epoch
+  conocidos (época, 2000-02-29, 2024-02-29, 2025-01-01, milisegundos) y contra
+  la forma fija de 24 caracteres. `localIp` se elige **una vez al arrancar** en
+  `router_with_state` con `network::local_ip()` (`if-addrs` 0.15.0): enumera IPv4
+  no internas y `network::pick_best_ip` decide sobre `&[NetworkEntry]`, función
+  pura con 13 tests de interfaces sintéticas (vacío → `127.0.0.1`, nombres
+  cableados e inalámbricos, virtuales/VPN/contenedor descartados con vuelta atrás
+  si no queda nada, privada antes que pública, primera candidata como último
+  recurso). Dos matices respecto del legacy: se añadió `virbr` a los marcadores
+  virtuales (puentes de libvirt, que el Bun se dejaba pasar) y se quitaron las
+  anclas de frontera de palabra de los prefijos cableados, porque ningún nombre
+  Linux real las cumple (`eth0`, `enp3s0`, `wlan0` siguen con un dígito); `wl`
+  entra como prefijo inalámbrico moderno. `mdns` es `null` hasta T6.
+  `gamepadClient`/`activeControllers` no están escritos a mano en el handler:
+  salen de `SharedState::pad_backend_available`, que T7 pondrá a `true`, y
+  entonces `activeControllers` es el número de sesiones conectadas (test con dos
+  sesiones y test tras liberar una).
+- **T5.1-b (`/api/layouts`):** lectura sola. `GET /api/layouts` →
+  `[{"id":"arcade-dpad","name":"…"},…,{"id":"default","name":"Xbox"},…]`, sacado
+  de los `layouts/*.json` embebidos más `$XDG_DATA_HOME/mando/layouts` (o
+  `~/.local/share/mando/layouts`), deduplicado por `id` con el de fábrica
+  ganando y ordenado por `id`. `GET /api/layouts/{id}` devuelve el JSON crudo,
+  primero del directorio de usuario y luego del conjunto embebido; un `id`
+  desconocido responde 404 `{"error":"Layout no encontrado"}`. El `{id}` se
+  valida contra `^[a-z0-9-]+$` antes de construir ninguna ruta. Tests: catálogo
+  con 9 layouts ordenados, JSON byte a byte igual al del árbol, 404 con el error
+  en español, y `/api/layouts/..%2f..%2fCargo.toml`, `/api/layouts/../Cargo.toml`
+  y sus variantes codificadas dan 404 sin leer el manifiesto; la fusión con el
+  directorio de usuario y el rechazo de rutas se prueban sobre el directorio
+  como parámetro, nunca mutando el entorno del proceso (en edición 2024
+  `set_var` es `unsafe` y está prohibido). Escribir, borrar y persistir por
+  dispositivo siguen siendo T10, con test de que `POST`/`DELETE`/`PUT` sobre
+  `/api/layouts` responden 405.
+- **Verificación:** `cargo run -p xtask -- ci` verde con **98 tests** (18
+  `mando-core`, 4 `mando-input`, 46 unitarios de `mando-server` —15 de sesión,
+  5 de reloj, 13 de red, 13 de layouts—, 8 de estáticos y QR, 3 de `health`,
+  6 de layouts por HTTP, 6 de status, 7 de WebSocket), con `fmt` y
+  `clippy --workspace --all-targets -D warnings` limpios. `if-addrs` declarado
+  como `if-addrs = "0.15"` en `[workspace.dependencies]` y usado con
+  `.workspace = true`.

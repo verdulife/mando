@@ -26,8 +26,13 @@ const CONTENT_TYPES: [(&str, &str); 12] = [
 ];
 
 /// The `web/` directory compiled into the binary.
+///
+/// `node_modules` is excluded because the stylesheet build installs tooling at
+/// the repository root: nothing that lives in a dependency tree may end up
+/// inside the served tree, neither embedded in a release nor readable in debug.
 #[derive(RustEmbed)]
 #[folder = "../../web"]
+#[exclude = "node_modules/**"]
 struct Embedded;
 
 /// A file ready to be sent to the browser.
@@ -61,6 +66,38 @@ pub fn get(path: &str) -> Option<Asset> {
 /// Whether any segment of `path` is `..`, which would escape `web/`.
 fn has_parent_segment(path: &str) -> bool {
     path.split(['/', '\\']).any(|segment| segment == "..")
+}
+
+/// Every embedded layout file, as `(file name, raw bytes)` pairs ordered by
+/// file name.
+///
+/// Only `layouts/*.json` is considered: the layout catalogue is read from the
+/// embedded set, never from the filesystem.
+#[must_use]
+pub fn layout_files() -> Vec<(String, Vec<u8>)> {
+    Embedded::iter()
+        .filter(|path| is_layout_path(path))
+        .filter_map(|path| {
+            let bytes = Embedded::get(&path)?.data.into_owned();
+            Some((path.into_owned(), bytes))
+        })
+        .collect()
+}
+
+/// Raw bytes of the embedded layout `id`, or [`None`] when it does not exist.
+#[must_use]
+pub fn layout_bytes(id: &str) -> Option<Vec<u8>> {
+    Embedded::get(&format!("layouts/{id}.json")).map(|file| file.data.into_owned())
+}
+
+/// Whether `path` is a layout file: `layouts/<name>.json`, no subdirectories.
+fn is_layout_path(path: &str) -> bool {
+    path.strip_prefix("layouts/").is_some_and(|name| {
+        !name.contains('/')
+            && std::path::Path::new(name)
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("json"))
+    })
 }
 
 /// `Content-Type` for the extension of the last segment of `path`.

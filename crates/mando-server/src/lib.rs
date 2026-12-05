@@ -4,13 +4,15 @@
 //! an in-memory request, or over a real socket, without duplicating setup.
 
 pub mod assets;
+pub mod clock;
+pub mod layouts;
+pub mod network;
 pub mod session;
 
 use axum::extract::rejection::JsonRejection;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, Path, Query, State};
-use axum::http::StatusCode;
-use axum::http::header;
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -20,9 +22,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::SystemTime;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
+use crate::layouts::LayoutSummary;
 use crate::session::{ClientSummary, Session, SessionManager};
 
 /// Port Mando listens on when nothing else is configured.
@@ -40,6 +44,11 @@ pub struct AppState {
     pub port: u16,
     /// Layout handed to new clients.
     pub default_layout: &'static str,
+    /// LAN address the panel hands to phones, or [`None`] to detect it at
+    /// startup.
+    pub local_ip: Option<&'static str>,
+    /// Whether a virtual pad backend exists yet (task T7).
+    pub pad_backend_available: bool,
 }
 
 impl AppState {
@@ -50,6 +59,8 @@ impl AppState {
             version,
             port,
             default_layout: DEFAULT_LAYOUT,
+            local_ip: None,
+            pad_backend_available: false,
         }
     }
 
@@ -57,6 +68,21 @@ impl AppState {
     #[must_use]
     pub const fn with_default_layout(mut self, layout: &'static str) -> Self {
         self.default_layout = layout;
+        self
+    }
+
+    /// Fixes the LAN address instead of detecting it, so a test or a supervisor
+    /// can pin it.
+    #[must_use]
+    pub const fn with_local_ip(mut self, local_ip: &'static str) -> Self {
+        self.local_ip = Some(local_ip);
+        self
+    }
+
+    /// Declares whether virtual pads are available, as task T7 will.
+    #[must_use]
+    pub const fn with_pad_backend_available(mut self, available: bool) -> Self {
+        self.pad_backend_available = available;
         self
     }
 }
@@ -70,6 +96,11 @@ pub struct SharedState {
     pub port: u16,
     /// Layout handed to new clients.
     pub default_layout: String,
+    /// LAN address the admin panel shows and encodes in the primary QR code.
+    pub local_ip: String,
+    /// Whether a virtual pad backend is available. Task T7 flips it on; until
+    /// then `/api/status` reports no pads.
+    pub pad_backend_available: bool,
     /// Every connected client.
     pub sessions: SessionManager,
 }
@@ -77,7 +108,7 @@ pub struct SharedState {
 /// Handle to the shared state, cloneable into handlers.
 pub type Shared = Arc<Mutex<SharedState>>;
 
-/// Body of `/health` and `/api/status`.
+/// Body of `/health`.
 #[derive(Debug, Clone, Serialize)]
 pub struct Health {
     /// Always `ok`: reaching this payload means the server is alive.
@@ -86,6 +117,34 @@ pub struct Health {
     pub version: &'static str,
     /// Port in use.
     pub port: u16,
+    /// Wire protocol revision spoken with the browser.
+    pub protocol: u32,
+}
+
+/// Body of `/api/status`, which the admin panel reads.
+///
+/// Every field here is used by `web/admin.html`: the panel takes the local IP
+/// and the port to build the primary URL, and shows the pad backend and the
+/// number of active controllers.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Status {
+    /// Always `ok`.
+    pub status: &'static str,
+    /// Server time, ISO 8601 UTC with milliseconds.
+    pub time: String,
+    /// LAN address a phone should open.
+    pub local_ip: String,
+    /// Port in use.
+    pub port: u16,
+    /// mDNS name once Avahi publication lands (task T6); always `null` for now.
+    pub mdns: Option<String>,
+    /// Whether a virtual pad backend is available.
+    pub gamepad_client: bool,
+    /// Number of pads handed to connected devices.
+    pub active_controllers: usize,
+    /// Binary version.
+    pub version: &'static str,
     /// Wire protocol revision spoken with the browser.
     pub protocol: u32,
 }
@@ -111,14 +170,20 @@ pub fn router_with_state(app: AppState) -> (Router, Shared) {
         version: app.version,
         port: app.port,
         default_layout: app.default_layout.to_owned(),
+        local_ip: app
+            .local_ip
+            .map_or_else(network::local_ip, std::string::ToString::to_string),
+        pad_backend_available: app.pad_backend_available,
         sessions: SessionManager::new(),
     }));
 
     let router = Router::new()
         .route("/health", get(health))
-        .route("/api/status", get(health))
+        .route("/api/status", get(status))
         .route("/api/clients", get(list_clients))
         .route("/api/clients/{player_id}/settings", post(update_settings))
+        .route("/api/layouts", get(list_layouts))
+        .route("/api/layouts/{id}", get(get_layout))
         .route("/api/qr", get(qr_code))
         .route("/ws", get(websocket_upgrade))
         .route("/", get(index))
@@ -143,6 +208,50 @@ async fn health(State(shared): State<Shared>) -> Json<Health> {
         port: state.port,
         protocol: mando_core::PROTOCOL_VERSION,
     })
+}
+
+/// Everything the admin panel needs about this server.
+async fn status(State(shared): State<Shared>) -> Json<Status> {
+    let state = lock(&shared);
+    let pad_backend_available = state.pad_backend_available;
+    Json(Status {
+        status: "ok",
+        time: clock::iso8601_utc(SystemTime::now()),
+        local_ip: state.local_ip.clone(),
+        port: state.port,
+        mdns: None,
+        gamepad_client: pad_backend_available,
+        // No pad exists before the `uinput` backend lands in T7.
+        active_controllers: if pad_backend_available {
+            state.sessions.len()
+        } else {
+            0
+        },
+        version: state.version,
+        protocol: mando_core::PROTOCOL_VERSION,
+    })
+}
+
+/// The layout catalogue: built-in layouts plus the user directory.
+async fn list_layouts() -> Json<Vec<LayoutSummary>> {
+    Json(layouts::list(layouts::user_directory().as_deref()))
+}
+
+/// One layout, exactly as stored, so the frontend can render it unchanged.
+async fn get_layout(Path(id): Path<String>) -> Response {
+    let Some(bytes) = layouts::find(layouts::user_directory().as_deref(), &id) else {
+        debug!(%id, "layout no encontrado");
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Layout no encontrado" })),
+        )
+            .into_response();
+    };
+    (
+        [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
+        bytes,
+    )
+        .into_response()
 }
 
 async fn list_clients(State(shared): State<Shared>) -> Json<Vec<ClientSummary>> {
