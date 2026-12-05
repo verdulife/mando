@@ -118,6 +118,32 @@ le añaden funciones). La duplicación es deliberada y temporal: desaparece en T
 cuando se retire la vía Bun. El `styles.css` generado se copia tal cual; el
 pipeline PostCSS con `@source` de ruta absoluta es problema de T12, no de T5.
 
+**L12 (revisión nativa de T5 y hallazgos, 2026-12-05):** revisión
+`review-80e5dc286dea04ac` cerrada aprobada, autoridad consumida, entrega sujeta a
+la política normal del repositorio. `reviewDue` lo levantó el propio servidor por
+`web/build-css.sh` (script de shell ejecutable que instala dependencias npm), no
+por la escalada del agente, que había sido excesiva. Hallazgos no bloqueantes
+tratados como trabajo posterior separado, nunca como motivo para repetir la
+revisión de este candidato:
+
+- **T5.1-a (real, de T5):** `/api/status` sigue apuntando al handler de health,
+así que no devuelve `localIp`, `mdns`, `gamepadClient` ni `activeControllers`.
+El panel admin construye el QR principal con `status.localIp`, o sea
+`http://undefined:<puerto>/`. La vía primaria de T6 no puede funcionar hasta
+arreglarlo.
+- **T5.1-b (real, adelanta parte de T10):** `mando-gamepad` hace
+`fetch('/api/layouts/{id}')` al renderizar y esa ruta no existe todavía, así que
+la página principal no llega a conectar. La paridad «el frontend funciona sin
+cambios» no es cierta hasta que exista al menos la lectura de layouts.
+- **T5.1-c (real, mío):** `rust-embed` embebe `web/` entero y `web/build-css.sh`
+instala el motor de Tailwind en `web/node_modules`, dentro de esa carpeta: en
+release esos archivos se compilarían dentro del binario y en debug serían
+servibles. Hay que excluir `node_modules` del embed y sacar la instalación del
+árbol servido.
+- Resto de hallazgos (XSS en el panel copiado, service worker cache-first sobre
+`/api/`, aserción débil del QR por defecto) quedan como deuda del frontend
+heredado, que se reescribe o se retira en T12.
+
 **L11 (verificación T5, 2026-12-05):** estáticos embebidos, panel admin y QR
 entregados. `web/` es igual a `src/public/` salvo dos cosas: las dos líneas
 `@source` de `web/styles-input.css`, que pasan de rutas absolutas de Windows a
