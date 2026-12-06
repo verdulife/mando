@@ -223,16 +223,25 @@ class MandoPreview extends HTMLElement {
 
   _paintElement(id, element, { fill, stroke, strokeWidth }) {
     const painted = this._painted.get(id) || {}
+    // The face buttons, the D-pad and the two centre buttons are `<g>` in the
+    // artwork, and their child carries its own `stroke` and `fill`. A presentation
+    // attribute on the child beats a value inherited from the group, so painting
+    // the group alone lit nothing: the change has to reach every painted
+    // descendant, and inline style is what outranks those attributes.
+    const targets = [
+      element,
+      ...element.querySelectorAll('path, circle, rect, ellipse, line, polygon')
+    ]
     if (fill !== undefined && painted.fill !== fill) {
-      element.style.fill = fill
+      for (const target of targets) target.style.fill = fill
       painted.fill = fill
     }
     if (stroke !== undefined && painted.stroke !== stroke) {
-      element.style.stroke = stroke
+      for (const target of targets) target.style.stroke = stroke
       painted.stroke = stroke
     }
     if (strokeWidth !== undefined && painted.strokeWidth !== strokeWidth) {
-      element.style.strokeWidth = strokeWidth
+      for (const target of targets) target.style.strokeWidth = strokeWidth
       painted.strokeWidth = strokeWidth
     }
     this._painted.set(id, painted)
