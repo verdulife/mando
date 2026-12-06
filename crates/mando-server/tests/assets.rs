@@ -78,6 +78,13 @@ async fn admin_serves_the_admin_panel() {
 /// card carried them. Green only when the panel is device-first: one `+` control
 /// that opens the connect modal, and a chip that says nothing but whether the
 /// server answers.
+///
+/// Red again when the panel is refined: the footer carries the running version,
+/// the empty state offers its own way to connect, and the artwork draws the eight
+/// D-pad and face buttons as buttons instead of clipped outlines. The footer is
+/// red while `app-version` does not exist, the empty-state block is red while its
+/// button does not, and the artwork is red while its `<mask>` and `mask="url(…)"`
+/// remain.
 #[tokio::test]
 async fn admin_serves_the_device_first_panel() {
     let reply = get("/admin").await;
@@ -131,11 +138,64 @@ async fn admin_serves_the_device_first_panel() {
         assert!(body.contains(id), "the panel needs {id}");
     }
 
+    // The empty state is the whole page when nothing is connected, so it carries
+    // its own way into the dialog instead of pointing at the `+` in the header.
+    let empty_start = body
+        .find("id=\"clients-empty\"")
+        .expect("the panel needs the empty state");
+    let empty = &body[empty_start..empty_start + 700.min(body.len() - empty_start)];
+    assert!(
+        empty.contains("id=\"connect-empty\""),
+        "the empty state must offer the button that opens the connect dialog"
+    );
+    assert!(
+        empty.contains("Ningún dispositivo conectado"),
+        "the empty state must say, in Spanish, that no device is connected"
+    );
+
+    // The footer: the running version and the way to the source. The version is
+    // read from `/api/status`, so the number never lives in the markup.
+    assert!(
+        body.contains("id=\"app-version\""),
+        "the footer must carry the element the running version is written into"
+    );
+    assert!(
+        body.contains("status.version"),
+        "the footer version must come from /api/status, never from the markup"
+    );
+    assert!(
+        !body.contains("v0.1.0"),
+        "the version must not be hardcoded in the panel"
+    );
+    assert!(
+        body.contains("https://github.com/verdulife/mando"),
+        "the footer must link to the project"
+    );
+
     // The QR and the URLs are fetched when the modal opens, so no timer stands in
     // for them any more.
     assert!(
         !body.contains("setInterval"),
         "the ten-second status poll must be gone: the push channel reports the state"
+    );
+
+    // The eight controls the artwork drew as hollow symbols. The preview paints
+    // them by id, so both halves matter: the ids stay, and the mask that clipped
+    // their stroke away does not.
+    let artwork = get("/preview/gamepad.svg").await;
+    assert_eq!(artwork.status, StatusCode::OK);
+    let artwork = artwork.text();
+    for id in [
+        "DUp", "DRight", "DDown", "DLeft", "BTop", "BRight", "BBottom", "BLeft",
+    ] {
+        assert!(
+            artwork.contains(&format!("id=\"{id}\"")),
+            "the preview paints the {id} control by that id"
+        );
+    }
+    assert!(
+        !artwork.contains("<mask") && !artwork.contains("mask=\"url("),
+        "the D-pad and the face buttons must be drawn as buttons, so the artwork must carry no mask"
     );
 }
 

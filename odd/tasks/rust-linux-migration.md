@@ -57,6 +57,7 @@ compartidas, que es lo que hace válida esta afirmación.
 | T12 | Actualizar `AGENTS.md`/`ARCHITECTURE.md` para la variante Rust | S1 | inline | pendiente |
 | T13 | Vista previa en vivo en el panel admin: canal de solo lectura `/ws/admin` (snapshot, actualizaciones por cambio, `gone`, coalescencia de ejes a 30 Hz) y las cuatro direcciones del D-pad que el mando virtual no declaraba | S1 | inline | pendiente |
 | T14 | Panel de administración con los dispositivos como protagonistas: el estado en línea en la cabecera, la conexión tras un botón `+` con modal y el creador de layouts dentro de cada tarjeta | S1 | inline | pendiente |
+| T15 | Panel de administración afinado: el D-pad y los cuatro botones del dibujo se leen como botones, los sticks dejan de estar huecos, la cabecera se queda con el nombre, el estado vacío ofrece su propio botón y el pie trae la versión viva y el enlace al proyecto | S1 | inline | ✔ L40 |
 
 ## Log
 
@@ -2518,3 +2519,97 @@ canal `/ws/admin`, el parcheo por dispositivo y el refresco del catálogo.
   no cambia y ningún test lo afirma, pero la frase es falsa y `src/lib.rs` no estaba
   en las superficies de este cambio. Nada de la API se ha tocado: `/api/status`
   mantiene todos sus campos.
+
+**L40 (T15: el D-pad y los cuatro botones se leen como botones, los sticks dejan
+de estar huecos y los textos del panel se limpian, 2026-12-06):** la petición fue
+de acabado, no de estructura nueva: «que el D-pad y los cuatro botones se lean
+como botones, rellenar los interiores de los sticks y limpiar los textos». No se
+tocó nada fuera de `web/` y del test de estáticos.
+
+- **Los ocho controles eran símbolos huecos.** Cada uno de `DUp`, `DRight`,
+  `DDown`, `DLeft`, `BTop`, `BRight`, `BBottom` y `BLeft` era un `<g>` con un
+  `<mask id="path-N-inside-M">` (la numeración de Figma salta del 11 al 13) y un
+  `<path>` cuyo trazo quedaba recortado por esa máscara. Se han ido las ocho
+  máscaras con sus `id`, el atributo `mask="url(#…)"` de cada `<path>` y el
+  `path-N-inside-M` que ya no referencia nadie. El `d` de los ocho no cambia: se
+  comparó contra `HEAD` y los ocho valores son idénticos y en el mismo orden, así
+  que esto es hacer visible lo que estaba dibujado, no redibujarlo.
+- **Atributos exactos de los ocho `<path>`:** `fill="currentColor"`,
+  `fill-opacity="0.10"`, `stroke="currentColor"`, `stroke-width="3"`. El
+  `stroke-width` baja de 6 a 3 porque era 6 justamente para que la máscara
+  dejara medio trazo visible; sin máscara, 3 es el mismo grosor que el resto del
+  dibujo. Todo sigue en `currentColor` para que el componente pueda pisarlo.
+- **Los sticks.** `LeftStick` y `RightStick` pasan de `fill="rgba(0,0,0,0)"` a
+  `fill="currentColor" fill-opacity="0.10"`; `LStickDot` y `RStickDot`, a
+  `fill="currentColor" fill-opacity="0.18"` para que un stick movido muestre algo
+  dentro. Los trazos no se tocan, incluido el `stroke="rgba(255,255,255,0)"`
+  invisible de los dos puntos.
+- **Lo que el cambio de dibujo obligó a tocar en el componente.**
+  `mando-preview.js` solo cambia dos cosas. Una es el comentario de cabecera,
+  que ya no habla de máscaras: el shadow root sigue siendo lo que aísla los
+  `id` de dos mandos en la misma página. La otra es el relleno al pulsar:
+  `fill-opacity` **multiplica** al `fill`, no lo sustituye, así que un
+  `style.fill = rgba(96,165,250,0.9)` sobre un `fill-opacity="0.10"` habría
+  llegado al 9 % de azul y la pulsación se habría visto solo en el trazo.
+  `_paintElement` acepta `fillOpacity`, lo pone a `1` mientras el botón está
+  pulsado y lo devuelve a vacío al soltar — con vacío vuelve a mandar el
+  `0.10` del dibujo —, y lo guarda en `_painted` como los otros valores. Es la
+  única forma de que la pulsación siga viéndose con los atributos pedidos.
+- **Textos.** La cabecera es solo `<h1 class="text-2xl">Mando</h1>`: se va el
+  `<p>Panel de administración</p>` y con él el `div` que lo agrupaba. Se va el
+  `<h2>Dispositivos conectados</h2>` de encima de la rejilla, porque las tarjetas
+  ya dicen lo que son.
+- **Estado vacío.** Un bloque centrado con `mt-24`, una frase
+  (`<p id="clients-empty-text">Ningún dispositivo conectado.</p>`) y un
+  `<button id="connect-empty">Conectar un dispositivo</button>` que llama al
+  mismo `openConnectDialog` que el `+` de la cabecera. La frase vive en su propio
+  elemento porque `updateEmptyState()` escribía el aviso con `textContent` sobre
+  el contenedor, y eso habría borrado el botón en el primer repintado; ahora
+  cambia el texto y el `hidden` del contenedor. El aviso inicial es la propia
+  frase de vacío (antes era un «Conectando con el servidor...» que duraba hasta
+  que abría el socket), y sin conexión sigue diciendo «Sin conexión con el
+  servidor. Reintentando...».
+- **Pie.** `<footer>` con dos cosas: `<span id="app-version">Mando</span>` y un
+  enlace a `https://github.com/verdulife/mando` etiquetado «Código en GitHub»
+  (`target="_blank" rel="noreferrer"`). La versión no está en el marcado:
+  `loadVersion()` pide `/api/status` una vez en `boot()` y escribe
+  `` `Mando v${status.version}` ``; si la petición falla, el pie se queda en
+  «Mando» antes que enseñar un número que no puede sostener. No hay ningún
+  intervalo: el único `setTimeout` es el reintento de dos segundos del canal de
+  administración. Para que el pie caiga al fondo, el contenedor pasa a
+  `min-h-full flex flex-col` y `<main>` a `flex-1`; el `body` conserva su
+  `h-screen overflow-y-auto p-6`, que es su propio contenedor de scroll.
+- **CSS y caché.** `./web/build-css.sh` regenerado. Utilidades nuevas en el
+  artefacto: `border-t`, `inline-flex`, `min-h-full`, `mt-24`, `pt-4`; desaparece
+  la utilidad de relleno de la tarjeta del estado vacío, que era su único uso. No
+  se inventó ningún color:
+  el botón usa `bg-accent`/`text-white` como el `+`, el pie `text-muted`,
+  `border-panel-border` y `hover:text-text`, todos del tema. `CACHE_NAME` sube a
+  `mando-v8`.
+- **Test.** Se amplía `crates/mando-server/tests/assets.rs::admin_serves_the_device_first_panel`
+  con tres bloques: el pie (`id="app-version"`, la presencia de `status.version`
+  y la **ausencia** de `v0.1.0`, que es lo que impide volver a escribir el número
+  a mano, y la URL del repositorio), el estado vacío (`id="connect-empty"` y la
+  frase en español dentro del bloque) y el dibujo servido (los ocho `id` siguen
+  ahí, y no queda ni `<mask` ni `mask="url(`). Entorno rojo observado con el
+  árbol anterior: el test falla en «the empty state must offer the button that
+  opens the connect dialog», que es la primera aserción nueva del bloque. La de
+  la máscara se comprobó sobre el fichero de `HEAD`, sin volver a mutar el árbol:
+  `git show HEAD:web/preview/gamepad.svg` trae ocho `<mask` y ocho `mask="url(`,
+  y el test exige cero, así que también habría fallado; hoy quedan cero. El
+  número de tests **no cambia** (253, los mismos que L39) porque es una
+  ampliación, no un test nuevo.
+- **Evidencia visual.** `web/preview/gamepad.svg` renderizado con
+  `rsvg-convert 2.63.4` a 700 px y compuesto sobre `#0a0a0a`: antes los ocho
+  controles desaparecían —su máscara recortaba el trazo hasta dejarlo en
+  nada—, ahora se leen como botones con cuerpo, y los sticks se ven como un
+  disco relleno con un punto más claro dentro. Comprobado por píxel: el cuerpo
+  del stick compone a `(32,32,32)` sobre el panel y el punto a `(67,68,70)`.
+- **Verificación.** `cargo run -p xtask -- ci` verde con **253 tests** (25
+  `mando-app`, 5 de AppImage, 11 de instalador, 1 de sonda real, 24 `mando-core`,
+  24 `mando-input`, 9 de integración de `mando-input`, 83 unitarios de
+  `mando-server`, 8 de admin, 11 de estáticos y QR, 8 de descubrimiento, 3 de
+  `health`, 10 de layouts, 2 de mando, 3 de rumble, 6 de status, 1 de avisos, 19 de
+  WebSocket) con `fmt --all --check` y
+  `clippy --workspace --all-targets -- -D warnings` limpios. `gamepad-source.svg`
+  no se ha tocado.

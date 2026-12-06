@@ -5,23 +5,20 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="theme-color" content="#0a0a0a">
-  <title>Mando - Panel de administración</title>
+  <title>Mando</title>
   <link rel="stylesheet" href="/styles.css">
   <script type="module" src="/components/mando-preview.js"></script>
   <script type="module" src="/layout-builder.js"></script>
 </head>
 
 <body class="bg-bg text-text h-screen overflow-y-auto p-6 leading-relaxed font-sans">
-  <div class="max-w-7xl mx-auto flex flex-col gap-5">
+  <div class="max-w-7xl w-full mx-auto min-h-full flex flex-col gap-5">
     <!-- The header says the product name and, on the right, the only two controls
          the page needs: whether the server answers, and the way to connect a
          device. The address, the port and the pad backend live in the dialog,
          not here. -->
     <header class="flex items-center justify-between gap-4">
-      <div>
-        <h1 class="text-2xl mb-1">Mando</h1>
-        <p class="text-muted">Panel de administración</p>
-      </div>
+      <h1 class="text-2xl">Mando</h1>
       <div class="flex items-center gap-3">
         <span id="status-chip" class="flex items-center gap-2 px-3 py-1.5 bg-panel border border-panel-border rounded-full text-sm text-muted">
           <span id="status-dot" class="w-2 h-2 rounded-full bg-muted"></span>
@@ -32,12 +29,24 @@
     </header>
 
     <!-- The devices are the page: one large card each, the drawing centred and
-         the controls tucked under it. -->
-    <main class="flex flex-col gap-4">
-      <h2 class="text-sm text-muted uppercase tracking-wider">Dispositivos conectados</h2>
+         the controls tucked under it. No heading sits above the grid, because it
+         would only repeat what the cards say. -->
+    <main class="flex flex-col gap-4 flex-1">
       <div id="clients-list" class="grid grid-cols-1 xl:grid-cols-2 gap-5 items-start"></div>
-      <div id="clients-empty" class="bg-panel border border-panel-border rounded-xl p-8 text-muted text-center">Conectando con el servidor...</div>
+      <!-- The empty page: one sentence and one way in, pushed down so it lands in
+           the middle of the space the cards would occupy. -->
+      <div id="clients-empty" class="mt-24 text-center">
+        <p id="clients-empty-text" class="text-muted">Ningún dispositivo conectado.</p>
+        <button id="connect-empty" type="button" class="mt-5 inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-accent text-white font-semibold hover:brightness-110 transition-all cursor-pointer">Conectar un dispositivo</button>
+      </div>
     </main>
+
+    <!-- The footer closes the page with what the server says about itself: the
+         version it is running and where the project lives. -->
+    <footer class="flex flex-wrap items-center justify-between gap-3 pt-4 border-t border-panel-border text-sm text-muted">
+      <span id="app-version">Mando</span>
+      <a href="https://github.com/verdulife/mando" target="_blank" rel="noreferrer" title="Abrir el repositorio del proyecto" class="hover:text-text transition-colors">Código en GitHub</a>
+    </footer>
   </div>
 
   <!-- Native modal: Escape, the close button and a click on the backdrop are
@@ -66,10 +75,20 @@
     let _pads = new Map()
     let _adminSocket = null
     let _reconnect = null
-    let _emptyNotice = 'Conectando con el servidor...'
+    let _emptyNotice = 'Ningún dispositivo conectado.'
 
     async function fetchLayouts() {
       try { const res = await fetch('/api/layouts'); _layouts = await res.json(); } catch { _layouts = []; }
+    }
+
+    // The running version is not written into the markup: the footer asks the
+    // server once on load. If the request fails the footer keeps the product name
+    // alone, rather than a number it cannot vouch for.
+    async function loadVersion() {
+      const status = await fetchStatus();
+      if (status && status.version) {
+        document.getElementById('app-version').textContent = `Mando v${status.version}`;
+      }
     }
 
     // `layout-builder.js` calls this after saving a layout: the catalogue changed,
@@ -286,11 +305,12 @@
     }
 
     // The empty state is the only thing that knows the count: the header stopped
-    // showing it.
+    // showing it. Its sentence changes, never its structure, so the button that
+    // opens the dialog survives every repaint.
     function updateEmptyState() {
       const empty = document.getElementById('clients-empty');
+      document.getElementById('clients-empty-text').textContent = _emptyNotice;
       if (_pads.size === 0) {
-        empty.textContent = _emptyNotice;
         empty.classList.remove('hidden');
       } else {
         empty.classList.add('hidden');
@@ -312,7 +332,7 @@
 
       socket.addEventListener('open', () => {
         setServerState(true);
-        _emptyNotice = 'Ningún dispositivo conectado. Pulsa + para conectar uno.';
+        _emptyNotice = 'Ningún dispositivo conectado.';
         updateEmptyState();
       });
 
@@ -342,7 +362,10 @@
 
     function wireConnectDialog() {
       const dialog = document.getElementById('connect-dialog');
+      // Two ways into the same modal: the `+` in the header and the button of the
+      // empty state, which is the only thing on the page when no pad is on.
       document.getElementById('connect-button').addEventListener('click', openConnectDialog);
+      document.getElementById('connect-empty').addEventListener('click', openConnectDialog);
       document.getElementById('connect-close').addEventListener('click', closeConnectDialog);
       // Escape and the backdrop are two different paths: the browser closes on
       // Escape by itself, and a click on the backdrop arrives at the `<dialog>`
@@ -355,6 +378,7 @@
     async function boot() {
       wireConnectDialog();
       await fetchLayouts();
+      await loadVersion();
       updateEmptyState();
       connectAdmin();
     }

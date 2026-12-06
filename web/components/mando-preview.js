@@ -1,11 +1,11 @@
 // Live preview of one pad for the admin panel.
 //
 // The artwork in `web/preview/gamepad.svg` carries fixed ids (`BBottom`, `L1`,
-// `LeftStick`…) and masks that reference them by id. Two copies in one document
-// would collide — the second pad would paint the first one's buttons — so every
-// instance renders the same markup inside its own shadow root, where ids and
-// `url(#…)` references are scoped to that root. That is what lets several pads be
-// on screen at once without touching the artwork.
+// `LeftStick`…) that the component looks up. Two copies in one document would
+// collide — the second pad would paint the first one's buttons — so every
+// instance renders the same markup inside its own shadow root, where ids are
+// scoped to that root. That is what lets several pads be on screen at once
+// without touching the artwork.
 //
 // The component knows nothing about sockets: the panel assigns `state` and the
 // component paints. It shows the visual only — no numbers, no labels, no text.
@@ -213,7 +213,12 @@ class MandoPreview extends HTMLElement {
 
       this._paintElement(id, element, {
         fill: on ? PRESSED_FILL : '',
-        stroke: on ? PRESSED_STROKE : ''
+        stroke: on ? PRESSED_STROKE : '',
+        // The D-pad and the face buttons carry a `fill-opacity` so their resting
+        // body is a hint instead of a block. `fill-opacity` multiplies whatever
+        // `fill` is, it is not replaced by it, so a press has to lift it back to
+        // opaque or the blue would arrive at a tenth of its strength.
+        fillOpacity: on ? '1' : ''
       })
     }
 
@@ -221,7 +226,7 @@ class MandoPreview extends HTMLElement {
     this._stick('RightStick', 'RStickDot', axes.rightX, axes.rightY)
   }
 
-  _paintElement(id, element, { fill, stroke, strokeWidth }) {
+  _paintElement(id, element, { fill, stroke, strokeWidth, fillOpacity }) {
     const painted = this._painted.get(id) || {}
     // The face buttons, the D-pad and the two centre buttons are `<g>` in the
     // artwork, and their child carries its own `stroke` and `fill`. A presentation
@@ -243,6 +248,10 @@ class MandoPreview extends HTMLElement {
     if (strokeWidth !== undefined && painted.strokeWidth !== strokeWidth) {
       for (const target of targets) target.style.strokeWidth = strokeWidth
       painted.strokeWidth = strokeWidth
+    }
+    if (fillOpacity !== undefined && painted.fillOpacity !== fillOpacity) {
+      for (const target of targets) target.style.fillOpacity = fillOpacity
+      painted.fillOpacity = fillOpacity
     }
     this._painted.set(id, painted)
   }
