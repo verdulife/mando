@@ -533,14 +533,14 @@
     }
 
     // The grid's shape follows how many pads are on screen, written as custom
-    // properties on the container: two columns for one to four, three for five or
-    // six, four from seven; one row up to two pads and two from three. Past eight
-    // pads the shape stops growing and the grid scrolls, which is what keeps the
-    // header where it is.
+    // properties on the container: a single pad owns the whole area, two to four
+    // share it in two columns, three for five or six, four from seven; one row up to
+    // two pads and two from three. Past eight pads the shape stops growing and the
+    // grid scrolls, which is what keeps the header where it is.
     function shapeGrid() {
       const count = _pads.size;
       const list = document.getElementById('clients-list');
-      list.style.setProperty('--cols', String(count >= 7 ? 4 : count >= 5 ? 3 : 2));
+      list.style.setProperty('--cols', String(count >= 7 ? 4 : count >= 5 ? 3 : count === 1 ? 1 : 2));
       list.style.setProperty('--rows', String(count >= 3 ? 2 : 1));
       list.classList.toggle('is-scrollable', count > 8);
     }

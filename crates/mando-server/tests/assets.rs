@@ -759,12 +759,14 @@ async fn admin_grid_fills_the_window_and_follows_the_pad_count() {
         );
     }
 
-    // The shape is written from the pad count, on the grid container itself.
+    // The shape is written from the pad count, on the grid container itself. A lone
+    // pad takes the whole area instead of half of an empty second column.
     for marker in [
         "style.setProperty('--cols'",
         "style.setProperty('--rows'",
         "classList.toggle('is-scrollable'",
         "_pads.size",
+        "count === 1 ? 1 : 2",
     ] {
         assert!(
             body.contains(marker),
