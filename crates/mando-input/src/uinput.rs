@@ -141,8 +141,15 @@ pub const fn button_code(button: PadButton) -> KeyCode {
     match button {
         PadButton::A => KeyCode::BTN_SOUTH,
         PadButton::B => KeyCode::BTN_EAST,
-        PadButton::X => KeyCode::BTN_NORTH,
-        PadButton::Y => KeyCode::BTN_WEST,
+        // Two conventions disagree here. The kernel header names these codes after
+        // positions and defines `BTN_X == BTN_NORTH`, which is what this mapping used
+        // to follow. But the consumers that matter read the *left* button as
+        // `BTN_WEST`: reported from use, with the header's naming, pressing X showed up
+        // as Y in a gamepad tester and in games. So the phone's X, drawn on the left,
+        // goes to `BTN_WEST`, and Y, drawn on top, to `BTN_NORTH`.
+        // Do not restore the header naming without testing in a real consumer first.
+        PadButton::X => KeyCode::BTN_WEST,
+        PadButton::Y => KeyCode::BTN_NORTH,
         PadButton::LeftShoulder => KeyCode::BTN_TL,
         PadButton::RightShoulder => KeyCode::BTN_TR,
         PadButton::Back => KeyCode::BTN_SELECT,
@@ -230,14 +237,41 @@ pub fn trigger_value(value: f32) -> i32 {
     (clamped * 255.0).round() as i32
 }
 
+/// Whether this axis is one of the two vertical sticks.
+///
+/// The pair is where the browser's convention and the kernel's meet, and the only
+/// two axes whose reading has to change sign on the way to the device.
+#[must_use]
+pub const fn is_vertical_stick(axis: PadAxis) -> bool {
+    matches!(axis, PadAxis::LeftY | PadAxis::RightY)
+}
+
 /// Kernel value of one axis reading, scaled by that axis' own range.
+///
+/// This is the single place the two conventions meet, and the only place one
+/// becomes the other:
+///
+/// * the browser sends `leftY`/`rightY` **positive upwards** — `mando-joystick`
+///   negates the pointer delta before dispatching — and `leftX`/`rightX` positive
+///   to the right;
+/// * the kernel's `ABS_Y`/`ABS_RY` on an Xbox 360 pad run from **minimum at the
+///   top** to maximum at the bottom, which is how SDL and the Gamepad API read
+///   them, while `ABS_X`/`ABS_RX` run minimum left, maximum right.
+///
+/// So a positive vertical reading is the axis minimum and is negated here, once,
+/// before the scale is applied (negating first keeps both rails exact: `-1.0` must
+/// reach `STICK_MAX`). The horizontal axes already agree and are passed through,
+/// and the D-pad is not an axis at all: it resolves to `BTN_DPAD_*` in
+/// `mando_core::pad`.
 #[must_use]
 pub fn axis_value(axis: PadAxis, value: f32) -> i32 {
     if axis.is_trigger() {
-        trigger_value(value)
-    } else {
-        stick_value(value)
+        return trigger_value(value);
     }
+    if is_vertical_stick(axis) {
+        return stick_value(-value);
+    }
+    stick_value(value)
 }
 
 /// One command for the thread that owns the device.
@@ -748,8 +782,10 @@ mod tests {
         let expected = [
             (PadButton::A, KeyCode::BTN_SOUTH),
             (PadButton::B, KeyCode::BTN_EAST),
-            (PadButton::X, KeyCode::BTN_NORTH),
-            (PadButton::Y, KeyCode::BTN_WEST),
+            // Positional convention, see `button_code`: X is the left button and the
+            // consumers read that as `BTN_WEST`.
+            (PadButton::X, KeyCode::BTN_WEST),
+            (PadButton::Y, KeyCode::BTN_NORTH),
             (PadButton::LeftShoulder, KeyCode::BTN_TL),
             (PadButton::RightShoulder, KeyCode::BTN_TR),
             (PadButton::Back, KeyCode::BTN_SELECT),
@@ -905,14 +941,64 @@ mod tests {
     /// Red when a trigger reading is scaled as a stick, or a stick as a
     /// trigger, which is what happens if the range choice stops following
     /// `PadAxis::is_trigger`.
+    ///
+    /// The two vertical sticks are left out of the "full reading reaches the
+    /// maximum" half on purpose: their sign is inverted between the browser and
+    /// the kernel, and
+    /// `the_vertical_sticks_are_inverted_between_browser_and_kernel` pins that
+    /// direction exactly instead of allowing either rail here.
     #[test]
     fn each_axis_reading_uses_the_scale_of_its_own_range() {
         for axis in ALL_AXES {
             let (_, maximum) = axis_range(axis);
             assert_eq!(axis_value(axis, 0.0), 0, "{axis:?} must rest at zero");
+            if matches!(axis, PadAxis::LeftY | PadAxis::RightY) {
+                continue;
+            }
             assert_eq!(axis_value(axis, 1.0), maximum, "{axis:?}");
         }
         assert_eq!(axis_value(PadAxis::LeftX, -1.0), STICK_MIN);
         assert_eq!(axis_value(PadAxis::LeftTrigger, 1.0), TRIGGER_MAX);
+    }
+
+    /// Red when the two conventions are left to meet without a translation: the
+    /// browser sends `leftY`/`rightY` positive upwards (`mando-joystick` negates
+    /// the pointer delta) while the kernel's `ABS_Y`/`ABS_RY` run from minimum at
+    /// the top, so a positive reading has to become the minimum. Red also when the
+    /// horizontal axes are caught by the same rule — X is positive to the right on
+    /// both sides — and when the inversion loses the scale: only the sign may
+    /// change.
+    #[test]
+    fn the_vertical_sticks_are_inverted_between_browser_and_kernel() {
+        for axis in [PadAxis::LeftY, PadAxis::RightY] {
+            assert_eq!(
+                axis_value(axis, 1.0),
+                STICK_MIN,
+                "{axis:?} at 1.0 is up, which is the minimum"
+            );
+            assert_eq!(
+                axis_value(axis, -1.0),
+                STICK_MAX,
+                "{axis:?} at -1.0 is down, which is the maximum"
+            );
+            assert_eq!(axis_value(axis, 0.0), 0, "{axis:?} must rest in the middle");
+        }
+        for axis in [PadAxis::LeftX, PadAxis::RightX] {
+            assert_eq!(
+                axis_value(axis, 1.0),
+                STICK_MAX,
+                "{axis:?} at 1.0 is right, which is the maximum"
+            );
+            assert_eq!(
+                axis_value(axis, -1.0),
+                STICK_MIN,
+                "{axis:?} at -1.0 is left, which is the minimum"
+            );
+        }
+        assert_eq!(
+            axis_value(PadAxis::LeftY, 0.5),
+            STICK_MIN / 2,
+            "half travel keeps the scale and only flips the sign"
+        );
     }
 }

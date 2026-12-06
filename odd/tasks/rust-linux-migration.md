@@ -2369,3 +2369,62 @@ abierta, que es casi siempre, no es un test.
   WebSocket), con `fmt` y `clippy --workspace --all-targets -D warnings` limpios,
   medido con un mando ajeno vivo en la máquina. `web/styles.css` no se ha
   regenerado: esta rebanada no toca ninguna hoja ni ninguna clase.
+
+**L38 (T13.4: la Y de los dos sticks iba al revés en el mando virtual, 2026-12-06):**
+confirmado con el juego y con un lector de la Gamepad API. El eje vertical de los dos
+sticks se movía al contrario de la mano, y no era el preview: era el cruce entre dos
+convenciones que nadie traducía.
+
+- **Las dos convenciones.** El navegador manda `leftY`/`rightY` **positivo hacia
+  arriba**: `web/components/mando-joystick.js` niega el delta del puntero antes de
+  despachar. El kernel, en un mando tipo Xbox 360, hace correr `ABS_Y`/`ABS_RY` desde
+  el **mínimo arriba** hasta el máximo abajo, y así lo leen SDL y la Gamepad API. Un
+  valor positivo que se pasaba tal cual llegaba al tope de la Y, o sea «abajo»:
+  `axis_input` recortaba y no traducía nada, y el backend escribía el mismo signo.
+  En horizontal las dos partes ya coincidían (positivo a la derecha), y el D-pad ni
+  es un eje: se resuelve a `BTN_DPAD_*` en `mando_core::pad`.
+- **Dónde vive la inversión: un solo sitio.** `mando-input/src/uinput.rs`,
+  `axis_value(axis, value)`, el único punto donde el dominio del navegador se
+  convierte en el del kernel. `is_vertical_stick` nombra el par (`LeftY`, `RightY`) y
+  el valor se niega **antes** de escalar, para que los dos topes sigan exactos:
+  `stick_value(-value)` hace que `-1.0` (abajo en el navegador) llegue a
+  `STICK_MAX` y no a `STICK_MAX - 1`. El comentario de la función escribe las dos
+  convenciones, para que nadie lo voltee otra vez.
+- **Por qué no en `axis_input` ni en `Session::set_axis`.** Esos dos llevan el
+  dominio del navegador, y de ahí leen el panel y `/api/clients`: invertirlo allí
+  habría dado la vuelta también al preview, que solo niega al dibujar (su
+  `-leftY` es una conversión de pantalla, no la del dispositivo). La Y se invierte
+  donde el cable se encuentra con el aparato, no antes.
+- **Aserción existente que cambia, y por qué no es un debilitamiento.**
+  `uinput::tests::each_axis_reading_uses_the_scale_of_its_own_range` recorría
+  `ALL_AXES` afirmando que una lectura a fondo llega siempre al máximo, que es
+  exactamente la conducta que había que romper en las dos Y. Ahora las salta y lo
+  dice en su comentario, y la dirección exacta queda fijada por el test nuevo:
+  `the_vertical_sticks_are_inverted_between_browser_and_kernel` exige `LeftY` y
+  `RightY` a `STICK_MIN` con `1.0` y a `STICK_MAX` con `-1.0`, centro en `0.0`,
+  `LeftX`/`RightX` a `STICK_MAX` con `1.0` y a `STICK_MIN` con `-1.0`, y que medio
+  recorrido (`LeftY = 0.5`) dé `STICK_MIN / 2`, o sea que solo cambie el signo y no
+  la escala. Entorno rojo: quitar la negación (rojo observado antes del arreglo,
+  `left: 32767`, `right: -32768`), o negar también la X (falla el bloque horizontal),
+  o negar después de escalar (falla el medio recorrido).
+- **No se tocaron, a propósito:** `session::tests::axes_are_tracked_and_clamped`
+  (afirma que `rightY: 9.0` se recorta a `1.0`, que es el dominio del navegador
+  dentro de la sesión) y los tests del panel y de `AxesView`, que siguen viendo el
+  valor tal como lo mandó el móvil. La inversión es de la frontera con el kernel.
+- **Evidencia de kernel.** `crates/mando-input/tests/uinput.rs` añade
+  `the_kernel_reads_up_as_the_bottom_of_the_vertical_axis`, que identifica su propio
+  mando por diferencia de conjuntos (L37), abre su nodo `event` y lee el estado real:
+  `leftY = 1.0` deja `ABS_Y` en `STICK_MIN` (−32768), `leftX = 1.0` deja `ABS_X` en
+  `STICK_MAX` (32767), `leftY = -1.0` lleva `ABS_Y` a `STICK_MAX`, y
+  `rightY = 1.0` lleva `ABS_RY` a `STICK_MIN`. Entorno rojo declarado: sin la
+  inversión el test se agota esperando `ABS_Y = -32768` (es el rojo observado, 5 s de
+  espera) porque el tope que llegaba era el máximo; y si la regla se lleva por
+  delante la X, la comprobación de `ABS_X` falla.
+- **Verificación.** `cargo run -p xtask -- ci` verde con **252 tests** (25
+  `mando-app`, 5 de AppImage, 11 de instalador, 1 de sonda real, 24 `mando-core`,
+  24 `mando-input`, 9 de integración de `mando-input`, 83 unitarios de
+  `mando-server`, 8 de admin, 10 de estáticos y QR, 8 de descubrimiento, 3 de
+  `health`, 10 de layouts, 2 de mando, 3 de rumble, 6 de status, 1 de avisos, 19 de
+  WebSocket), con `fmt` y `clippy --workspace --all-targets -D warnings` limpios.
+  Los dos tests nuevos sobre los 250 de L37 son el unitario de la convención y el de
+  kernel. `web/` no se ha tocado.

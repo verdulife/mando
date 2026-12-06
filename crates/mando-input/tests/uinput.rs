@@ -361,6 +361,54 @@ fn the_edges_a_dpad_axis_resolves_to_reach_the_kernel() {
     wait_until_gone(&directory);
 }
 
+/// Red environment: a machine without a writable `/dev/uinput` (see
+/// [`require_uinput`]). Red when the vertical reading is passed through
+/// unchanged: pushing the stick up — `leftY` positive, which is what the browser
+/// sends — then reaches the *top* of `ABS_Y`, and the kernel, SDL and the Gamepad
+/// API all read the top as "down". Red in the other direction when the horizontal
+/// axis is caught by the same rule: `leftX` positive must stay at the top of
+/// `ABS_X`.
+#[test]
+fn the_kernel_reads_up_as_the_bottom_of_the_vertical_axis() {
+    let _guard = exclusive();
+    require_uinput();
+
+    let foreign = xbox360_directories();
+    let mut pad = UinputPad::open().expect("a pad");
+    let directory = own_device(&mut pad, &foreign);
+    let device = open_event_node(&directory);
+
+    pad.set_axis(PadAxis::LeftY, 1.0)
+        .expect("the left stick is pushed up");
+    pad.set_axis(PadAxis::LeftX, 1.0)
+        .expect("the left stick is pushed right");
+    assert!(
+        wait_for_axis(&device, AbsoluteAxisCode::ABS_Y, STICK_MIN),
+        "leftY = 1.0 (up) must land at the bottom of ABS_Y, {STICK_MIN}"
+    );
+    assert!(
+        wait_for_axis(&device, AbsoluteAxisCode::ABS_X, STICK_MAX),
+        "leftX = 1.0 (right) must land at the top of ABS_X, {STICK_MAX}"
+    );
+
+    pad.set_axis(PadAxis::LeftY, -1.0)
+        .expect("the left stick is pulled down");
+    assert!(
+        wait_for_axis(&device, AbsoluteAxisCode::ABS_Y, STICK_MAX),
+        "leftY = -1.0 (down) must land at the top of ABS_Y, {STICK_MAX}"
+    );
+
+    pad.set_axis(PadAxis::RightY, 1.0)
+        .expect("the right stick is pushed up");
+    assert!(
+        wait_for_axis(&device, AbsoluteAxisCode::ABS_RY, STICK_MIN),
+        "rightY = 1.0 (up) must land at the bottom of ABS_RY, {STICK_MIN}"
+    );
+
+    drop(pad);
+    wait_until_gone(&directory);
+}
+
 /// Red when the identity drifts from ADR 0002: SDL's built-in mapping is keyed
 /// on this exact name, vendor and product, so a real steam session would show
 /// `unknown device` instead of an Xbox 360 pad.
