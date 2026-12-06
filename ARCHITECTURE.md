@@ -1,221 +1,458 @@
 # ARCHITECTURE.md — Mando
 
-Este documento describe la arquitectura técnica del proyecto para que un agente pueda entender el código sin revisar todos los archivos.
+How the Rust implementation is put together, deep enough to change it without
+reading every file. The frozen Bun line is summarised at the end so the old
+knowledge is not lost.
 
-## Componentes principales
+The Rust line has two published artifacts planned and none published yet: see
+[Packaging](#packaging).
 
-### 1. Servidor (`src/server.ts`)
+## Workspace
 
-Arranca un servidor HTTP/WebSocket con `Bun.serve`. Publica el servicio vía mDNS usando `bonjour-service` con fallback: si Bonjour no está instalado, el servidor sigue funcionando usando la IP local.
+A Cargo workspace (`edition 2024`, `rust-version 1.85`) with four crates and
+`xtask`. Platform decisions live behind traits in `mando-input`; the server never
+learns which backend it has.
 
-#### Rutas HTTP
+| Crate | Owns | Does not |
+|---|---|---|
+| `mando-core` | The wire protocol (`ClientMessage`, `ServerMessage`, `PROTOCOL_VERSION = 1`) and the layout-code → pad mapping (`PadButton`, `PadAxis`, `PadInput`) | Any I/O |
+| `mando-input` | `VirtualPad`, `PadFactory`, `RumbleSink`; `NullPad`, `NullFactory`, `RecordingPad`; the Linux `uinput` backend and the functional probe | HTTP, sessions |
+| `mando-server` | axum router, sessions and player ids, layout catalogue, `config.toml`, Avahi publishing, embedded assets, LAN address, clock | Process startup, privileges |
+| `mando-app` | The `mando` binary: `serve`, `doctor`, the udev fix, tracing setup | Router internals |
+| `xtask` | `cargo xtask ci`, `test`, `fmt` — the same commands CI runs | Shipping code |
 
-| Ruta | Descripción |
-|------|-------------|
-| `GET /` | Sirve `src/public/index.html` (webapp del mando). |
-| `GET /health` | Devuelve JSON con estado, IP local, puerto, mDNS, ViGEm y mandos activos. |
-| `GET /admin` | Sirve `src/public/admin.html` (panel de administración). |
-| `GET /api/status` | Igual que `/health`. |
-| `GET /api/clients` | Lista de clientes conectados. |
-| `POST /api/clients/:id/settings` | Actualiza ajustes (sonido/vibración/layout) de un cliente. |
-| `GET /api/qr` | Genera código QR SVG para una URL. |
-| `GET /api/layouts` | Lista layouts disponibles (built-in + usuario). |
-| `POST /api/layouts` | Guarda un nuevo layout de usuario. |
-| `GET /api/layouts/:id` | Devuelve un layout por ID (built-in o usuario). |
-| `DELETE /api/layouts/:id` | Elimina un layout de usuario. |
-| `GET /ws` | Upgrade a WebSocket. |
+`[workspace.lints.rust] unsafe_code = "forbid"`, and clippy runs `pedantic` with
+`-D warnings` in CI (`missing_errors_doc`, `missing_panics_doc`,
+`module_name_repetitions` and `must_use_candidate` are allowed workspace-wide).
 
-#### WebSocket
+## HTTP surface
 
-Mensajes que acepta el servidor (formato JSON):
+`crates/mando-server/src/lib.rs` builds the router separately from the listener,
+so a test can drive it with an in-memory request (`tower::ServiceExt::oneshot`)
+or over a real socket.
 
-```json
-{ "type": "button_down", "button": "A" }
-{ "type": "button_up",   "button": "A" }
-{ "type": "axis",        "axis": "leftX", "value": 0.52 }
-{ "type": "device_info", "userAgent": "...", "platform": "...", "maxTouchPoints": 5, "isIOS": true }
-```
+| Method and path | Handler | Answers |
+|---|---|---|
+| `GET /health` | `health` | `{"status":"ok","version":"0.1.0","port":7355,"protocol":1}` |
+| `GET /api/status` | `status` | Everything the admin panel needs, in camelCase |
+| `GET /api/clients` | `list_clients` | Array of `ClientSummary`, ordered by player id |
+| `POST /api/clients/{player_id}/settings` | `update_settings` | `{"success":true}`, `404` for a client that is not connected, `400` for a malformed body |
+| `GET /api/layouts` | `list_layouts` | `[{"id":"arcade-dpad","name":"…"}, …]`, ordered by id |
+| `POST /api/layouts` | `save_layout` | `201 {"success":true,"id":"…"}`, `400` on an invalid id or body, `500` when there is nowhere to write |
+| `GET /api/layouts/{id}` | `get_layout` | The layout JSON exactly as stored; `404 {"error":"Layout no encontrado"}` |
+| `DELETE /api/layouts/{id}` | `delete_layout` | `{"success":true}`, or `404` when no user file exists |
+| `GET /api/qr` | `qr_code` | SVG (`image/svg+xml`) of `?url=`, or of `http://localhost:{port}/` |
+| `GET /ws` | `websocket_upgrade` | WebSocket upgrade |
+| `GET /` | `index` | Embedded `index.html` |
+| `GET /admin` | `admin` | Embedded `admin.html` |
+| `GET /{*path}` | `static_asset` | Embedded asset, or a bare `404` |
 
-Mensajes que envía el servidor:
+`/api/status` is not an alias of `/health`. Its body is:
 
-```json
-{ "type": "hello", "playerId": 1, "soundEnabled": true, "vibrationEnabled": true, "message": "Conectado como Mando 1" }
-{ "type": "settings", "soundEnabled": true, "vibrationEnabled": false }
-```
-
-#### Mapeo de botones web → mando Xbox 360
-
-Los layouts usan códigos cortos (definidos en `diccionario.js`). El servidor los mapea a botones Xbox 360 en `handleWebButton()`:
-
-| Código layout | ViGEm/Xbox 360 |
-|---------------|----------------|
-| A, B, X, Y | A, B, X, Y (vía eventos nativos del pad) |
-| SE | BACK (SELECT) |
-| ST | START |
-| LB | LEFT_SHOULDER |
-| RB | RIGHT_SHOULDER |
-| LT | `leftTrigger` (eje 0-1) |
-| RT | `rightTrigger` (eje 0-1) |
-| L3 | LEFT_THUMB |
-| R3 | RIGHT_THUMB |
-| LS (joystick) | `leftX`, `leftY` |
-| RS (joystick) | `rightX`, `rightY` |
-
-#### Estado por cliente
-
-```ts
-interface ClientState {
-  playerId: number
-  buttons: Set<string>
-  axes: Map<string, number>
-  soundEnabled: boolean
-  vibrationEnabled: boolean
-  layout: string
-  deviceInfo?: { userAgent: string; platform: string; maxTouchPoints?: number; isIOS: boolean }
-}
-```
-
-Se guarda en `clientStates` (Map de WebSocket → ClientState). Al desconectar se libera el estado llamando a `releaseClientState`, que suelta todos los botones, resetea los ejes a 0 y libera el mando virtual ViGEm.
-
-#### Selección de IP local
-
-El servidor detecta todas las interfaces IPv4 no internas, descarta interfaces virtuales/VPN/WSL y prioriza Ethernet/Wi-Fi con IP privada.
-
-#### Fallback mDNS
-
-Si `new Bonjour()` o `bonjour.publish()` fallan (porque no hay resolvedor mDNS instalado), el servidor lo captura con try-catch y continúa sin mDNS. El panel admin se abre con la IP local en lugar de `mando.local`, y el campo `mdns` en las APIs es `null`.
-
-### 2. Mando virtual (`src/gamepad.ts`)
-
-Wrapper sobre `vigemclient` (CommonJS + addon nativo N-API). Soporta múltiples mandos virtuales simultáneos, uno por dispositivo conectado.
-
-- `initGamepad()`: conecta con ViGEmClient (una sola instancia compartida).
-- `createController(playerId)`: crea un nuevo `X360Controller` para un dispositivo.
-- `releaseController(playerId)`: desconecta y libera el mando de un dispositivo.
-- `setButton(playerId, name, pressed)`: pulsa/suelta un botón en un mando específico.
-- `setAxis(playerId, name, value)`: establece un eje o trigger en un mando específico.
-- `isGamepadClientConnected()`: indica si ViGEmClient está conectado al driver.
-- `getActiveControllersCount()`: número de mandos virtuales activos.
-- `controller.updateMode = 'manual'`: los cambios no se envían al driver hasta llamar a `controller.update()`.
-
-### 2.5 Auto-instalación de ViGEmBus (`src/vigem-installer.ts`)
-
-En primera ejecución, si `initGamepad()` falla con `BUS_NOT_FOUND` o `BUS_ACCESS_FAILED`, el servidor intenta instalar ViGEmBus automáticamente:
-
-1. Extrae el installer desde el ejecutable (o desde `assets/ViGEmBus_*.exe.bin` en dev).
-2. Verifica si tiene permisos de admin. Si no, se re-lanza como administrador y termina.
-3. Ejecuta el installer en modo silencioso (`/exenoui /qn /norestart`).
-4. Intenta iniciar el servicio del driver.
-5. Si necesita reinicio, lo notifica.
-
-El instalador de ViGEmBus se embebe en el ejecutable compilado. En desarrollo, debe descargarse manualmente:
-```
-curl -L -o assets/ViGEmBus_1.22.0_x64_x86_arm64.exe <url>
-copy assets/ViGEmBus_*.exe assets/ViGEmBus_*.exe.bin
-```
-
-### 3. Webapp táctil (Web Components)
-
-La webapp está construida con Web Components nativos (custom elements) y un grid engine declarativo configurable por JSON.
-
-#### Componentes
-
-| Componente | Archivo | Propósito |
-|------------|---------|-----------|
-| `<mando-gamepad>` | `components/mando-gamepad.js` | Orquestador: gestiona WS, audio, háptico, settings, layout |
-| `<mando-button>` | `components/mando-button.js` | Botón táctil con glow radial + neón interior |
-| `<mando-joystick>` | `components/mando-joystick.js` | Joystick analógico con deadzone |
-| `<mando-pad>` | `components/mando-pad.js` | Pad multifunción (ABXY, dpad, AB, ABX) con detección angular y multitouch |
-| `<grid-engine>` | `components/grid-engine.js` | Construye la UI desde un JSON de layout |
-
-#### Grid Engine
-
-`grid-engine.js` recibe un JSON con:
-- `areas`: matriz 6×12 de códigos (ej. `LT`, `LS`, `SE`, `AY`).
-- `components` (opcional): override por código.
-
-Construye un CSS Grid con `grid-template-areas` y crea el componente adecuado para cada código según `diccionario.js`.
-
-#### Layouts
-
-Los layouts son archivos JSON en `src/public/layouts/`. Ejemplo (`default.json` — Xbox):
 ```json
 {
-  "id": "default",
-  "name": "Xbox",
-  "areas": [
-    "LT LT LT LT LB LB RB RB RT RT RT RT",
-    ...
-    "LS LS LS LS SE RS RS RS AY AY AY AY",
-    ...
-  ]
+  "status": "ok",
+  "time": "2026-12-05T11:58:47.320Z",
+  "localIp": "192.168.1.123",
+  "port": 7355,
+  "mdns": "mando.local:7355",
+  "gamepadClient": true,
+  "activeControllers": 1,
+  "version": "0.1.0",
+  "protocol": 1
 }
 ```
 
-Layouts disponibles: Xbox, GameBoy (D-Pad/Joystick), Arcade (D-Pad/Joystick, ABC), Fighter (D-Pad/Joystick), Racing, Shooter. Los layouts de usuario se guardan en `%APPDATA%/Mando/layouts/`.
+- `localIp` is chosen **once at startup** (`network::pick_best_entry` over
+  `if_addrs`): IPv4 non-internal addresses, virtual/container/VPN interfaces
+  discarded, private before public, first candidate as a last resort,
+  `127.0.0.1` when there is nothing else.
+- `mdns` is `null` until Avahi accepted the records; discovery failure is not an
+  error.
+- `gamepadClient` is `true` when the pad factory produced a real device at
+  startup, `false` on a machine without `/dev/uinput`.
+- `activeControllers` is the number of connected clients when the backend is
+  available, and `0` otherwise.
+- `time` comes from `clock::iso8601_utc` (civil-from-days, no date crate).
 
-#### Diccionario de códigos (`layouts/diccionario.js`)
+Other methods on `/api/layouts` and `/api/layouts/{id}` answer `405`.
 
-| Código | Tipo | Descripción |
-|--------|------|-------------|
-| `SE` | button | SELECT |
-| `ST` | button | START |
-| `LT`, `LB`, `RB`, `RT` | button | Shoulders/triggers |
-| `L3`, `R3` | button | Thumbsticks click |
-| `AY` | pad (abxy) | ABXY |
-| `PD` | pad (dpad) | D-Pad direccional |
-| `AB` | pad (ab) | A + B |
-| `AX`/`ABX` | pad (abx) | A + B + X |
-| `LS`, `RS` | joystick | Joysticks analógicos |
+## WebSocket surface
 
-#### Feedback
+One socket per device at `/ws`. `handle_socket` splits it, registers a session and
+pushes everything the server has to say through an unbounded channel, so settings
+and rumble are written by the same task and never interleave.
 
-- Visual: clase `.active` + glow radial que sigue al dedo (250px, blur 44px) + neón interior fino.
-- Háptico: `navigator.vibrate(8)` (no disponible en iOS Safari).
-- Sonoro: Web Audio API con osciladores `triangle` + `square`, estilo "tac-tac".
+Messages the client sends (plain JSON objects tagged with `type`):
 
-#### Conexión
-
-- WebSocket a `ws://${location.host}/ws`.
-- Reconexión automática cada 1 segundo.
-- Indicador de estado flotante (`#status`).
-
-#### Estilos
-
-- TailwindCSS v4.3.2 con `@tailwindcss/postcss`.
-- `styles-input.css` → `styles.css` mediante PostCSS.
-- `@source` con rutas absolutas (relativas fallan en Windows+Bun).
-
-## Flujo de datos
-
-```
-[iPhone webapp]
-       │ pointer events
-       ▼
-[WebSocket over WiFi]
-       │
-       ▼
-[Bun server] ──► [ViGEmClient] ──► [ViGEmBus driver] ──► [Windows / juegos]
-       │
-       ▼
-[mDNS / Bonjour: mando.local] (fallback a IP local si no hay Bonjour)
+```json
+{ "type": "button_down", "button": "BA" }
+{ "type": "button_up",   "button": "BA" }
+{ "type": "axis",        "axis": "leftX", "value": 0.52 }
+{ "type": "device_info", "userAgent": "…", "platform": "iPhone", "maxTouchPoints": 5, "isIOS": true, "layout": "racing" }
 ```
 
-## Decisiones técnicas clave
+Parsing is tolerant by design: a missing or wrong-typed field degrades to a
+default instead of dropping the frame, because a lost message loses input. A
+frame with an unknown `type` becomes `ClientMessage::Unknown` and is ignored
+without closing the socket; a frame that is not JSON or not an object is logged
+and dropped, also without closing.
 
-- **Web Components modulares**: `index.html` es un esqueleto mínimo que carga componentes nativos. No hay framework ni bundler.
-- **`Bun.file()` para servir HTML**: el servidor lee `index.html` desde disco.
-- **No hay base de datos ni persistencia**: todo es estado en memoria.
-- **mDNS con fallback**: se anuncia `mando.local` para facilitar la conexión. Si falta Bonjour, se usa IP local.
-- **`vigemclient` con `require()`**: aunque el proyecto es ESM, el addon nativo requiere `require()`.
-- **TailwindCSS v4 via PostCSS**: no se usa el CLI de Tailwind ni Vite. `@source` con rutas absolutas porque las relativas fallan en Windows+Bun.
+Messages the server sends:
 
-## Puntos de fricción conocidos
+```json
+{ "type": "hello",    "playerId": 1, "soundEnabled": true, "vibrationEnabled": true, "layout": "default", "message": "Conectado como Mando 1" }
+{ "type": "settings", "soundEnabled": false, "vibrationEnabled": true, "layout": "racing" }
+{ "type": "rumble",   "value": 0.5 }
+```
 
-- ViGEmBus requiere privilegios de administrador para instalarse.
-- `mando.local` puede no resolverse si Windows no tiene un resolvedor mDNS instalado. (Manejado con fallback.)
-- `vigemclient` tiene un addon nativo; `bun build --compile` embebe el `.node` y la DLL.
-- El altavoz del iPhone no reproduce bien frecuencias muy graves; el sonido se ha ajustado a "tac-tac" seco.
-- Los antivirus pueden detectar falsos positivos por: binario sin firmar, driver kernel embebido, y modificación del subsistema PE.
-- En desarrollo, `vigem-installer.ts` requiere el archivo `assets/ViGEmBus_*.exe.bin` (en `.gitignore`). Descargar manualmente tras el clone.
-- `styles-input.css` tiene `@source` con ruta absoluta (`C:/Users/verdu/mando/...`). Solo funciona en el PC del desarrollador.
+`hello` is sent right after the socket opens, `settings` whenever the admin panel
+changes this client's settings, and `rumble` when the kernel asks this client's
+pad to buzz (value clamped to `0.0..=1.0`; the browser turns it into
+`navigator.vibrate(20 + value * 180)` ms and ignores it when vibration feedback is
+disabled).
+
+`websocket_upgrade` requires `ConnectInfo<SocketAddr>`, which `serve` always
+provides. A router mounted by hand without it answers `500` on `/ws` rather than
+pretending the peer is unknown.
+
+## From layout code to pad input
+
+`mando-core::pad` is the only place where the browser's codes become pad
+inputs, so every backend maps them identically:
+
+| Code | Pad input |
+|---|---|
+| `BA` / `A`, `BB` / `B`, `BX` / `X`, `BY` / `Y` | face buttons A, B, X, Y |
+| `LB`, `RB` | `LEFT_SHOULDER`, `RIGHT_SHOULDER` |
+| `SE`, `ST` | `BACK`, `START` |
+| `L3`, `R3` | `LEFT_THUMB`, `RIGHT_THUMB` |
+| `LT`, `RT` | `leftTrigger` / `rightTrigger` as **axes** (`0.0` or `1.0`) |
+| `leftX`, `leftY`, `rightX`, `rightY` | the four stick axes |
+
+`web/layouts/diccionario.js` defines the 19 codes the frontend can render
+(buttons `SE ST LT LB RB RT BA BB BX BY L3 R3`, the pads `AY AB AX ABX PD`, the
+joysticks `LS RS`). Sticks are sent as `axis` messages and clamped to
+`-1.0..=1.0`; triggers are clamped to `0.0..=1.0`. An unknown code is still
+recorded for `GET /api/clients` but emits nothing to the pad, and an out-of-range
+message can never produce an invalid kernel report.
+
+## Sessions and player ids
+
+`SessionManager` owns `BTreeMap<player_id, {Session, outbound}>`.
+
+- Identifiers are `u8`, handed out from 1 upwards, and the **lowest free one is
+  recycled** (`free_player_ids`, kept sorted). At most 255 devices can be
+  connected; when no identifier is left the socket is closed and the event is
+  logged.
+- A `Session` holds the held button codes, the axis values, sound and vibration
+  preferences, its layout, the reported device info and its own `Box<dyn
+  VirtualPad>` — one pad per connection, never shared.
+- `apply()` records the message and returns the pad events it implies.
+  `emit()` sends them; a backend error is logged, never propagated to the socket.
+  Unknown codes are recorded but emit nothing.
+- On disconnect `release()` neutralises the pad first (release every held button,
+  every axis back to `0.0`), then frees the identifier. Dropping the `uinput`
+  handle closes the descriptor, so the kernel destroys the device with every held
+  key and axis: the "stuck button" bug cannot exist.
+- `GET /api/clients` snapshots `playerId`, `remoteAddress`, `buttonsCount`,
+  `axesCount`, `soundEnabled`, `vibrationEnabled`, `layout` and `deviceInfo`.
+
+A device is identified across reconnects by a fingerprint of the three fields the
+browser reports — user agent, platform and `maxTouchPoints` — hashed with FNV-1a
+into sixteen hex digits (`session::fingerprint`). The user agent itself is never
+persisted: the config file is a preferences file, not a record of who connected.
+
+## Virtual pad: `uinput` and its identity
+
+`mando-input::uinput` creates the device with `/dev/uinput`, the kernel interface
+for userspace input devices. No driver is installed.
+
+| Field | Value |
+|---|---|
+| `name` | `Microsoft X-Box 360 pad` |
+| bus / vendor / product / version | `BUS_USB` / `0x045e` / `0x028e` / `0x0114` |
+
+That identity is the whole point: SDL (and therefore Steam, Proton and most
+games) ships a mapping keyed on that VID/PID, so the pad appears as a real Xbox
+360 controller instead of an unknown device.
+
+Capabilities: `EV_KEY` for `BTN_SOUTH/EAST/NORTH/WEST`, `BTN_TL/TR`,
+`BTN_TL2/TR2`, `BTN_SELECT`, `BTN_START`, `BTN_THUMBL/THUMBR`; `EV_ABS` for
+`ABS_X/Y` and `ABS_RX/RY` in `-32768..32767` and `ABS_Z/RZ` in `0..255`; `EV_FF`
+for rumble.
+
+Design consequences:
+
+- One pad owns one descriptor, which lives in **its own blocking thread**. The
+  handle the session holds only sends commands, so kernel writes stay ordered and
+  off the async runtime.
+- The descriptor is put in non-blocking mode once (`fcntl` with `nix`, no
+  `unsafe`), because the same thread must also read the kernel's force-feedback
+  requests without parking the writes.
+- The loop alternates: drain the commands of the client, drain what the kernel
+  has for the pad, then wait on the command channel with a **4 ms** deadline.
+  Commands wake the thread immediately; the deadline only bounds how late a
+  rumble can be noticed (a quarter of a 60 Hz frame). The cost of the design is
+  stated where it is chosen: 250 wakeups per second per idle pad.
+- Triggers are real analog axes (`0..255`), not a boolean.
+
+## Force feedback, kernel to phone
+
+The direction is the reverse of input:
+
+1. A game uploads an effect, which arrives as an event on the pad's own
+   descriptor (`UI_FF_UPLOAD`). It must be answered with `UI_END_FF_UPLOAD`, or
+   the game's `EVIOCSFF` stays blocked forever; dropping the upload handle is
+   what answers.
+2. The decoder keeps the effect id and its strongest motor
+   (`max(strong_magnitude, weak_magnitude)`), and forgets it when it is erased or
+   replaced by another kind.
+3. `EV_FF` play/stop events become a strength: the stored magnitude scaled by the
+   device-wide `FF_GAIN`, both in `0..=65535`, so the result is in `0.0..=1.0` by
+   construction. `value == 0` means stop.
+4. The pad reports that number through the `RumbleSink` its session attached.
+   The sink is per connection: a report that arrives after the client is gone
+   writes into a closed channel and is dropped, never delivered to someone else.
+5. `ServerMessage::rumble` clamps to `0.0..=1.0` (a non-finite reading becomes
+   `0.0`, so a broken measurement leaves the phone still) and the message goes
+   out on that client's socket.
+6. `web/components/mando-gamepad.js` calls `navigator.vibrate` with a duration
+   between 20 and 200 ms, gated on the device's vibration preference.
+
+`RumbleSink` has no polling method on purpose: a pad with nothing to report costs
+nothing.
+
+## Discovery: Avahi over D-Bus, port 5353 untouched
+
+`mando.local` is published by asking the system's own responder, never by opening
+a socket: `avahi-daemon` already owns **5353** on every desktop distro, so a
+library that opened its own socket would collide on the first install.
+
+- Transport: `zbus` (pure Rust) on the system bus, `org.freedesktop.Avahi` →
+  server object → `EntryGroupNew` → `AddAddress` + `AddService` → commit through
+  the group's signals.
+- Published names: host `mando.local`, service `_http._tcp`, instance `mando`.
+- The address record asks for **no reverse (PTR) record** (`FLAGS_NO_REVERSE`):
+  the daemon already owns the reverse record of that address, and claiming it
+  makes the whole group fail to publish.
+- When the LAN interface that owns `localIp` is known, the records are restricted
+  to it, so `mando.local` does not also appear on loopback and on every VPN
+  interface.
+- A loopback or unspecified address is never published: a phone resolving
+  `mando.local` to `127.0.0.1` would reach itself.
+- The `Publication` handle keeps the records alive and withdraws them on
+  `Ctrl-C`/`SIGTERM`; a leftover record would be stale.
+- Every failure — no bus, no daemon, no permission, a refused name — is
+  non-fatal: `/api/status` reports `mdns: null` and the IP plus QR code keep
+  working. `mando doctor` reports a missing Avahi as `WARN`, never `FAIL`.
+
+## Config file
+
+`$XDG_CONFIG_HOME/mando/config.toml`, falling back to `~/.config/mando/config.toml`:
+
+```toml
+default_layout = "default"
+
+[devices]
+"3f2a91c0d4e5b607" = "racing"
+```
+
+- `default_layout` is what a device with no memory gets. It is validated against
+  the catalogue **once, at startup**: a default the catalogue cannot serve falls
+  back to `default` with one Spanish warning and the file is left as the user
+  typed it.
+- `[devices]` maps a device fingerprint to the layout its owner chose. Only a
+  device that has sent `device_info` can be remembered; there is nothing stable
+  to key on before that.
+- Changing one phone's layout never changes the default for the next one.
+- A remembered layout whose file is gone is dropped from the file and the default
+  takes its place, so the next connection does not warn again.
+- Loading never fails: a missing, empty, unreadable or corrupt file logs one
+  warning and yields the defaults. Saving writes a temporary file next to the
+  target and renames it into place, so a crash leaves the old file or the new
+  one, never half of each.
+
+## Layout catalogue
+
+Layouts are JSON objects with `{id, name, areas}`; `areas` is the CSS grid rows
+the renderer iterates. Two rules hold the catalogue together, because the
+frontend fetches a layout by name and parses the body while it renders:
+
+1. **The catalogue is keyed by file name, never by the `id` field inside the
+   file.** An advertised identifier is always one `find` can serve.
+2. **A user file is served only when it parses as a layout object.** A corrupt
+   override falls back to the embedded layout instead of answering `200` with a
+   body the browser cannot use.
+
+- Built-in layouts are the nine files in `web/layouts/*.json`, embedded in the
+  binary: `arcade-dpad`, `arcade-joystick`, `default`, `fighter-dpad`,
+  `fighter-joystick`, `gameboy-dpad`, `gameboy-joystick`, `racing`, `shooter`.
+- User layouts live in `$XDG_DATA_HOME/mando/layouts`, falling back to
+  `~/.local/share/mando/layouts`. They add to the catalogue and shadow a built-in
+  with the same id; the built-in keeps its name in the list.
+- An id must match `[a-z0-9-]+` (checked before it becomes a path, in the handler
+  and in the module), so `/api/layouts/..%2f..%2fCargo.toml` is a `404` and the
+  manifest is never read.
+- Writes only ever touch the user directory: an embedded layout cannot be
+  overwritten or deleted by a request. Saving under a built-in id is allowed and
+  logs a warning, because cloning a built-in layout is how the editor starts.
+- "A layout id is only honoured if the catalogue can serve it" is applied at
+  every crossing: the config default, the remembered layout, the `layout` claimed
+  in `device_info` (a bad claim keeps the current layout and is not answered with
+  an error, because this is a message stream), `POST /api/clients/:id/settings`
+  (the whole patch is refused with `400`, so sound and vibration are not applied
+  behind a layout change that never happened) and a saved layout.
+
+## Embedded assets
+
+`web/` is compiled into the binary with `rust-embed`; a debug build (tests
+included) reads it from disk, so editing a file needs no rebuild.
+
+- `/` and `/admin` map to `index.html` and `admin.html`.
+- Any other path is served only when its extension is one of the twelve the
+  webapp uses: `html json js css png svg ico woff2 woff ttf otf eot`, each with
+  its `Content-Type`.
+- A path with a `..` segment is rejected **before** the embedded set is consulted
+  (encoded `%2f` included); anything else is a bare `404`.
+- `node_modules` is excluded from the embed and `crates/mando-server/build.rs`
+  fails the build if `web/node_modules` exists: a dependency tree inside `web/`
+  would be compiled into every release and readable in a debug build. The
+  `#[exclude]` alone cannot prove this, because `rust-embed` fixes its set at
+  compile time.
+
+## CLI and diagnostics
+
+```
+mando [serve] [--port|-p <PORT>]        # default subcommand, env MANDO_PORT
+mando doctor                            # five checks, non-zero if one blocks
+mando doctor --fix-udev [--dry-run]     # install the udev rule + module file
+mando doctor --probe-pad                # real pad, created and destroyed
+```
+
+`doctor` checks, in this order: the `uinput` kernel module, `/dev/uinput`,
+whether the current user can write it, discovery through Avahi (2 s deadline,
+`WARN` when missing) and whether the HTTP port is free (`WARN` when taken).
+Blocking failures exit non-zero with the exact fix in Spanish.
+
+`--fix-udev` decides from one state snapshot and prints the plan before acting:
+the rule and the module file are only written when their installed contents
+differ, each command runs through `pkexec` (preferred) or `sudo`, `udevadm` is
+reloaded and triggered, and the node is then probed up to ten times (200 ms
+apart) because `udevadm trigger` only queues events. It does not run `modprobe`:
+the module file in `modules-load.d` makes it load at boot. `--dry-run` prints the
+plan and never reaches the executor.
+
+`doctor --probe-pad` is the installer's gate: it creates a pad through the real
+factory, waits for its Xbox 360 identity in `/sys/class/input`, writes the A
+button and the X axis, destroys it and fails if the device survives or the kernel
+rejects an event. It compares against the devices that already existed, so a real
+Xbox pad plugged in cannot make it pass.
+
+## Packaging
+
+Two user artifacts, both built by `.github/workflows/release-rust.yml` on a `v*`
+tag: `mando-installer.sh` and `mando.AppImage`. The same release also publishes
+`mando-x86_64` (the static binary) and `SHA256SUMS`, because the installer
+downloads and verifies them, plus a build-provenance attestation over the three
+published files (binary, AppImage and installer).
+
+`install.sh` (published as `mando-installer.sh` with its version baked in) does,
+in order:
+
+1. Refuses to run as root — the user unit and the autostart entry would land in
+   root's home. It then checks Linux x86_64, resolves the version, and requires
+   `udevadm` plus one of `pkexec`/`sudo` (except in staged mode).
+2. Downloads `mando-x86_64` and `SHA256SUMS` with bounded timeouts, or takes
+   `--binary` plus `--sums`, and verifies the SHA-256 before installing anything.
+3. Installs the binary, the udev rule and the module file, all through **one**
+   elevation request.
+4. Runs `modprobe uinput`, `udevadm control --reload-rules` and
+   `udevadm trigger --name-match=uinput`.
+5. Writes a `systemd --user` unit (it is not enabled: that would start two
+   servers) and reloads the user daemon.
+6. Runs `mando doctor --probe-pad`. A failure aborts the installation with the
+   binary's own Spanish diagnosis.
+7. Only if the probe passed, writes the XDG autostart entry, so a failed gate
+   never leaves a machine armed to start a pad-less server.
+
+Paths: `/usr/local/bin/mando`, `/etc/udev/rules.d/60-mando-uinput.rules`,
+`/etc/modules-load.d/mando-uinput.conf`,
+`~/.config/systemd/user/mando.service`, `~/.config/autostart/mando.desktop`.
+`--prefix DIR` writes the same five under `DIR` and runs none of `modprobe`,
+`udevadm` or `systemctl`; `--dry-run` prints the plan. Re-running is safe:
+`~/.config/mando` is never touched.
+
+`scripts/build-appimage.sh` assembles an AppDir (binary in `usr/bin/mando`,
+`AppRun`, `.desktop`, icon rendered from `assets/icon.svg` with `rsvg-convert` or
+ImageMagick) and calls `appimagetool`. It refuses a binary that is not
+statically linked unless `--allow-dynamic` is passed for a local smoke test.
+`AppRun` checks `/dev/uinput` on every start; with a terminal it offers
+`mando doctor --fix-udev`, without one it warns and serves the webapp anyway. It
+forwards `serve`/`doctor` as the first argument and prepends `serve` otherwise,
+so `mando.AppImage --port 7400` works.
+
+The static `x86_64-unknown-linux-musl` binary is what makes a single script
+valid on Ubuntu, Debian, Arch and Fedora: no shared libraries, nothing for the
+distribution to resolve.
+
+**Not verified yet.** The workflow has never been executed, the static musl build
+has never been produced, no tag exists and no artifact has ever been published.
+There has been no install on a clean machine.
+
+## Data flow
+
+```
+[phone webapp in web/]
+   │ pointer events over the WebSocket at /ws
+   ▼
+[axum server (mando-server)] ──► [session: player id, held inputs, layout]
+   │                                        │
+   │                                        ▼
+   │                              [VirtualPad actor thread]
+   │                                        │ writes events
+   │                                        ▼
+   │                              [/dev/uinput] ──► kernel ──► SDL / game
+   │                                        │
+   │        ◄── EV_FF (upload, play, stop) ─┘
+   ▼
+[{type:"rumble", value}] ──► navigator.vibrate
+
+[Avahi over D-Bus: mando.local]  (convenience; the IP and QR code are primary)
+```
+
+## Legacy Bun implementation (frozen)
+
+`src/server.ts` is a single Bun file that serves the webapp from `src/public/`,
+speaks the same JSON protocol over `/ws`, publishes `mando.local` with
+`bonjour-service` (falling back to the LAN IP when no responder exists), exposes
+a similar API (`/health`, `/api/status`, `/api/clients`, `/api/qr`,
+`/api/layouts`) and creates one `X360Controller` per connected device through
+`vigemclient` + ViGEmBus on Windows. `src/gamepad.ts` wraps that client,
+`src/vigem-installer.ts` installs the driver from the copy embedded in the
+executable, and `src/tray.ts` adds a tray icon. `scripts/*.ts` produce
+`dist/mando.exe`, which is what GitHub Releases ships today.
+
+It is kept as the released line and gains no features. The Rust line does not
+share its code, its platform assumptions or its persistence: the Bun server keeps
+state in memory, its layouts live under `%APPDATA%/Mando/layouts`, and its
+frontend copy in `src/public/` is frozen rather than maintained.
+
+## Known friction
+
+- Without the udev rule the server still runs, with no pads: `gamepadClient` is
+  `false` and nothing creates a device. `mando doctor` says so and
+  `--fix-udev` fixes it.
+- `TAG+="uaccess"` relies on a logind seat. Over SSH, or on a machine booted
+  without a graphical session, the ACL never lands and `--fix-udev` says so,
+  pointing at the `input` group instead.
+- The force-feedback loop costs 250 wakeups per second per idle pad, by design.
+- Tailwind's automatic source detection is disabled (`source(none)`) and
+  `web/styles-input.css` lists the files it may scan, so a word in a Markdown
+  file or a Rust comment can no longer change the committed `web/styles.css`.
+  The constraint that replaces it: a class used in a file the list does not name
+  will not be generated, so a new frontend file has to be added there.
+- The AppImage reuses `mando doctor --fix-udev` for privileges, so the AppImage
+  and the installer share one code path for permissions.
+- Installing does not add automatic updates: re-running the installer is the
+  update mechanism.

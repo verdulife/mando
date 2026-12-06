@@ -1882,3 +1882,121 @@ observó por mutación, no se supuso.
   --all-targets -- -D warnings` limpios, y `bash -n` de los tres scripts. El
   build musl estático, el AppImage con `appimagetool` real y el workflow siguen
   sin poder ejecutarse aquí; no se han tocado.
+
+**L32 (T12: la documentación describe lo que existe, 2026-12-06):** `AGENTS.md`,
+`ARCHITECTURE.md` y `README.md` reescritos. Solo documentación: no se ha tocado
+ningún archivo de código, ni `install.sh`, ni los workflows, ni `web/`.
+
+- **`AGENTS.md` (en inglés)**, secciones: qué es el proyecto · las dos
+  implementaciones en una tabla y cuál es la activa · estado de release dicho sin
+  adornos (Bun publicado, Rust nunca publicado) · comandos que existen (Rust y
+  Bun) · estructura del repositorio · convenciones en vigor · restricciones
+  reales · cómo verificar un cambio · dónde está escrito el diseño.
+- **`ARCHITECTURE.md` (en inglés)**, secciones: workspace y qué posee cada crate ·
+  superficie HTTP con las rutas reales · superficie WebSocket con las formas
+  exactas · sesiones e identificadores de mando · identidad de `uinput` y por qué
+  importa · force-feedback del kernel al móvil · descubrimiento por Avahi sobre
+  D-Bus · `config.toml` · catálogo de layouts · estáticos embebidos · CLI y
+  diagnóstico · empaquetado · flujo de datos · la implementación Bun como legacy ·
+  fricción conocida.
+- **`README.md` (en español, voz de usuario)**: qué se puede descargar hoy ·
+  capturas · características de Windows · cómo usar · Linux (qué hay y qué falta,
+  qué hará el instalador, requisitos) · desarrollo Rust · desarrollo Bun congelado ·
+  releases · notas.
+
+**Hallazgos: documentación anterior contra el código.**
+
+1. Las dos guías viejas describían **solo** la app Bun. La instalación activa
+   (`crates/`, `web/`, `xtask/`, `install.sh`, `packaging/`, `docs/adr/`,
+   `odd/`) no aparecía en ninguna, ni en el árbol de archivos ni en los comandos.
+2. `GET /health` estaba documentado como el cuerpo rico (IP local, mDNS, ViGEm,
+   mandos activos) y `GET /api/status` como «igual que `/health`». En el código
+   `/health` devuelve solo `status`/`version`/`port`/`protocol`, y el cuerpo rico
+   vive en `/api/status`.
+3. Las formas del WebSocket estaban incompletas: `hello` no llevaba `layout`, la
+   lista de mensajes del servidor no incluía `rumble`, y `device_info` no admitía
+   el `layout` opcional. Las cuatro formas reales están ahora copiadas del código.
+4. Los códigos de botón documentados eran `A`/`B`/`X`/`Y`; lo que envía el
+   frontend es `BA`/`BB`/`BX`/`BY` (según `layouts/diccionario.js`). El servidor
+   acepta los dos juegos, pero la guía nombraba el alias, no el código real.
+5. «No hay base de datos ni persistencia: todo es estado en memoria» y «los
+   layouts de usuario se guardan en `%APPDATA%/Mando/layouts/`»: falso para el
+   árbol activo. La variante Rust persiste `~/.config/mando/config.toml` (layout
+   por defecto y un mapa de huellas por dispositivo) y los layouts en
+   `$XDG_DATA_HOME/mando/layouts`.
+6. El descubrimiento se documentaba solo como `bonjour-service` con vuelta atrás a
+   la IP. La variante Rust publica `mando.local` pidiéndoselo a Avahi por D-Bus y
+   no abre nunca el 5353.
+7. El CSS se documentaba como `bun run build:css` con PostCSS y `@source` de ruta
+   absoluta. En el árbol activo es `web/build-css.sh`, `@source` relativo, motor en
+   `.css-engine/` y `web/styles.css` versionado.
+8. El puerto solo se documentaba con `PORT` (Bun). La CLI Rust usa `--port`/`-p` y
+   `MANDO_PORT`.
+9. «Lanzar un release: GitHub Actions compila y publica el Release» ocultaba que
+   ahora cada etiqueta dispara **dos** flujos, uno por implementación, y que el de
+   Rust nunca se ha ejecutado.
+10. El árbol de archivos de `AGENTS.md` listaba `src/public/styles.css`, que está
+    generado y en `.gitignore` (no existe en un checkout limpio), y omitía
+    `layout-builder.js`, `proto-mono.css`, `proto-mono.woff2`,
+    `test-multi-vigem.ts` y `test-tw.html`.
+11. El `README.md` decía que en la primera ejecución Mando «descargará e instalará»
+    ViGEmBus; `AGENTS.md` y el propio código lo describen como **embebido** en el
+    ejecutable. Contradicción previa entre los dos documentos, sin tocar el código.
+12. `docs/adr/0004`, decisión 5, sigue prometiendo `mando uninstall`; la CLI solo
+    tiene `serve` y `doctor` (las notas de T11 del mismo ADR sí lo dejan fuera de
+    alcance). Sin corregir: el ADR queda fuera de esta tarea.
+13. `docs/adr/0004`, decisión 2, dice que el instalador «termina ejecutando
+    `mando doctor`»; el código ejecuta `mando doctor --probe-pad`, que es solo la
+    prueba funcional. Las cinco comprobaciones del entorno las imprime `doctor` sin
+    banderas y el instalador no las corre. Sin corregir (mismo motivo), pero el
+    `README.md` ya describe lo que hace el script y no lo que decía el ADR.
+14. La lista «Estado actual: implementado y probado» certificaba el proyecto como
+    terminado mientras la línea activa no ha publicado nada. Ningún documento
+    decía «esto no está publicado»; ahora lo dicen los tres.
+
+**Idioma:** `AGENTS.md` y `ARCHITECTURE.md` pasan a inglés (artefacto de
+repositorio); el `README.md` sigue en español (artefacto de usuario). Este log y
+los ADR siguen en español: se documenta en `AGENTS.md` que cada archivo mantiene
+su idioma en vez de convertirlo.
+
+**Verificado aquí, y solo esto:** `cargo run -p xtask -- ci` verde con **231
+tests** (25 `mando-app`, 5 de AppImage, 11 de instalador, 1 de sonda real, 20
+`mando-core`, 23 `mando-input`, 6 de integración de `mando-input`, 80 unitarios de
+`mando-server`, 8 de estáticos y QR, 8 de descubrimiento, 3 de `health`, 10 de
+layouts, 2 de mando, 3 de rumble, 6 de status, 1 de avisos, 19 de WebSocket), con
+`fmt` y `clippy --workspace --all-targets -D warnings` limpios; `cargo run -p
+mando-app -- doctor` con las cinco comprobaciones en `OK` en esta máquina; y
+`bash install.sh --dry-run --version v0.1.0`, que imprime los once pasos sin tocar
+nada. **Sin verificar, y así se dice en los tres documentos:** el build musl
+estático, `scripts/build-appimage.sh` con `appimagetool` real, el workflow
+`release-rust.yml` y cualquier instalación en una máquina limpia.
+
+**L33 (AGENTS.md regenerado, y el acoplamiento del CSS documentado como esperado, 2026-12-06):**
+`AGENTS.md` se regeneró con el mismo contenido y la misma estructura que la
+entrega de L32, después de que el padre lo perdiera: para quitar una línea de
+prueba ejecutó `git checkout AGENTS.md`, que restauró el archivo desde `HEAD` y se
+llevó por delante la reescritura entera. `ARCHITECTURE.md`, `README.md` y este log
+no se tocaron en ese accidente y siguen con los cambios de L32. En esta pasada
+solo se reescribió `AGENTS.md` y se añadió esta nota.
+
+- **El acoplamiento con la hoja es comportamiento esperado, no un defecto.** La
+detección automática de fuentes de Tailwind se queda a propósito: restringirla
+con `source(none)` más una lista explícita de archivos se llevó por delante
+quince utilidades que el frontend sí genera (`outline`, `blur`, `grow`,
+`contents`, `inline`, `invisible`, `static`, `filter` y otras), porque
+`web/layout-builder.js` construye elementos y estilos en línea mediante cadenas,
+así que esas clases nunca aparecen literales en un archivo escaneado. Queda
+escrito en `AGENTS.md` (restricciones reales y pasos de verificación): una edición
+de documentación puede cambiar `web/styles.css`, y regenerarla con
+`web/build-css.sh` forma parte del cambio.
+- **Regla operativa nueva.** No se deshace una edición temporal con
+`git checkout <archivo>` en un árbol con trabajo sin confirmar: descarta **todos**
+los cambios sin confirmar de ese archivo, no solo la línea que se quería quitar.
+Se copia el archivo aparte antes, o se revierte la edición a mano. Está en
+`AGENTS.md`, en las convenciones en vigor.
+- **Estado del árbol:** `web/styles.css` sigue modificado por el experimento del
+padre sobre la hoja; esta tarea no lo ha tocado (está fuera de sus superficies) y
+no se ha revertido nada.
+- **Verificación:** `cargo run -p xtask -- ci` verde con **231 tests**, `fmt` y
+`clippy --workspace --all-targets -D warnings` limpios, después de reescribir
+`AGENTS.md`. Sin cambios de código.

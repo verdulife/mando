@@ -1,193 +1,194 @@
 # AGENTS.md — Mando
 
-## Qué es este proyecto
+Mando turns one or more phones (iPhone, iPad, anything with a browser) into
+virtual Xbox 360 controllers. A server on the PC creates one virtual pad per
+connected device, and each device drives its own pad over Wi-Fi from a touch
+webapp.
 
-**Mando** convierte uno o varios iPhones (u otros dispositivos con navegador) en mandos Xbox 360 virtuales para Windows.
+## Two implementations live here
 
-- El PC ejecuta un servidor Bun en Windows.
-- El servidor crea mandos virtuales mediante ViGEmBus.
-- Cada dispositivo se conecta por WiFi a una webapp táctil.
-- Cada dispositivo conectado controla su propio mando virtual en Windows.
+| Tree | What it is | State |
+|---|---|---|
+| `crates/`, `web/`, `packaging/`, `install.sh`, `scripts/build-appimage.sh`, `scripts/appimage/`, `.github/workflows/release-rust.yml` | The **Rust** implementation: Linux x86_64 only, pads through `/dev/uinput`, frontend embedded with `rust-embed` | Active. Works end to end on Linux. **Never released**: no tag, no published artifact |
+| `src/`, `src/public/`, `scripts/*.ts`, `package.json`, `bun.lock`, `assets/`, `.github/workflows/release.yml` | The **Bun** implementation: Windows x64, pads through ViGEmBus | Released as `mando.exe`. Frozen: no new features |
 
-## Stack tecnológico
+**Active for new work: the Rust tree** (`crates/`, `web/`, `packaging/`).
 
-- **Runtime:** Bun (Windows x64).
-- **Lenguaje:** TypeScript.
-- **Servidor:** `Bun.serve` (HTTP + WebSocket).
-- **Descubrimiento de red:** `bonjour-service` (mDNS/Bonjour), hostname `mando.local`.
-- **Mandos virtuales:** `vigemclient` + driver ViGEmBus.
-- **Frontend:** Web Components nativos (custom elements), HTML/CSS/JS modular.
-- **CSS:** TailwindCSS v4.3.2 + `@tailwindcss/postcss`.
-- **Plataforma objetivo:** Windows 10/11 x64.
-- **CI/CD:** GitHub Actions (compila `mando.exe` en cada release tag).
+`web/` is the Rust copy of the frontend. The two copies are allowed to diverge
+and already do: `web/components/mando-gamepad.js` handles the `rumble` message,
+`web/styles-input.css` scans with relative `@source` paths, and `web/styles.css`
+is generated and committed. `src/public/` is frozen as it is; never port a
+feature from `web/` into it.
 
-## Cómo ejecutar en desarrollo
+The Bun line is not deleted and must not be documented as if it never existed:
+it is what users download today. What it must not gain is new behaviour.
 
-```powershell
+Do not claim the Rust line is released, downloadable from GitHub Releases, or
+verified on a clean machine. None of that has happened: the release workflow has
+only been read, never executed, and the static `x86_64-unknown-linux-musl`
+binary has never been built.
+
+## Commands that exist
+
+### Rust (the active line)
+
+```bash
+cargo run -p xtask -- ci      # fmt --all --check, clippy -D warnings, test --workspace
+cargo run -p xtask -- test    # test --workspace only
+cargo run -p xtask -- fmt     # fmt --all, writing
+cargo run -p mando-app -- serve
+cargo run -p mando-app -- doctor
+cargo run -p mando-app -- doctor --fix-udev
+cargo run -p mando-app -- doctor --fix-udev --dry-run
+cargo run -p mando-app -- doctor --probe-pad
+```
+
+- `serve` is the default subcommand, so `cargo run -p mando-app -- --port 7400`
+  works too. `--port`/`-p` defaults to `7355`, and `MANDO_PORT` does the same.
+  `MANDO_LOG` filters tracing (`info` when unset).
+- `doctor` prints five checks (`uinput` module, `/dev/uinput`, write permission,
+  Avahi discovery, port free) and exits non-zero when a blocking one fails.
+  It installs nothing.
+- `doctor --fix-udev` writes `packaging/60-mando-uinput.rules` and
+  `packaging/mando-uinput.conf` (embedded into the binary), running each command
+  through `pkexec` (preferred) or `sudo`, then reloads udev and waits for the
+  node to become writable. It never runs `modprobe`.
+- `doctor --probe-pad` creates a real pad, writes a button and an axis, destroys
+  it and fails if the device survives. It writes nothing and does not combine
+  with `--fix-udev`/`--dry-run`.
+- `web/build-css.sh` regenerates `web/styles.css` with the Tailwind CLI
+  (`4.3.5`) installed in `.css-engine/`. Not part of `xtask ci`.
+- `bash install.sh --version vX.Y.Z --dry-run` prints the installer plan without
+  touching anything; `--prefix DIR` performs a staged install with no root. A
+  local, network-free run needs `--binary FILE` **and** `--sums FILE`.
+- `scripts/build-appimage.sh --binary … --version … --output …` assembles the
+  AppDir and calls `appimagetool`. It refuses a dynamically linked binary unless
+  `--allow-dynamic` is passed, which is for a local smoke test only.
+
+### Bun (legacy, still what the release ships)
+
+```bash
 bun install
-bun run dev
+bun run dev        # PORT=8080 changes the port
+bun run build      # dist/mando.exe, Windows
+bun run build:css  # PostCSS + Tailwind v4, src/public/styles.css
 ```
 
-Por defecto usa el puerto `7355`. Se puede cambiar con:
+Pushing a `v*` tag runs **both** workflows: `release.yml` builds `mando.exe` and
+`release-rust.yml` builds the Linux artifacts.
 
-```powershell
-$env:PORT=8080; bun run dev
-```
-
-## Cómo instalar para el usuario final
-
-Descargar `mando.exe` de GitHub Releases y ejecutarlo. En primera ejecución instala ViGEmBus automáticamente si falta.
-
-## Cómo compilar el ejecutable
-
-```powershell
-bun install
-bun run build
-```
-
-Genera `dist/mando.exe` con todo embebido (webapp, ViGEmClient.dll, ViGEmBus installer).
-
-## Cómo lanzar un release
-
-```powershell
-git tag v0.1.0
-git push origin v0.1.0
-```
-
-GitHub Actions compila y publica el Release automáticamente.
-
-## Requisitos del sistema
-
-1. Windows 10/11 x64.
-2. Driver ViGEmBus (se instala automáticamente en primera ejecución).
-3. Resolvedor mDNS/Bonjour en Windows para que `mando.local` funcione (iTunes, iCloud o Bonjour Print Services).
-
-## Estructura de archivos
+## Repository layout
 
 ```
-mando/
-├── .github/workflows/
-│   └── release.yml       # GitHub Actions: compila y publica releases
-├── src/
-│   ├── server.ts          # Servidor HTTP/WebSocket/mDNS
-│   ├── gamepad.ts         # Wrapper ViGEmClient (mando virtual)
-│   ├── vigem-loader.ts    # Carga del addon nativo embebido
-│   ├── vigem-embedded.ts  # Wrappers JS de vigemclient para el exe
-│   ├── vigem-installer.ts # Auto-instalación de ViGEmBus
-│   ├── public-loader.ts   # Carga/extracción de archivos públicos embebidos
-│   ├── public-embedded.ts # Archivos públicos embebidos en base64
-│   ├── tray.ts            # Tray icon e inicio automático
-│   └── public/
-│       ├── layouts/
-│       │   ├── diccionario.js    # Códigos y defaults de componentes
-│       │   ├── default.json      # Xbox (JSON, se carga vía fetch)
-│       │   ├── gameboy-dpad.json
-│       │   ├── gameboy-joystick.json
-│       │   ├── arcade-dpad.json
-│       │   ├── arcade-joystick.json
-│       │   ├── fighter-dpad.json
-│       │   ├── fighter-joystick.json
-│       │   ├── racing.json
-│       │   └── shooter.json
-│       ├── components/
-│       │   ├── mando-button.js
-│       │   ├── mando-joystick.js
-│       │   ├── mando-pad.js
-│       │   ├── grid-engine.js
-│       │   └── mando-gamepad.js
-│       ├── index.html     # Webapp táctil del mando
-│       ├── admin.html     # Panel de administración
-│       ├── styles-input.css  # Fuente de estilos Tailwind v4
-│       ├── styles.css        # CSS generado por PostCSS
-│       ├── manifest.json  # PWA manifest
-│       ├── sw.js          # Service worker
-│       └── icons/         # Iconos PNG/ICO
-├── scripts/
-│   ├── build.ts                  # Build de mando.exe (principal)
-│   ├── build-debug.ts            # Build de mando-debug.exe
-│   ├── build-css.ts              # Build de CSS con PostCSS + Tailwind v4
-│   ├── postinstall.ts            # Genera iconos, CSS, wrappers embebidos
-│   ├── hide-console.ps1          # Post-proceso: cambia subsistema a WINDOWS
-│   ├── generate-icons.py         # Generación de iconos
-│   ├── generate-vigem-embedded.ts  # Genera vigem-embedded.ts
-│   ├── generate-public-embedded.ts # Genera public-embedded.ts
-│   ├── setup.iss                 # Script de Inno Setup (legacy)
-│   ├── install.bat               # [BANQUILLO] Instalador TUI PowerShell
-│   ├── install.ps1               # [BANQUILLO] Fuente del instalador TUI
-│   ├── run.ps1                   # [BANQUILLO] Launcher invisible
-│   └── uninstall.ps1             # [BANQUILLO] Desinstalador
-├── assets/
-│   ├── icon.svg                  # Icono fuente
-│   └── ViGEmBus_*.exe.bin        # Installer de ViGEmBus (embebido en build)
-├── AGENTS.md
-├── ARCHITECTURE.md
-├── README.md
-├── ROADMAP.md
-├── package.json
-├── bun.lock
-└── test-vigem.ts
+crates/
+  mando-core/      domain only: wire protocol, layout-code to pad mapping
+  mando-input/     VirtualPad/PadFactory traits, NullPad, Linux uinput backend, probe
+  mando-server/    axum router, sessions, layouts, config, Avahi discovery, assets
+  mando-app/       the `mando` binary: CLI, doctor, udev fix
+xtask/             cargo xtask ci|test|fmt
+web/               frontend served by the Rust server (embedded)
+  layouts/         9 layout JSONs + diccionario.js
+  components/      mando-gamepad, mando-button, mando-joystick, mando-pad, grid-engine
+  admin.html, index.html, layout-builder.js, sw.js, manifest.json, icons/
+  build-css.sh, styles-input.css, styles.css
+packaging/         60-mando-uinput.rules, mando-uinput.conf (the only copies)
+install.sh         single-file installer for Linux x86_64
+scripts/
+  build-appimage.sh, appimage/AppRun
+docs/adr/          ADR 0001-0004, the accepted decisions
+odd/tasks/         rust-linux-migration.md: specs, tasks, and the log
+.github/workflows/ release.yml (Bun), release-rust.yml (Rust)
+src/               frozen Bun server + its copy of the frontend in src/public/
 ```
 
-## Decisiones de diseño ya tomadas
+## Conventions in force
 
-- **Un solo ejecutable autocontenido:** `mando.exe` incluye webapp, ViGEmClient.dll, vigemclient.node y el instalador de ViGEmBus. No necesita instalación ni dependencias externas.
-- **Auto-instalación de ViGEmBus:** si el driver no está instalado, `mando.exe` lo extrae del propio ejecutable y lo instala silenciosamente en primera ejecución (con re-lanzamiento como admin si es necesario).
-- **Distribución vía GitHub Releases:** cada tag `v*` dispara GitHub Actions que compila y publica el `.exe`.
-- **Sin consola en producción:** `--windows-hide-console` + post-procesado con `hide-console.ps1`.
-- **Tray icon en Windows:** `systray2` para abrir panel admin y salir.
-- **Panel de administración:** página web local (`/admin`) servida por Bun, no GUI nativa.
-- **Multi-dispositivo:** cada cliente crea su propio `X360Controller`. No hay mando compartido.
-- **Sonidos:** feedback tipo "tac-tac" generado con Web Audio API (triangle + square corto).
-- **Inicio automático:** activado por defecto, desactivable desde tray/GUI.
-- **Instalador script PowerShell (BANQUILLO):** `install.ps1` con TUI funciona pero el `.bat` de extracción tiene un bug. Se mantiene como alternativa pero no se usa activamente.
+- **Language.** Repository artifacts — code, comments, `AGENTS.md`,
+  `ARCHITECTURE.md` — are written in English. Anything a user reads is Spanish:
+  `README.md`, CLI output, HTTP error bodies, runtime log messages. The ADRs
+  under `docs/adr/` and `odd/tasks/rust-linux-migration.md` are Spanish today;
+  follow the language of the file you are editing instead of converting it.
+- **No `unsafe`.** `[workspace.lints.rust] unsafe_code = "forbid"`.
+- **No new `#[allow]`.** Clippy runs `pedantic` plus `-D warnings`. One
+  documented exception survives (`crates/mando-server/src/session.rs:250`); do
+  not add a second.
+- **A test that cannot fail in CI is not a test.** Every test states, in its own
+  comment, the environment that turns it red. If that environment does not exist
+  in CI, the test is not an acceptance criterion.
+- **A layout id is only honoured if the catalogue can serve it.** That rule holds
+  at every crossing: the config default, the layout remembered per device, the
+  `layout` a browser claims in `device_info`, the admin panel's settings call,
+  and a saved layout. A `200` followed by a `404` fetch renders a blank pad.
+- Tests keep scratch state in the system temp directory and delete only
+  directories they created. They never mutate the process environment
+  (`set_var` is `unsafe` in edition 2024).
+- Do not run `npm install` at the repository root or inside `web/`: the root
+  `node_modules` belongs to the frozen Bun app, and anything under `web/` would
+  be embedded into the binary.
+- **Undo a temporary edit by editing it back out.** Never use
+  `git checkout <file>` — or anything else that restores a path from the index or
+  from `HEAD` — in a working tree with uncommitted work: it throws away **every**
+  uncommitted change in that file, not just the line you meant to drop. Copy the
+  file aside first, or revert the edit by hand.
 
-## Estado actual
+## Real constraints
 
-### Implementado y probado
+- **`/dev/uinput` needs the udev rule.** `packaging/60-mando-uinput.rules` uses
+  `TAG+="uaccess"` so logind grants the active session's user access by ACL:
+  nobody joins the `input` group and daily use needs no root. Without the rule
+  the server still starts, serves the webapp and reports `gamepadClient: false`;
+  no pad is created.
+- **Port 5353 is never touched.** It belongs to `avahi-daemon`, which already
+  answers on every desktop distro. Discovery asks that daemon to publish
+  `mando.local` over D-Bus (`org.freedesktop.Avahi`), and a missing Avahi only
+  costs the name, never the server: the IP and the QR code are the primary path.
+- **The CSS engine lives in `.css-engine/`, and source detection stays
+  automatic on purpose.** `web/build-css.sh` installs the pinned Tailwind CLI
+  there and fails if `node` resolves the engine from anywhere else. Do not
+  restrict the sources with `source(none)` plus an explicit file list: measured
+  in this tree, that dropped fifteen utilities the frontend does generate
+  (`outline`, `blur`, `grow`, `contents`, `inline`, `invisible`, `static`,
+  `filter` and others), because `web/layout-builder.js` builds elements and
+  inline styles through strings, so those classes never appear literally in a
+  scanned file. The consequence is accepted and is not a bug: Tailwind walks the
+  **whole repository**, not just `web/`, so a new word in a comment or a document
+  can add a utility and change the committed `web/styles.css` — and regenerating
+  that sheet afterwards is part of the change. `crates/mando-server/build.rs`
+  fails the build if `web/node_modules` exists, because that tree would be
+  embedded.
+- **Integration tests need a real `/dev/uinput`.** `crates/mando-input/tests/uinput.rs`
+  and `crates/mando-app/tests/probe_pad.rs` create and destroy real pads and fail
+  with the exact fix on a machine without a writable node. The rest — sessions,
+  WebSocket, status, layouts, rumble — drive their own fakes and run anywhere.
+- **Linux x86_64 only.** `mando_input::platform_factory()` returns `None` on
+  every other platform, and the installer stops with a message on another kernel
+  or architecture.
 
-- [x] Servidor HTTP + WebSocket.
-- [x] mDNS/Bonjour (`mando.local`) con fallback a IP local si no hay Bonjour.
-- [x] Webapp táctil con joysticks, ABXY, shoulders, triggers, SELECT/START.
-- [x] Integración ViGEm: múltiples mandos virtuales Xbox 360 (uno por dispositivo).
-- [x] Reconexión automática en el cliente.
-- [x] Liberación de botones/ejes al desconectar.
-- [x] Feedback sonoro y visual (radial glow + neón).
-- [x] PWA/manifest/service worker.
-- [x] Soporte multi-mando probado (2+ dispositivos simultáneos).
-- [x] Panel de administración web con QR, lista de clientes y ajustes por dispositivo.
-- [x] Selector de layout por cliente desde admin.
-- [x] Persistencia de configuración (layout, sonido, vibración).
-- [x] Tray icon e inicio automático.
-- [x] TailwindCSS v4 con arbitrary classes.
-- [x] Componentización UI (Web Components).
-- [x] Layouts modulares (Xbox, GameBoy, Arcade, Fighter, Racing, Shooter).
-- [x] Editor de layouts visual (drag & drop, redimensionado, import/export).
-- [x] Auto-instalación de ViGEmBus desde el propio ejecutable.
-- [x] GitHub Actions release workflow.
+## How to verify a change
 
-### Por hacer / en banquillo
+1. `cargo run -p xtask -- ci` must be green. It is the same gate CI runs.
+2. Tests that touch the pad need `/dev/uinput`; run
+   `cargo run -p mando-app -- doctor` first and fix what it reports.
+3. Behaviour that depends on Avahi or on privileges is not proven by a green
+   suite; say what you observed and on which machine.
+4. If you change `web/styles-input.css`, `web/**/*.html` or `web/**/*.js` in a way
+   that adds classes, regenerate with `web/build-css.sh` and commit the sheet.
+   The same step applies after editing a document: a new word anywhere in the
+   tree can add a utility, so check `git diff --stat web/styles.css` and
+   regenerate if it moved.
+5. Record the outcome, including discrepancies you found, in
+   `odd/tasks/rust-linux-migration.md` (`## Log`).
 
-- [ ] Testear editor de layouts visual a fondo (arrastrar, reposicionar, redimensionar, import/export, guardar, cerrar y reabrir).
-- [ ] Instalador script PowerShell (`install.ps1` + `install.bat`) — **en banquillo** por bug de extracción del `.bat`. El enfoque actual (single exe + auto-install) lo hace innecesario.
+## Where the design is written
 
-## Convenciones
-
-- Usa TypeScript con ESM (`"type": "module"`).
-- `vigemclient` se importa con `require()` porque es CommonJS con addon nativo.
-- Los logs del servidor usan formato `[HH:MM:SS] mensaje` en español.
-- El puerto por defecto es `7355`.
-- El hostname mDNS es `mando` → `mando.local`.
-- CSS build: `bun run build:css` ejecuta `scripts/build-css.ts` que usa PostCSS + `@tailwindcss/postcss`.
-- `@source` en `styles-input.css` usa rutas absolutas (`C:/Users/verdu/mando/src/public/**/*.html`) porque las rutas relativas no funcionan en Windows+Bun.
-- Los releases se gestionan con tags Git + GitHub Actions.
-
-## Notas importantes
-
-- `vigemclient` contiene un addon nativo N-API y depende de `ViGEmClient.dll`. El build embebe ambos archivos y reconstruye el paquete `vigemclient` en `%TEMP%\mando-vigem\PID` en tiempo de ejecución.
-- Los archivos públicos (`src/public/`) se embeben en base64 en `src/public-embedded.ts` y se extraen a `%TEMP%\mando-public` en el ejecutable compilado.
-- El instalador de ViGEmBus se importa con `import ... with { type: 'file' }` y se extrae a `%TEMP%\mando-vigembus-installer.exe` en primera ejecución si el driver falta.
-- `bun build --compile --windows-hide-console` tiene un bug conocido que no oculta la consola. Se post-procesa con `hide-console.ps1`.
-- ViGEmBus `1.22.0` (última versión disponible) funciona en Windows 10/11.
-- El driver requiere privilegios de administrador para instalarse.
-- mDNS puede fallar en Windows si no hay un resolvedor Bonjour instalado. El servidor maneja este caso y continúa usando la IP local.
-- `Bun.embeddedFiles` no incluye archivos importados con `with { type: 'file' }`. Estos se acceden directamente vía `Bun.file(path)`.
+- `ARCHITECTURE.md` — the Rust crates, HTTP/WebSocket surface, sessions,
+  `uinput`, force feedback, discovery, config, layouts, packaging.
+- `docs/adr/0001-rust-workspace-axum.md` — workspace shape, axum, why the
+  frontend was not rewritten.
+- `docs/adr/0002-linux-uinput-identity.md` — pad identity and why SDL needs it.
+- `docs/adr/0003-discovery-qr-ip-avahi.md` — QR/IP first, Avahi second, never
+  an mDNS socket.
+- `docs/adr/0004-packaging-sh-and-appimage.md` — two artifacts, static musl
+  binary, integrity, root only once.
+- `odd/tasks/rust-linux-migration.md` — specs, tasks and the log that holds the
+  evidence for every slice.
