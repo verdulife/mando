@@ -4,9 +4,12 @@
 //! installer ships them verbatim and this binary embeds the same bytes, so the
 //! shipped rule and the installed one can never drift apart.
 
+use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::io::Write as _;
+use std::path::Path;
 use std::process::{Command as Process, Stdio};
+use std::time::Duration;
 
 /// The rule the installer ships and `--fix-udev` installs.
 pub const RULES_CONTENT: &str = include_str!("../../../packaging/60-mando-uinput.rules");
@@ -22,6 +25,15 @@ pub const MODULE_PATH: &str = "/etc/modules-load.d/mando-uinput.conf";
 
 /// The device node that must be writable for any virtual pad to exist.
 pub const DEVICE: &str = "/dev/uinput";
+
+/// How many times the device is probed after applying, at most.
+pub const PROBE_ATTEMPTS: u32 = 10;
+
+/// How long the retry waits between attempts: nine waits, about two seconds.
+pub const PROBE_INTERVAL: Duration = Duration::from_millis(200);
+
+/// Where every distribution puts privileged wrappers, searched after `PATH`.
+pub const WRAPPER_DIRECTORIES: [&str; 4] = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
 
 /// The privilege escalation wrapper the plan will use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,12 +83,14 @@ pub struct Step {
 /// What `--fix-udev` would do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Plan {
-    /// `/dev/uinput` is already writable by the current user.
+    /// Nothing is missing: the device is writable and both files already match.
     NothingToDo,
     /// Install what is missing and reload udev.
     Apply {
         /// The wrapper every command goes through.
         escalation: Escalation,
+        /// Whether the device already works before anything is installed.
+        device_writable: bool,
         /// Exactly what runs, in order.
         steps: Vec<Step>,
     },
@@ -142,9 +156,14 @@ impl std::error::Error for FixError {}
 
 /// Builds the plan for a given state. This is the only decision point.
 pub fn plan(state: State) -> Result<Plan, FixError> {
-    if state.device_writable {
+    // A device that happens to be writable is not a machine that will work
+    // after a reboot: the files are installed even then, so persistence never
+    // depends on whatever made the node writable today.
+    let missing_files = !state.files.rules || !state.files.module;
+    if !missing_files && state.device_writable {
         return Ok(Plan::NothingToDo);
     }
+
     let escalation = if state.wrappers.pkexec {
         Escalation::Pkexec
     } else if state.wrappers.sudo {
@@ -160,6 +179,8 @@ pub fn plan(state: State) -> Result<Plan, FixError> {
     if !state.files.module {
         steps.push(install(escalation, MODULE_PATH, MODULE_CONTENT));
     }
+    // Reaching this point means something was installed or the device does not
+    // work yet, and both cases need udev to re-read what is on disk.
     steps.push(Step {
         description: "recargar las reglas de udev y volver a activar uinput".to_owned(),
         commands: vec![
@@ -167,7 +188,11 @@ pub fn plan(state: State) -> Result<Plan, FixError> {
             escalated(escalation, "udevadm", &["trigger", "--name-match=uinput"]),
         ],
     });
-    Ok(Plan::Apply { escalation, steps })
+    Ok(Plan::Apply {
+        escalation,
+        device_writable: state.device_writable,
+        steps,
+    })
 }
 
 /// One command, always behind the chosen privilege wrapper.
@@ -198,11 +223,23 @@ fn install(escalation: Escalation, target: &str, content: &'static str) -> Step 
 pub fn render(plan: &Plan) -> String {
     match plan {
         Plan::NothingToDo => {
-            format!("Nada que hacer: {DEVICE} ya es escribible por el usuario actual.\n")
+            format!(
+                "Nada que hacer: {DEVICE} ya es escribible por el usuario actual y la \
+                 configuración ya está instalada.\n"
+            )
         }
-        Plan::Apply { escalation, steps } => {
+        Plan::Apply {
+            escalation,
+            device_writable,
+            steps,
+        } => {
+            let situation = if *device_writable {
+                format!("{DEVICE} es escribible ahora, pero falta la configuración instalada")
+            } else {
+                format!("{DEVICE} no es escribible")
+            };
             let mut text = format!(
-                "Plan para arreglar {DEVICE} (no escribible), con «{}»:\n",
+                "Plan para arreglar la configuración del mando ({situation}), con «{}»:\n",
                 escalation.program()
             );
             for (index, step) in steps.iter().enumerate() {
@@ -292,19 +329,109 @@ pub fn probe_device() -> std::io::Result<()> {
         .map(|_file| ())
 }
 
+/// How the retry ended: how many probes ran and, if none worked, why not.
+#[derive(Debug)]
+pub struct ProbeReport {
+    /// Probes performed, between one and [`PROBE_ATTEMPTS`].
+    pub attempts: u32,
+    /// The last error, when no probe ever succeeded.
+    pub last_error: Option<std::io::Error>,
+}
+
+impl ProbeReport {
+    /// Whether the device became writable before the attempts ran out.
+    pub const fn succeeded(&self) -> bool {
+        self.last_error.is_none()
+    }
+}
+
+/// Waits between probes. Tests inject a waiter that only records.
+pub trait Waiter {
+    /// Waits for `duration`.
+    fn wait(&self, duration: Duration);
+}
+
+/// The real waiter: it sleeps.
+pub struct SystemWaiter;
+
+impl Waiter for SystemWaiter {
+    fn wait(&self, duration: Duration) {
+        std::thread::sleep(duration);
+    }
+}
+
+/// Probes the device until it is writable or the attempts run out.
+///
+/// `udevadm trigger` only queues events, so the ACL can land milliseconds later.
+/// One immediate probe reports a correct install as broken, which would make the
+/// installer reject a machine that works.
+pub fn wait_until_writable<P, W>(probe: &P, waiter: &W) -> ProbeReport
+where
+    P: Fn() -> std::io::Result<()>,
+    W: Waiter,
+{
+    let mut last_error = None;
+    for attempt in 1..=PROBE_ATTEMPTS {
+        match probe() {
+            Ok(()) => {
+                return ProbeReport {
+                    attempts: attempt,
+                    last_error: None,
+                };
+            }
+            Err(error) => {
+                last_error = Some(error);
+                if attempt < PROBE_ATTEMPTS {
+                    waiter.wait(PROBE_INTERVAL);
+                }
+            }
+        }
+    }
+    ProbeReport {
+        attempts: PROBE_ATTEMPTS,
+        last_error,
+    }
+}
+
+/// The sentence `fix` prints once the retry settles, in the user's language.
+pub fn describe(report: &ProbeReport) -> String {
+    match &report.last_error {
+        None => format!(
+            "{DEVICE} ya es escribible por el usuario actual (sondeo {} de {PROBE_ATTEMPTS}).",
+            report.attempts
+        ),
+        Some(error) => format!(
+            "se aplicó el arreglo pero {DEVICE} sigue sin ser escribible tras {} sondeos ({error}). \
+             Si esta máquina no tiene sesión gráfica (SSH, un servidor, o sólo la controlas desde el \
+             móvil), la ACL de logind no llega nunca: añade tu usuario al grupo «input» con «sudo \
+             usermod -aG input $USER» y vuelve a entrar. Si sí tienes sesión gráfica, cierra la \
+             sesión y vuelve a entrar, o reinicia, para que logind la aplique.",
+            report.attempts
+        ),
+    }
+}
+
 /// Whether an installed file already carries the content the plan would write.
 pub fn file_matches(path: &str, expected: &str) -> bool {
     std::fs::read_to_string(path).is_ok_and(|existing| existing.trim_end() == expected.trim_end())
 }
 
-/// Whether a program is reachable through `PATH`.
-pub fn in_path(program: &str) -> bool {
-    std::env::var_os("PATH").is_some_and(|directories| {
-        std::env::split_paths(&directories).any(|directory| is_executable(&directory.join(program)))
-    })
+/// Whether a wrapper is reachable through `PATH` or the usual absolute places.
+///
+/// `PATH` alone is not enough: a systemd unit, a minimal environment or an
+/// `AppImage` launched from a file manager can carry neither `/usr/sbin` nor
+/// `/sbin`, and claiming there is no `pkexec` and no `sudo` there would be false.
+pub fn find_wrapper(program: &str, path: Option<&OsStr>, directories: &[&str]) -> bool {
+    let from_path = path.is_some_and(|value| {
+        std::env::split_paths(value).any(|directory| is_executable(&directory.join(program)))
+    });
+    from_path
+        || directories
+            .iter()
+            .any(|directory| is_executable(&Path::new(directory).join(program)))
 }
 
-fn is_executable(path: &std::path::Path) -> bool {
+fn is_executable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt as _;
 
     std::fs::metadata(path)
@@ -313,6 +440,8 @@ fn is_executable(path: &std::path::Path) -> bool {
 
 /// Inspects the real system so [`plan`] can decide.
 pub fn probe() -> State {
+    let path = std::env::var_os("PATH");
+    let path = path.as_deref();
     State {
         device_writable: probe_device().is_ok(),
         files: Files {
@@ -320,8 +449,8 @@ pub fn probe() -> State {
             module: file_matches(MODULE_PATH, MODULE_CONTENT),
         },
         wrappers: Wrappers {
-            pkexec: in_path("pkexec"),
-            sudo: in_path("sudo"),
+            pkexec: find_wrapper("pkexec", path, &WRAPPER_DIRECTORIES),
+            sudo: find_wrapper("sudo", path, &WRAPPER_DIRECTORIES),
         },
     }
 }
@@ -341,22 +470,20 @@ pub fn fix(dry_run: bool) -> anyhow::Result<()> {
 
     apply(&planned, false, &SystemExecutor)?;
     println!();
-    match probe_device() {
-        Ok(()) => {
-            println!("{DEVICE} ya es escribible por el usuario actual.");
-            Ok(())
-        }
-        Err(error) => anyhow::bail!(
-            "se aplicó el arreglo pero {DEVICE} sigue sin ser escribible ({error}); cierra la \
-             sesión y vuelve a entrar para que logind aplique la ACL, o reinicia"
-        ),
+    let report = wait_until_writable(&probe_device, &SystemWaiter);
+    let advice = describe(&report);
+    if report.succeeded() {
+        println!("{advice}");
+        Ok(())
+    } else {
+        anyhow::bail!("{advice}")
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -375,9 +502,34 @@ mod tests {
         }
     }
 
-    fn applying(state: State) -> (Escalation, Vec<Step>) {
+    /// A plan that installs something, already destructured for inspection.
+    struct Applied {
+        escalation: Escalation,
+        device_writable: bool,
+        steps: Vec<Step>,
+    }
+
+    impl Applied {
+        fn plan(self) -> Plan {
+            Plan::Apply {
+                escalation: self.escalation,
+                device_writable: self.device_writable,
+                steps: self.steps,
+            }
+        }
+    }
+
+    fn applying(state: State) -> Applied {
         match plan(state).expect("the plan must be buildable") {
-            Plan::Apply { escalation, steps } => (escalation, steps),
+            Plan::Apply {
+                escalation,
+                device_writable,
+                steps,
+            } => Applied {
+                escalation,
+                device_writable,
+                steps,
+            },
             Plan::NothingToDo => panic!("expected a plan to apply, got nothing to do"),
         }
     }
@@ -443,11 +595,13 @@ mod tests {
         // Red if the plan loses the rule, the module file or the reload, if it
         // installs them anywhere else, or if it stops escalating every command
         // (without root the writes fail and the ACL is never updated).
-        let (escalation, steps) = applying(locked());
-        assert_eq!(escalation, Escalation::Pkexec);
+        let applied = applying(locked());
+        assert_eq!(applied.escalation, Escalation::Pkexec);
+        assert!(!applied.device_writable);
+        let steps = &applied.steps;
         assert_eq!(steps.len(), 3, "exactly three steps: {steps:#?}");
 
-        let rules = one_step(&steps, 0);
+        let rules = one_step(steps, 0);
         assert_eq!(rules.commands.len(), 1);
         assert_eq!(rules.commands[0].program, "pkexec");
         assert_eq!(
@@ -461,7 +615,7 @@ mod tests {
             rules.description
         );
 
-        let module = one_step(&steps, 1);
+        let module = one_step(steps, 1);
         assert_eq!(module.commands.len(), 1);
         assert_eq!(
             module.commands[0].args,
@@ -474,19 +628,51 @@ mod tests {
             module.description
         );
 
-        assert_eq!(invocations(&steps, 2), reload_commands());
+        assert_eq!(invocations(steps, 2), reload_commands());
     }
 
     #[test]
-    fn a_writable_device_needs_no_step() {
-        // Red if the fix starts writing files or asking for a password on the
-        // machine where /dev/uinput is already writable, which is the case this
-        // session runs on and the one where daily use must stay sudo-free.
+    fn a_writable_device_with_matching_files_needs_no_step() {
+        // Red if the fix keeps writing files and asking for a password on a
+        // machine that already works and is already configured.
         let state = State {
             device_writable: true,
+            files: Files {
+                rules: true,
+                module: true,
+            },
             ..locked()
         };
         assert_eq!(plan(state).expect("no error expected"), Plan::NothingToDo);
+    }
+
+    #[test]
+    fn a_writable_device_still_installs_whatever_is_missing() {
+        // Red if current writability short-circuits to nothing to do: exactly
+        // this machine has /dev/uinput writable through another mechanism, so
+        // the module file would never be installed and the fix would not
+        // survive a reboot. The device is not broken, so the plan must not say
+        // it is.
+        let state = State {
+            device_writable: true,
+            files: Files {
+                rules: true,
+                module: false,
+            },
+            ..locked()
+        };
+        let applied = applying(state);
+        assert!(applied.device_writable);
+        assert_eq!(applied.steps.len(), 2, "{:#?}", applied.steps);
+        assert_eq!(
+            applied.steps[0].commands[0].args,
+            vec!["tee".to_owned(), MODULE_PATH.to_owned()]
+        );
+        assert_eq!(invocations(&applied.steps, 1), reload_commands());
+
+        let rendered = render(&applied.plan());
+        assert!(rendered.contains("es escribible ahora"), "{rendered}");
+        assert!(rendered.contains(MODULE_PATH), "{rendered}");
     }
 
     #[test]
@@ -501,14 +687,15 @@ mod tests {
             },
             ..locked()
         };
-        let (_, steps) = applying(state);
+        let applied = applying(state);
+        let steps = &applied.steps;
         assert_eq!(steps.len(), 2, "the rule must be skipped: {steps:#?}");
         assert_eq!(
             steps[0].commands[0].args,
             vec!["tee".to_owned(), MODULE_PATH.to_owned()],
             "the module file is the first step once the rule is in place"
         );
-        assert_eq!(invocations(&steps, 1), reload_commands());
+        assert_eq!(invocations(steps, 1), reload_commands());
         assert!(
             steps
                 .iter()
@@ -531,9 +718,10 @@ mod tests {
             },
             ..locked()
         };
-        let (_, steps) = applying(state);
+        let applied = applying(state);
+        let steps = &applied.steps;
         assert_eq!(steps.len(), 1, "only the reload survives: {steps:#?}");
-        assert_eq!(invocations(&steps, 0), reload_commands());
+        assert_eq!(invocations(steps, 0), reload_commands());
     }
 
     #[test]
@@ -541,10 +729,11 @@ mod tests {
         // Red if sudo wins on a desktop with polkit: that turns a graphical
         // authorisation prompt into a terminal password, which the AppImage
         // launched from a file manager does not have.
-        let (escalation, steps) = applying(locked());
-        assert_eq!(escalation, Escalation::Pkexec);
+        let applied = applying(locked());
+        assert_eq!(applied.escalation, Escalation::Pkexec);
         assert!(
-            steps
+            applied
+                .steps
                 .iter()
                 .flat_map(|step| &step.commands)
                 .all(|command| command.program == "pkexec")
@@ -563,14 +752,16 @@ mod tests {
             },
             ..locked()
         };
-        let (escalation, steps) = applying(state);
-        assert_eq!(escalation, Escalation::Sudo);
+        let applied = applying(state);
+        assert_eq!(applied.escalation, Escalation::Sudo);
         assert!(
-            steps
+            applied
+                .steps
                 .iter()
                 .flat_map(|step| &step.commands)
                 .all(|command| command.program == "sudo"),
-            "{steps:#?}"
+            "{:#?}",
+            applied.steps
         );
     }
 
@@ -595,11 +786,7 @@ mod tests {
     fn a_dry_run_prints_the_plan_and_runs_nothing() {
         // Red if the dry run reaches the executor, which on a real machine means
         // udevadm and pkexec actually run while the user only asked to look.
-        let (_, steps) = applying(locked());
-        let plan = Plan::Apply {
-            escalation: Escalation::Pkexec,
-            steps,
-        };
+        let plan = applying(locked()).plan();
         let rendered = render(&plan);
         assert!(rendered.contains(RULES_PATH), "{rendered}");
         assert!(rendered.contains(MODULE_PATH), "{rendered}");
@@ -623,9 +810,11 @@ mod tests {
 
     #[test]
     fn a_dry_run_of_a_writable_device_says_so() {
-        // Red if the dry run invents work on a machine that needs none.
+        // Red if the dry run invents work on a machine that needs none, or stops
+        // saying that the configuration is already installed there.
         let rendered = render(&Plan::NothingToDo);
         assert!(rendered.contains(DEVICE), "{rendered}");
+        assert!(rendered.contains("configuración"), "{rendered}");
         assert!(!rendered.contains("udevadm"), "{rendered}");
     }
 
@@ -633,18 +822,16 @@ mod tests {
     fn applying_the_plan_runs_every_command_in_order() {
         // Red if a step is dropped or reordered: udevadm would reload rules that
         // were never written, or the trigger would fire before the reload.
-        let (_, steps) = applying(locked());
-        let plan = Plan::Apply {
-            escalation: Escalation::Pkexec,
-            steps: steps.clone(),
-        };
-        let executor = Recorder::default();
-        apply(&plan, false, &executor).expect("the plan must apply");
-
-        let expected: Vec<String> = steps
+        let applied = applying(locked());
+        let expected: Vec<String> = applied
+            .steps
             .iter()
             .flat_map(|step| step.commands.iter().map(Invocation::display))
             .collect();
+        let plan = applied.plan();
+        let executor = Recorder::default();
+        apply(&plan, false, &executor).expect("the plan must apply");
+
         assert_eq!(expected.len(), 4, "{expected:#?}");
         assert_eq!(*executor.ran.borrow(), expected);
     }
@@ -654,11 +841,7 @@ mod tests {
         // Red if the executor error is swallowed: `--fix-udev` would exit 0
         // after failing to install the rule, and the installer would report a
         // working machine that cannot create a single pad.
-        let (_, steps) = applying(locked());
-        let plan = Plan::Apply {
-            escalation: Escalation::Pkexec,
-            steps,
-        };
+        let plan = applying(locked()).plan();
         let executor = Recorder {
             fail_at: Some(2),
             ..Recorder::default()
@@ -715,6 +898,134 @@ mod tests {
             std::fs::read_to_string(&target).expect("read the written rule"),
             RULES_CONTENT
         );
+    }
+
+    #[test]
+    fn a_probe_that_fails_twice_then_succeeds_is_reported_as_working() {
+        // Red if the retry gives up on the first failure, which is exactly what
+        // `udevadm trigger` produces: it only queues events, so an immediate
+        // probe sees a correct install as broken, exits 1 and makes T11's
+        // installer gate reject a machine that works. Both the probe and the
+        // clock are injected, so this never sleeps.
+        let calls = Cell::new(0);
+        let probe = || {
+            calls.set(calls.get() + 1);
+            if calls.get() < 3 {
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            } else {
+                Ok(())
+            }
+        };
+        let waiter = CountingWaiter::default();
+        let report = wait_until_writable(&probe, &waiter);
+
+        assert!(report.succeeded(), "{report:?}");
+        assert_eq!(report.attempts, 3, "the third probe is the one that worked");
+        assert_eq!(calls.get(), 3, "no probe after the first success");
+        assert_eq!(waiter.waited.borrow().len(), 2, "one wait per failed probe");
+        assert!(
+            waiter
+                .waited
+                .borrow()
+                .iter()
+                .all(|duration| *duration == PROBE_INTERVAL),
+            "every wait must be the short interval"
+        );
+        let advice = describe(&report);
+        assert!(advice.contains("sondeo 3 de 10"), "{advice}");
+        assert!(!advice.contains("grupo"), "{advice}");
+    }
+
+    #[test]
+    fn a_probe_that_never_succeeds_stops_after_the_bounded_attempts() {
+        // Red if the retry loops forever (a machine that truly cannot use
+        // /dev/uinput would hang `--fix-udev` instead of failing) or gives up
+        // before the bound without telling the user.
+        let calls = Cell::new(0);
+        let probe = || {
+            calls.set(calls.get() + 1);
+            Err::<(), _>(std::io::Error::from(std::io::ErrorKind::NotFound))
+        };
+        let waiter = CountingWaiter::default();
+        let report = wait_until_writable(&probe, &waiter);
+
+        assert!(!report.succeeded(), "{report:?}");
+        assert_eq!(report.attempts, PROBE_ATTEMPTS);
+        assert_eq!(
+            calls.get(),
+            PROBE_ATTEMPTS,
+            "exactly the bounded number of probes, no more"
+        );
+        assert_eq!(
+            waiter.waited.borrow().len(),
+            9,
+            "no pointless wait after the last attempt"
+        );
+        assert!(report.last_error.is_some(), "{report:?}");
+    }
+
+    #[test]
+    fn the_failure_advice_names_the_headless_case_and_its_alternative() {
+        // Red if the message goes back to mentioning only logout or reboot: on a
+        // host with no graphical session (SSH, a server, or a box driven only by
+        // the phone) the uaccess ACL never arrives, so that advice is false and
+        // the user is left with a fix that can never work there.
+        let report = ProbeReport {
+            attempts: PROBE_ATTEMPTS,
+            last_error: Some(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+        };
+        let advice = describe(&report);
+        assert!(advice.contains("no tiene sesión gráfica"), "{advice}");
+        assert!(advice.contains("grupo «input»"), "{advice}");
+        assert!(advice.contains("usermod -aG input"), "{advice}");
+        assert!(advice.contains("reinicia"), "{advice}");
+        assert!(advice.contains(DEVICE), "{advice}");
+    }
+
+    #[test]
+    fn wrappers_are_found_outside_path() {
+        // Red if discovery is PATH-only: a systemd unit, a minimal environment or
+        // an AppImage launched from a file manager can carry neither /usr/sbin
+        // nor /sbin, and the fix would claim there is no pkexec and no sudo on a
+        // machine that has both.
+        let scratch = Scratch::new("wrappers");
+        let directory = scratch.path.to_string_lossy().into_owned();
+        make_executable(&scratch.path.join("pkexec"));
+        let empty_path = Some(OsStr::new(""));
+
+        assert!(
+            find_wrapper("pkexec", empty_path, &[directory.as_str()]),
+            "an absolute directory must be enough"
+        );
+        assert!(
+            !find_wrapper("pkexec", empty_path, &[]),
+            "nothing found anywhere must stay not found"
+        );
+        assert!(
+            !find_wrapper("sudo", empty_path, &[directory.as_str()]),
+            "a wrapper that is not installed must not be invented"
+        );
+    }
+
+    /// Records the waits it is asked for; it never sleeps.
+    #[derive(Default)]
+    struct CountingWaiter {
+        waited: RefCell<Vec<Duration>>,
+    }
+
+    impl Waiter for CountingWaiter {
+        fn wait(&self, duration: Duration) {
+            self.waited.borrow_mut().push(duration);
+        }
+    }
+
+    /// Creates a file that looks like a program; nothing runs it.
+    fn make_executable(path: &Path) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        std::fs::write(path, b"#!/bin/sh\nexit 0\n").expect("write the program");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+            .expect("make it executable");
     }
 
     /// Records every command it is asked to run; never runs anything.

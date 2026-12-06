@@ -977,3 +977,119 @@ Avisos que quedan como T9.1, decididos ahora y no arreglados a medias:
 - **Alcance aceptado:** la «prueba funcional con mando de prueba» de la fila T9
   no se implementa en `doctor`; se queda en el instalador (T11), que es donde
   ADR 0004 la sitúa. La parte `--fix-udev` de T9 sí está hecha.
+
+**L24 (T9.1: los tres avisos de L23, 2026-12-05):** cerrados A1, A2 y A3 sin
+tocar el plan de comandos: los tres eran defectos del sondeo, del mensaje y del
+alcance, no de lo que se ejecuta. Ningún test nuevo duerme, escala ni escribe
+fuera de `TMPDIR`.
+
+- **A1 — una instalación correcta ya no se reporta como fallo.**
+  `udevadm trigger` sólo encola el evento, así que sondear una vez justo después
+  convertía un arreglo bueno en `falló…` con código 1 y habría hecho que la
+  puerta de T11 rechazara una máquina que funciona. No se añadió `udevadm
+  settle`: el plan sigue teniendo los mismos tres pasos y las mismas dos
+  invocaciones. Lo que cambió es el sondeo: `wait_until_writable(&probe,
+  &waiter)` lo repite hasta `PROBE_ATTEMPTS` (10) veces con `PROBE_INTERVAL`
+  (200 ms) entre intentos —nueve esperas, ~1,8 s— y para en el primer éxito,
+  devolviendo `ProbeReport { attempts, last_error }`. El sondeo es un `Fn() ->
+  io::Result<()>` inyectado y la espera un trait `Waiter`; `SystemWaiter` es el
+  único sitio que llama a `thread::sleep`, y sólo lo usa `fix()`. `fix()` imprime
+  `describe(&report)` y sólo falla si el informe no tuvo éxito.
+- **A2 — el consejo nombra el caso sin sesión gráfica.** El mensaje exacto
+  cuando el sondeo nunca funciona:
+
+  ```
+  se aplicó el arreglo pero /dev/uinput sigue sin ser escribible tras 10 sondeos (permission denied). Si esta máquina no tiene sesión gráfica (SSH, un servidor, o sólo la controlas desde el móvil), la ACL de logind no llega nunca: añade tu usuario al grupo «input» con «sudo usermod -aG input $USER» y vuelve a entrar. Si sí tienes sesión gráfica, cierra la sesión y vuelve a entrar, o reinicia, para que logind la aplique.
+  ```
+
+  y, cuando funciona, `… ya es escribible por el usuario actual (sondeo N de
+  10).` La regla udev **no** cambia (sigue siendo `TAG+="uaccess"`, sin grupo) y
+  el grupo no se añade nunca solo: sólo se ofrece como alternativa manual para
+  quien no tiene sesión logind que reciba la ACL.
+- **A3 — la persistencia ya no depende de la escribibilidad de hoy.**
+  `device_writable` dejó de cortocircuitar: se emiten los pasos de instalación de
+  cualquier archivo ausente o distinto aunque el nodo sea escribible, y
+  `NothingToDo` sólo aparece cuando el dispositivo es escribible **y** los dos
+  archivos ya coinciden. El par de udev (reload + trigger) se emite siempre que
+  no se devuelva `NothingToDo`, que es exactamente «se instaló algo o el
+  dispositivo no funciona». Como el plan puede instalar con el dispositivo ya
+  escribible, `Plan::Apply` lleva ahora `device_writable` y la cabecera impresa
+  lo dice: `(/dev/uinput es escribible ahora, pero falta la configuración
+  instalada)` frente a `(/dev/uinput no es escribible)`. La detección de
+  envoltorios también se arregló: `find_wrapper(program, path, directories)`
+  mira `PATH` **y** `/usr/bin`, `/bin`, `/usr/sbin`, `/sbin`
+  (`WRAPPER_DIRECTORIES`), así que una unidad de systemd o un AppImage con un
+  `PATH` mínimo ya no concluyen «no hay pkexec ni sudo» en una máquina que los
+  tiene. `in_path` desapareció: era la única fuente de esa conclusión falsa.
+- **Tests nuevos (5).** Cada uno lleva en su comentario qué lo pone rojo, y el
+  RED se observó por mutación, no se supuso:
+  - `a_probe_that_fails_twice_then_succeeds_is_reported_as_working` — RED
+    limitando el bucle a un intento (`for attempt in 1..=1`): `test result:
+    FAILED. 0 passed; 2 failed`, el de este test en `assert_eq!(report.attempts,
+    3)`. Comprueba además que no hay sondeo después del éxito, que hay una espera
+    por fallo y que todas son `PROBE_INTERVAL`, y que la salida dice «sondeo 3 de
+    10» y no menciona el grupo.
+  - `a_probe_that_never_succeeds_stops_after_the_bounded_attempts` — misma
+    mutación, rojo en `left: 1, right: 10`, con el mensaje «exactly the bounded
+    number of probes, no more». Comprueba que son 10 sondeos, 9 esperas y que el
+    último error se conserva: no se rinde en silencio ni loopea.
+  - `the_failure_advice_names_the_headless_case_and_its_alternative` — RED
+    restaurando el mensaje antiguo («cierra la sesión y vuelve a entrar para que
+    logind aplique la ACL, o reinicia»): `FAILED`, rojo en la primera aserción
+    que exige `no tiene sesión gráfica`. Exige también `grupo «input»`,
+    `usermod -aG input` y el camino de escritorio, así que volver al consejo que
+    sólo habla de cerrar sesión o reiniciar lo pone rojo.
+  - `a_writable_device_still_installs_whatever_is_missing` — RED reintroduciendo
+    el cortocircuito `if state.device_writable { return Ok(Plan::NothingToDo) }`
+    al principio de `plan`: `FAILED`, el plan sale `NothingToDo` y el ayudante
+    del test revienta con «expected a plan to apply, got nothing to do».
+    Comprueba que con `/dev/uinput` escribible y el módulo ausente el plan
+    instala el módulo y recarga udev, y que el texto impreso no dice que el
+    dispositivo esté roto.
+  - `wrappers_are_found_outside_path` — RED sustituyendo el cuerpo de
+    `find_wrapper` por sólo `PATH`: `FAILED` en «an absolute directory must be
+    enough». Usa un directorio temporal con un `pkexec` ejecutable (creado, nunca
+    ejecutado) y `PATH` vacío, y comprueba que `sudo` no se inventa donde no está.
+- **Tests de plan cambiados (y por qué).**
+  `a_writable_device_needs_no_step` pasa a
+  `a_writable_device_with_matching_files_needs_no_step`: su estado lleva ahora
+  los dos archivos ya coincidentes, porque «escribible» por sí solo ya no
+  significa «nada que hacer» — eso era justo A3. Se cambió el ayudante `applying`
+  para devolver un `Applied { escalation, device_writable, steps }` con un
+  `.plan()`, porque `Plan::Apply` transporta el estado del dispositivo; los tres
+  tests que construían `Plan::Apply` a mano lo hacen ahora con `.plan()`.
+  `a_dry_run_of_a_writable_device_says_so` gana una aserción de que el texto de
+  `NothingToDo` menciona la configuración ya instalada. Ninguna aserción se
+  debilitó ni se borró: los cuatro pasos, las rutas, las dos invocaciones de
+  `udevadm`, el `--dry-run` que no alcanza al ejecutor y el fallo que detiene el
+  plan siguen afirmándose igual que en L22.
+- **`--dry-run` con el dispositivo escribible y los archivos de persistencia
+  ausentes**, que es literalmente esta máquina (no hay ningún archivo de Mando en
+  `/etc`; `ls` de las dos rutas sigue dando «No existe el fichero o el
+  directorio» después de imprimirlo), sin escalar nada y sin escribir nada:
+
+  ```
+  Plan para arreglar la configuración del mando (/dev/uinput es escribible ahora, pero falta la configuración instalada), con «pkexec»:
+    1. instalar /etc/udev/rules.d/60-mando-uinput.rules
+       $ pkexec tee /etc/udev/rules.d/60-mando-uinput.rules
+         (el contenido va por la entrada estándar)
+    2. instalar /etc/modules-load.d/mando-uinput.conf
+       $ pkexec tee /etc/modules-load.d/mando-uinput.conf
+         (el contenido va por la entrada estándar)
+    3. recargar las reglas de udev y volver a activar uinput
+       $ pkexec udevadm control --reload-rules
+       $ pkexec udevadm trigger --name-match=uinput
+
+  Simulación: no se ha escrito nada ni se ha pedido ninguna contraseña.
+  ```
+
+  En el caso no escribible (mismo `unshare -rm` con `tmpfs` sobre `/dev` de L22)
+  la cabecera pasa a `(/dev/uinput no es escribible)` y los tres pasos son los
+  mismos. `mando doctor` sin banderas sigue imprimiendo sus cinco líneas
+  idénticas y saliendo con 0.
+- **Verificación:** `cargo run -p xtask -- ci` verde con **159 tests** (23
+  `mando-app` —18 previos y 5 nuevos—, 18 `mando-core`, 11 `mando-input`, 5 de
+  integración de `mando-input`, 61 unitarios de `mando-server`, 8 de estáticos y
+  QR, 8 de descubrimiento, 3 de `health`, 7 de layouts, 2 de mando, 6 de status,
+  7 de WebSocket), con `cargo fmt --all --check` y
+  `cargo clippy --workspace --all-targets -- -D warnings` limpios.
