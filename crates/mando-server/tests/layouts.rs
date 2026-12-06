@@ -1,10 +1,11 @@
-//! `GET /api/layouts` and `GET /api/layouts/{id}`, read-only.
+//! `GET`, `POST` and `DELETE /api/layouts`, and the read route by id.
 //!
-//! `web/components/mando-gamepad.js` fetches `/api/layouts/{id}` while it renders
-//! and `web/admin.html` lists `/api/layouts`, so these routes are what make the
-//! copied frontend work unchanged. The user directory is the only part that can
-//! be asserted here: process-wide environment variables are not touched, so the
-//! tests poke the pure directory parameter instead.
+//! `web/components/mando-gamepad.js` fetches `/api/layouts/{id}` while it renders,
+//! `web/admin.html` lists `/api/layouts`, and `web/layout-builder.js` saves with
+//! `POST /api/layouts`, so these routes are what make the copied frontend work
+//! unchanged. Every write test pins the user directory with
+//! [`AppState::with_layouts_directory`], so nothing lands in the real data
+//! directory of whoever runs the suite.
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
@@ -32,12 +33,15 @@ impl Reply {
     }
 }
 
-async fn get(path: &str) -> Reply {
-    let app = router(AppState::new("test", 7355));
-    let response = app
-        .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
-        .await
+async fn send(app: &axum::Router, method: &str, path: &str, body: Option<&str>) -> Reply {
+    let mut request = Request::builder().method(method).uri(path);
+    if body.is_some() {
+        request = request.header("content-type", "application/json");
+    }
+    let request = request
+        .body(body.map_or_else(Body::empty, |body| Body::from(body.to_owned())))
         .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
 
     let status = response.status();
     let content_type = response
@@ -56,6 +60,10 @@ async fn get(path: &str) -> Reply {
         content_type,
         body,
     }
+}
+
+async fn get(path: &str) -> Reply {
+    send(&router(AppState::new("test", 7355)), "GET", path, None).await
 }
 
 #[tokio::test]
@@ -134,28 +142,178 @@ async fn layout_ids_can_never_traverse_out_of_the_directory() {
     }
 }
 
+/// A router whose user layouts live in `directory`, so a write never lands in the
+/// real data directory.
+fn app_with_layouts(directory: &Path) -> axum::Router {
+    router(AppState::new("test", 7355).with_layouts_directory(directory.to_path_buf()))
+}
+
 #[tokio::test]
-async fn writing_and_deleting_layouts_are_not_implemented_yet() {
-    // Task T10 owns persistence; the read-only routes must not accept writes.
-    let app = router(AppState::new("test", 7355));
-    for method in ["POST", "DELETE", "PUT"] {
-        let response = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(method)
-                    .uri("/api/layouts")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
+async fn a_saved_layout_is_listed_served_and_deleted() {
+    // Red before `POST`/`DELETE /api/layouts` existed: the routes answered
+    // `405 METHOD_NOT_ALLOWED`. Nothing else is needed to see it, the request is
+    // the frontend's own (`web/layout-builder.js`).
+    let scratch = Scratch::new();
+    let app = app_with_layouts(&scratch.path);
+    let body = r#"{"id":"mi-layout","name":"Mi Layout","areas":["60px 1fr","1fr"]}"#;
+
+    let saved = send(&app, "POST", "/api/layouts", Some(body)).await;
+    assert_eq!(saved.status, StatusCode::CREATED);
+    assert_eq!(saved.json()["id"], "mi-layout");
+
+    // On disk, in the user directory, exactly as the renderer parses it.
+    assert!(scratch.path.join("mi-layout.json").is_file());
+
+    let catalogue = send(&app, "GET", "/api/layouts", None).await.json();
+    let entry = catalogue
+        .as_array()
+        .expect("an array of layouts")
+        .iter()
+        .find(|entry| entry["id"] == "mi-layout")
+        .cloned()
+        .expect("the saved layout in the catalogue");
+    assert_eq!(entry["name"], "Mi Layout");
+
+    let served = send(&app, "GET", "/api/layouts/mi-layout", None).await;
+    assert_eq!(served.status, StatusCode::OK);
+    assert_eq!(
+        served.json()["areas"],
+        serde_json::json!(["60px 1fr", "1fr"])
+    );
+
+    let deleted = send(&app, "DELETE", "/api/layouts/mi-layout", None).await;
+    assert_eq!(deleted.status, StatusCode::OK);
+    assert!(!scratch.path.join("mi-layout.json").exists());
+
+    assert_eq!(
+        send(&app, "GET", "/api/layouts/mi-layout", None)
             .await
-            .unwrap();
-        assert_eq!(
-            response.status(),
-            StatusCode::METHOD_NOT_ALLOWED,
-            "{method} /api/layouts"
-        );
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    let catalogue = send(&app, "GET", "/api/layouts", None).await.json();
+    assert!(
+        !catalogue
+            .as_array()
+            .expect("an array of layouts")
+            .iter()
+            .any(|entry| entry["id"] == "mi-layout"),
+        "a deleted layout leaves the catalogue"
+    );
+}
+
+#[tokio::test]
+async fn invalid_ids_missing_fields_and_unknown_layouts_are_rejected() {
+    let scratch = Scratch::new();
+    let app = app_with_layouts(&scratch.path);
+
+    for body in [
+        // A traversal attempt must never become a path.
+        r#"{"id":"../Cargo.toml","name":"x","areas":[]}"#,
+        r#"{"id":"..%2fCargo.toml","name":"x","areas":[]}"#,
+        r#"{"id":"Mayusculas","name":"x","areas":[]}"#,
+        r#"{"id":"","name":"x","areas":[]}"#,
+        // Required fields, one at a time.
+        r#"{"name":"x","areas":[]}"#,
+        r#"{"id":"ok","areas":[]}"#,
+        r#"{"id":"ok","name":"x"}"#,
+        // Not even JSON.
+        "not json",
+    ] {
+        let reply = send(&app, "POST", "/api/layouts", Some(body)).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(reply.json()["error"].is_string(), "{body}");
     }
+    assert!(!scratch.path.join("../Cargo.toml.json").exists());
+
+    // An unknown layout is a `404` on both the read and the delete route.
+    assert_eq!(
+        send(&app, "DELETE", "/api/layouts/does-not-exist", None)
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        send(&app, "DELETE", "/api/layouts/does-not-exist", None)
+            .await
+            .json(),
+        serde_json::json!({ "error": "Layout no encontrado" })
+    );
+
+    // Deleting with an id that could traverse is a `400`, and the file outside the
+    // directory is still there.
+    for path in [
+        "/api/layouts/..%2f..%2fCargo.toml",
+        "/api/layouts/..%2fCargo.toml",
+    ] {
+        let reply = send(&app, "DELETE", path, None).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{path}");
+    }
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml");
+    assert!(
+        std::fs::read_to_string(&workspace)
+            .expect("the workspace manifest")
+            .contains("[workspace]"),
+        "a traversal attempt must never delete a file outside the layouts directory"
+    );
+}
+
+#[tokio::test]
+async fn deleting_an_embedded_layout_is_a_404_and_leaves_it_served() {
+    // Red while `DELETE` looks the layout up in the catalogue instead of the user
+    // directory: the embedded layout would be answered `200` (or worse, removed).
+    let scratch = Scratch::new();
+    let app = app_with_layouts(&scratch.path);
+
+    let deleted = send(&app, "DELETE", "/api/layouts/default", None).await;
+    assert_eq!(deleted.status, StatusCode::NOT_FOUND);
+
+    let served = send(&app, "GET", "/api/layouts/default", None).await;
+    assert_eq!(served.status, StatusCode::OK);
+    assert_eq!(served.json()["id"], "default");
+    assert!(served.json()["areas"].is_array());
+}
+
+#[tokio::test]
+async fn a_user_layout_that_shadows_a_builtin_one_is_served_and_deletable() {
+    let scratch = Scratch::new();
+    let app = app_with_layouts(&scratch.path);
+
+    assert_eq!(
+        send(
+            &app,
+            "POST",
+            "/api/layouts",
+            Some(r#"{"id":"default","name":"Propio","areas":["1fr"]}"#),
+        )
+        .await
+        .status,
+        StatusCode::CREATED
+    );
+
+    let served = send(&app, "GET", "/api/layouts/default", None).await;
+    assert_eq!(served.json()["name"], "Propio");
+    // The catalogue still advertises the built-in name, as it did before T10.
+    let catalogue = send(&app, "GET", "/api/layouts", None).await.json();
+    let default = catalogue
+        .as_array()
+        .expect("an array of layouts")
+        .iter()
+        .find(|entry| entry["id"] == "default")
+        .cloned()
+        .expect("the default layout");
+    assert_eq!(default["name"], "Xbox");
+
+    // Deleting the shadow restores the built-in one: it was never the file that
+    // was embedded.
+    assert_eq!(
+        send(&app, "DELETE", "/api/layouts/default", None)
+            .await
+            .status,
+        StatusCode::OK
+    );
+    let restored = send(&app, "GET", "/api/layouts/default", None).await;
+    assert_eq!(restored.json()["name"], "Xbox");
 }
 
 /// A user layout directory under the system temp directory that cleans itself up.

@@ -5,6 +5,7 @@
 
 pub mod assets;
 pub mod clock;
+pub mod config;
 pub mod discovery;
 pub mod layouts;
 pub mod network;
@@ -18,25 +19,27 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
-use mando_core::{ServerMessage, parse_client_message};
+use mando_core::{ClientMessage, ServerMessage, parse_client_message};
 use mando_input::{NullFactory, PadFactory};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
+use crate::config::ConfigStore;
 use crate::discovery::{Announcement, Publication, Publisher};
-use crate::layouts::LayoutSummary;
+use crate::layouts::{LayoutDraft, LayoutSummary};
 use crate::session::{ClientSummary, Session, SessionManager};
 
 /// Port Mando listens on when nothing else is configured.
 pub const DEFAULT_PORT: u16 = 7355;
 
 /// Layout used for clients that have not chosen one.
-pub const DEFAULT_LAYOUT: &str = "default";
+pub const DEFAULT_LAYOUT: &str = config::DEFAULT_LAYOUT;
 
 /// Configuration the server is created with.
 #[derive(Debug, Clone)]
@@ -45,8 +48,17 @@ pub struct AppState {
     pub version: &'static str,
     /// Port the server believes it serves on.
     pub port: u16,
-    /// Layout handed to new clients.
-    pub default_layout: &'static str,
+    /// Layout handed to new clients, pinning it over the one in the config file.
+    /// [`None`] means "read it from the config file", which is what production
+    /// does.
+    pub default_layout: Option<&'static str>,
+    /// Directory the user layouts live in, or [`None`] to resolve it from the
+    /// environment. Tests pin it so a save never lands in the real data
+    /// directory.
+    pub layouts_directory: Option<PathBuf>,
+    /// Directory `config.toml` lives in, or [`None`] to resolve it from the
+    /// environment. Tests pin it for the same reason.
+    pub config_directory: Option<PathBuf>,
     /// LAN address the panel hands to phones, or [`None`] to detect it at
     /// startup.
     pub local_ip: Option<&'static str>,
@@ -71,17 +83,34 @@ impl AppState {
         Self {
             version,
             port,
-            default_layout: DEFAULT_LAYOUT,
+            default_layout: None,
+            layouts_directory: None,
+            config_directory: None,
             local_ip: None,
             local_interface: None,
             pad_factory: None,
         }
     }
 
-    /// Replaces the layout handed to new clients.
+    /// Pins the layout handed to new clients instead of reading it from the
+    /// config file.
     #[must_use]
     pub const fn with_default_layout(mut self, layout: &'static str) -> Self {
-        self.default_layout = layout;
+        self.default_layout = Some(layout);
+        self
+    }
+
+    /// Pins the directory user layouts are written to and read from.
+    #[must_use]
+    pub fn with_layouts_directory(mut self, directory: PathBuf) -> Self {
+        self.layouts_directory = Some(directory);
+        self
+    }
+
+    /// Pins the directory `config.toml` is read from and written to.
+    #[must_use]
+    pub fn with_config_directory(mut self, directory: PathBuf) -> Self {
+        self.config_directory = Some(directory);
         self
     }
 
@@ -121,6 +150,11 @@ pub struct SharedState {
     pub port: u16,
     /// Layout handed to new clients.
     pub default_layout: String,
+    /// Directory the user layouts live in, or [`None`] when the environment
+    /// names none.
+    pub layouts_directory: Option<PathBuf>,
+    /// Persisted settings: the default layout and what each device chose last.
+    pub config: ConfigStore,
     /// LAN address the admin panel shows and encodes in the primary QR code.
     pub local_ip: String,
     /// Interface that owns [`Self::local_ip`], when it is known. Never part of
@@ -236,11 +270,20 @@ fn build_shared(app: AppState) -> Shared {
         ),
     };
     let (pad_factory, pad_backend_available) = probe_pad_factory(app.pad_factory);
+    let layouts_directory = app.layouts_directory.or_else(layouts::user_directory);
+    let config = ConfigStore::load(app.config_directory.or_else(config::directory));
+    // An explicitly pinned default layout wins over the file; that is how a test
+    // or a supervisor states the answer instead of reading a preferences file.
+    let default_layout = app
+        .default_layout
+        .map_or_else(|| config.default_layout().to_owned(), str::to_owned);
 
     Arc::new(Mutex::new(SharedState {
         version: app.version,
         port: app.port,
-        default_layout: app.default_layout.to_owned(),
+        default_layout,
+        layouts_directory,
+        config,
         local_ip,
         local_interface,
         pad_backend_available,
@@ -278,8 +321,8 @@ fn build_router(shared: &Shared) -> Router {
         .route("/api/status", get(status))
         .route("/api/clients", get(list_clients))
         .route("/api/clients/{player_id}/settings", post(update_settings))
-        .route("/api/layouts", get(list_layouts))
-        .route("/api/layouts/{id}", get(get_layout))
+        .route("/api/layouts", get(list_layouts).post(save_layout))
+        .route("/api/layouts/{id}", get(get_layout).delete(delete_layout))
         .route("/api/qr", get(qr_code))
         .route("/ws", get(websocket_upgrade))
         .route("/", get(index))
@@ -357,25 +400,133 @@ async fn status(State(shared): State<Shared>) -> Json<Status> {
 }
 
 /// The layout catalogue: built-in layouts plus the user directory.
-async fn list_layouts() -> Json<Vec<LayoutSummary>> {
-    Json(layouts::list(layouts::user_directory().as_deref()))
+async fn list_layouts(State(shared): State<Shared>) -> Json<Vec<LayoutSummary>> {
+    let directory = lock(&shared).layouts_directory.clone();
+    Json(layouts::list(directory.as_deref()))
 }
 
 /// One layout, exactly as stored, so the frontend can render it unchanged.
-async fn get_layout(Path(id): Path<String>) -> Response {
-    let Some(bytes) = layouts::find(layouts::user_directory().as_deref(), &id) else {
+async fn get_layout(State(shared): State<Shared>, Path(id): Path<String>) -> Response {
+    let directory = lock(&shared).layouts_directory.clone();
+    let Some(bytes) = layouts::find(directory.as_deref(), &id) else {
         debug!(%id, "layout no encontrado");
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": "Layout no encontrado" })),
-        )
-            .into_response();
+        return layout_not_found();
     };
     (
         [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
         bytes,
     )
         .into_response()
+}
+
+/// The `404` every layout route answers with, in the shape the admin panel reads
+/// (`err.error`).
+fn layout_not_found() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({ "error": "Layout no encontrado" })),
+    )
+        .into_response()
+}
+
+/// Body of a layout write, in the shape `web/layout-builder.js` posts.
+async fn save_layout(
+    State(shared): State<Shared>,
+    body: Result<Json<LayoutDraft>, JsonRejection>,
+) -> Response {
+    let Ok(Json(draft)) = body else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Body inválido" })),
+        )
+            .into_response();
+    };
+    if !layouts::is_valid_id(&draft.id) {
+        warn!(id = %draft.id, "identificador de layout rechazado");
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Identificador de layout inválido" })),
+        )
+            .into_response();
+    }
+
+    let directory = lock(&shared).layouts_directory.clone();
+    let Some(directory) = directory else {
+        warn!(id = %draft.id, "sin directorio de layouts donde guardar");
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "No se pudo guardar el layout" })),
+        )
+            .into_response();
+    };
+
+    match layouts::save(&directory, &draft) {
+        Ok(()) => {
+            // Allowed on purpose: the user file shadows the embedded layout, which
+            // is how someone clones a built-in one. It is still worth a line.
+            if layouts::is_builtin(&draft.id) {
+                warn!(
+                    id = %draft.id,
+                    "el layout guardado tapa el integrado con el mismo identificador"
+                );
+            }
+            info!(id = %draft.id, "layout guardado");
+            (
+                StatusCode::CREATED,
+                Json(json!({ "success": true, "id": draft.id })),
+            )
+                .into_response()
+        }
+        Err(error) => {
+            warn!(id = %draft.id, %error, "no se pudo guardar el layout");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "No se pudo guardar el layout" })),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// Removes a user layout. An embedded one is never touched, so deleting an id that
+/// only exists in the binary answers `404`.
+async fn delete_layout(State(shared): State<Shared>, Path(id): Path<String>) -> Response {
+    if !layouts::is_valid_id(&id) {
+        warn!(%id, "identificador de layout rechazado");
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Identificador de layout inválido" })),
+        )
+            .into_response();
+    }
+
+    let directory = lock(&shared).layouts_directory.clone();
+    let Some(directory) = directory else {
+        warn!(%id, "sin directorio de layouts donde borrar");
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "No se pudo borrar el layout" })),
+        )
+            .into_response();
+    };
+    match layouts::delete(&directory, &id) {
+        Ok(true) => {
+            info!(%id, "layout borrado");
+            Json(json!({ "success": true })).into_response()
+        }
+        Ok(false) => {
+            debug!(%id, "layout no encontrado");
+            layout_not_found()
+        }
+        Err(error) => {
+            warn!(%id, %error, "no se pudo borrar el layout");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "No se pudo borrar el layout" })),
+            )
+                .into_response()
+        }
+    }
 }
 
 async fn list_clients(State(shared): State<Shared>) -> Json<Vec<ClientSummary>> {
@@ -457,7 +608,7 @@ async fn update_settings(
     };
 
     let mut state = lock(&shared);
-    let layout_patch = patch.layout.clone();
+    let mut learned: Option<(String, String)> = None;
     {
         let Some(session) = state.sessions.get_mut(player_id) else {
             return (
@@ -473,14 +624,22 @@ async fn update_settings(
             session.set_vibration_enabled(value);
         }
         if let Some(layout) = patch.layout {
-            session.set_layout(layout);
+            session.set_layout(layout.clone());
+            // Only a device the browser has introduced can be remembered: with no
+            // fingerprint there is nothing stable to key the choice on.
+            if let Some(fingerprint) = session.fingerprint() {
+                learned = Some((fingerprint.to_owned(), layout));
+            }
         }
     }
 
-    // Parity with the Bun server: a layout change also becomes the default for
-    // clients that connect later. Per-device persistence is task T10.
-    if let Some(layout) = layout_patch {
-        state.default_layout = layout;
+    // The choice belongs to this device only. The default layout is a separate
+    // setting that comes from the config file, so changing one phone never changes
+    // what the next one gets.
+    if let Some((fingerprint, layout)) = learned {
+        if let Err(error) = state.config.remember_layout(&fingerprint, &layout) {
+            warn!(%error, "no se pudo guardar el layout del dispositivo");
+        }
     }
 
     let summary = state.sessions.get(player_id).map(Session::summary);
@@ -578,11 +737,41 @@ fn handle_client_text(shared: &Shared, player_id: u8, text: &str) {
     debug!(player_id, ?message, "mensaje de cliente");
 
     let mut state = lock(shared);
-    let Some(session) = state.sessions.get_mut(player_id) else {
+    let introduced = matches!(message, ClientMessage::DeviceInfo { .. });
+    let (fingerprint, previous) = {
+        let Some(session) = state.sessions.get_mut(player_id) else {
+            return;
+        };
+        let events = session.apply(message);
+        session.emit(&events);
+        if !introduced {
+            return;
+        }
+        (
+            session.fingerprint().map(ToOwned::to_owned),
+            session.layout().to_owned(),
+        )
+    };
+
+    // The phone has just said which device it is: if this one chose a layout last
+    // time, that is the layout it gets, not the default and not what the browser
+    // remembered for itself. Only a real change is pushed, so a reconnect that
+    // already agrees with the file does not re-render the page.
+    let remembered = fingerprint
+        .as_deref()
+        .and_then(|fingerprint| state.config.layout_for(fingerprint))
+        .map(ToOwned::to_owned);
+    let Some(remembered) = remembered else {
         return;
     };
-    let events = session.apply(message);
-    session.emit(&events);
+    if previous == remembered {
+        return;
+    }
+    if let Some(session) = state.sessions.get_mut(player_id) {
+        session.set_layout(remembered.clone());
+    }
+    let delivered = state.sessions.send_settings(player_id);
+    info!(player_id, layout = %remembered, delivered, "layout recordado aplicado");
 }
 
 /// Binds `addr` and serves until the process ends.

@@ -1338,3 +1338,134 @@ Sin `async` dentro de `mando-input`, sin `unsafe` y sin tocar `NullPad`.
   de descubrimiento, 3 de `health`, 7 de layouts, 2 de mando, 3 de rumble, 6 de
   status, 7 de WebSocket), con `cargo fmt --all --check` y
   `cargo clippy --workspace --all-targets -- -D warnings` limpios.
+
+**L27 (T10: persistencia por dispositivo y escritura de layouts, 2026-12-06):**
+cierra el bug de layout global y entrega las rutas de escritura del editor.
+
+- **Fichero de configuración** (`crates/mando-server/src/config.rs`, nuevo):
+  `$XDG_CONFIG_HOME/mando/config.toml`, o `~/.config/mando/config.toml` si la
+  variable falta o está vacía. Forma exacta:
+
+  ```toml
+  default_layout = "default"
+
+  [devices]
+  3f2a91c0d4e5b607 = "racing"
+  ```
+
+  `default_layout` es su propio ajuste: ninguna petición por cliente lo toca.
+  `[devices]` mapea huella → identificador de layout. Los layouts de usuario
+  siguen en `$XDG_DATA_HOME/mando/layouts`.
+- **Carga que nunca impide arrancar:** fichero ausente, vacío, ilegible o
+  corrupto → **un** aviso en español (`tracing::warn!`) y valores por defecto.
+  Un `default_layout = ""` se normaliza al integrado para no pedir
+  `/api/layouts/`. Todas las funciones puras reciben el directorio como
+  parámetro y `AppState::with_config_directory` / `with_layouts_directory` lo
+  inyectan en el router, así que la suite nunca escribe en el directorio real.
+- **Guardado atómico:** `ConfigWriter` (trait, inyectable) con
+  `AtomicWriter` de producción: se escribe `.config.toml.<pid>-<n>.tmp` en el
+  mismo directorio y se renombra encima; si algo falla se borra su temporal y el
+  fichero anterior queda intacto. Un fallo de guardado no revierte la elección en
+  memoria (el cliente mantiene su layout durante la sesión) pero sí se registra.
+  Se evita reescribir cuando el dispositivo ya tiene ese layout.
+- **Huella de dispositivo:** `session::fingerprint(user_agent, platform,
+  max_touch_points)`, FNV-1a de 64 bits sobre los tres campos separados por
+  `0xFF` (para que `("ab","c")` y `("a","bc")` no colisionen) y `-` como marcador
+  de `maxTouchPoints` ausente, en 16 dígitos hex. Sólo se guarda la huella: el
+  fichero no contiene ni el user agent ni la plataforma. Es estable entre
+  reconexiones y distingue un iPad de un iPhone.
+- **Aplicación por dispositivo:** al recibir `device_info`, el servidor mira la
+  huella en el fichero; si ese dispositivo eligió un layout la última vez, lo
+  aplica a la sesión y empuja un `settings` (sólo si cambia algo, para no
+  re-renderizar en cada reconexión). Gana a lo que el navegador recuerde por su
+  cuenta, que es lo que el admin eligió para ese mando. `POST
+  /api/clients/{id}/settings` con `layout` cambia ese cliente y, si la huella se
+  conoce, la recuerda ahí; sin huella (aún sin `device_info`) no se persiste nada.
+- **Se va el parche del servidor Bun:** borrado el comentario de paridad y la
+  línea `state.default_layout = layout`, que era exactamente el bug: un móvil
+  eligiendo layout cambiaba lo que recibía el siguiente.
+- **API de escritura** (`POST /api/layouts`, `DELETE /api/layouts/{id}`), con las
+  formas que ya usa el panel:
+  - `POST {id,name,areas}` → `201 {"success":true,"id":"mi-layout"}`. Los tres
+    campos son obligatorios (`400 {"error":"Body inválido"}` si falta alguno);
+    `id` contra `^[a-z0-9-]+$` antes de construir ninguna ruta
+    (`400 {"error":"Identificador de layout inválido"}`); se escribe en el
+    directorio de usuario (`{"id","name","areas"}` en pretty JSON). Si el `id`
+    es de un layout integrado **se permite** (así se clona uno de serie) y se
+    avisa con un `warn!` en español de que lo tapa.
+  - `DELETE /api/layouts/{id}` → `200 {"success":true}`, `404 {"error":"Layout no
+    encontrado"}` si no hay fichero de usuario con ese id, `400` con id inválido.
+    Sólo se borra del directorio de usuario: un layout embebido no se puede
+    tocar, y borrar un `id` que sólo existe en el binario es un `404`.
+  - Recorrido de rutas: el `id` se valida antes de tocar el disco en las dos
+    rutas (y otra vez dentro de `layouts::save`/`delete`), así que
+    `../../Cargo.toml` ni se abre, ni se escribe, ni se borra.
+- **Tests nuevos (25; cada uno declara en su comentario qué lo pone rojo), y el
+  entorno observado para cada rojo:**
+  - `what_is_saved_is_what_loads_back` — ROJO observado haciendo que
+    `remember_layout` no llame al writer: `left: None`, `right: Some("racing")`.
+  - `the_file_is_toml_with_a_default_layout_and_a_device_map`,
+    `a_save_replaces_the_file_by_renaming_a_temporary_one` — ROJO observado
+    escribiendo el destino en sitio (`std::fs::write(&target, …)`): el inodo no
+    cambia, `left: 388917`, `right: 388917`.
+  - `a_failing_save_leaves_the_previous_file_intact` — ROJO observado escribiendo
+    el destino desde el store antes de delegar en el writer: el fichero ya está
+    machacado cuando el guardado falla.
+  - `a_failed_rename_removes_its_temporary_file` — ROJO observado quitando el
+    `remove_file` del camino de error: queda
+    `.config.toml.<pid>-0.tmp` junto al fichero.
+  - `a_missing_file_is_not_an_error`, `a_corrupt_file_falls_back_to_the_defaults`,
+    `an_empty_file_is_not_a_broken_start`, `a_file_without_a_default_layout_…`,
+    `an_empty_default_layout_is_normalised`, `the_directory_prefers_the_xdg_config_home`,
+    `without_a_directory_the_settings_live_in_memory_only`,
+    `an_empty_fingerprint_is_never_remembered`,
+    `saving_the_same_layout_again_does_not_touch_the_file`,
+    `a_named_directory_writes_through_the_atomic_writer`.
+  - `tests/warnings.rs` (un único test a propósito: `tracing` cachea el interés
+    de cada *callsite* en una tabla global y un subscriber de ámbito compite con
+    los *callsites* que otros tests registran en paralelo; con un solo test en su
+    binario la captura es determinista): ROJO observado quitando el `warn!` del
+    fichero corrupto (`left: 0`, `right: 1` de `WARN`), y ROJO observado callando
+    el aviso de layout que tapa uno integrado. Cubre también los avisos de
+    fichero ausente y vacío, uno cada uno.
+  - `the_config_file_keeps_the_fingerprint_and_never_the_user_agent` — ROJO
+    observado guardando el user agent como clave: el fichero contiene `Mozilla`
+    y la clave ya no mide 16 hex.
+  - `a_device_that_comes_back_gets_the_layout_remembered_for_it` — ROJO
+    observado quitando la consulta al fichero en `handle_client_text`: el móvil
+    que vuelve se queda con el layout por defecto y no llega ningún `settings`
+    (`timeout esperando un mensaje del servidor`). Es el punto observable de la
+    tarea y va por socket real, no por el helper de configuración.
+  - `changing_one_clients_layout_does_not_change_the_default_for_a_new_client`
+    (la regresión) — ROJO observado devolviendo `state.default_layout = layout` a
+    `update_settings`: el segundo cliente recibe `racing` en su `hello`.
+  - `the_default_layout_in_the_config_file_is_what_new_clients_get` — ROJO si
+    `build_shared` ignora `config.default_layout()`.
+  - `a_corrupt_config_file_does_not_stop_the_server` — ROJO si la carga propaga
+    el error de parseo: el servidor no llega a escuchar.
+  - `a_device_fingerprint_is_stable_short_and_hex` — ROJO si se usa el user agent
+    como identidad: los valores no son 16 hex y colisionan al mover un carácter
+    entre campos.
+  - `a_saved_layout_is_listed_served_and_deleted`,
+    `invalid_ids_missing_fields_and_unknown_layouts_are_rejected`,
+    `deleting_an_embedded_layout_is_a_404_and_leaves_it_served`,
+    `a_user_layout_that_shadows_a_builtin_one_is_served_and_deletable` — ROJO
+    observado quitando `.post()`/`.delete()` del router (`405
+    METHOD_NOT_ALLOWED`, `panicked at tests/layouts.rs:161`) y ROJO observado
+    quitando la validación de `id` del handler (el `id` llega a la ruta y la
+    respuesta es `500`/`404` en vez de `400`).
+  - `writing_and_deleting_layouts_are_not_implemented_yet` **desaparece**: era el
+    test que fijaba el estado que esta tarea cambia (405 en POST/DELETE). Lo
+    sustituyen los cuatro tests de escritura de arriba, más estrictos: mismo
+    método, cuerpo real, efectos en disco y códigos de error. Ningún otro test se
+    debilitó ni se borró; los 172 de L26 siguen verdes.
+- **Verificación:** `cargo run -p xtask -- ci` verde con **197 tests** (23
+  `mando-app`, 20 `mando-core`, 17 `mando-input`, 6 de integración de
+  `mando-input`, 78 unitarios de `mando-server` —14 nuevos—, 8 de estáticos y QR,
+  8 de descubrimiento, 3 de `health`, 10 de layouts —3 nuevos—, 2 de mando, 3 de
+  rumble, 6 de status, 1 de avisos —nuevo—, 12 de WebSocket —5 nuevos—), con
+  `cargo fmt --all --check` y `cargo clippy --workspace --all-targets -- -D
+  warnings` limpios.
+- **Dependencia nueva:** `toml` 1.2 (misma MSRV 1.85 que el workspace) y
+  `tracing-subscriber` como `dev-dependency` de `mando-server` para capturar los
+  avisos.

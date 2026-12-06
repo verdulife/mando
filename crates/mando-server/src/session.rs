@@ -47,6 +47,45 @@ pub struct ClientSummary {
     pub device_info: Option<DeviceInfo>,
 }
 
+impl DeviceInfo {
+    /// Stable identifier of this device across reconnects.
+    ///
+    /// Built from the three fields the browser reports and nothing else, so the
+    /// same phone is recognised after a reload. [`fingerprint`] explains why it
+    /// is hashed.
+    #[must_use]
+    pub fn fingerprint(&self) -> String {
+        fingerprint(&self.user_agent, &self.platform, self.max_touch_points)
+    }
+}
+
+/// Builds the short, stable fingerprint of a device.
+///
+/// The three reported fields are the identity; they are hashed with FNV-1a and
+/// rendered as sixteen hex digits because the fingerprint is what the config
+/// file stores. Persisting the raw user agent would turn a preferences file into
+/// a record of who connected, and it is not needed to recognise a phone.
+///
+/// The parts are separated inside the hash so `("ab", "c")` and `("a", "bc")`
+/// stay distinct, and an absent touch count has its own marker so a device that
+/// reports no `maxTouchPoints` is not confused with one reporting `0`.
+#[must_use]
+pub fn fingerprint(user_agent: &str, platform: &str, max_touch_points: Option<u32>) -> String {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    const SEPARATOR: u8 = 0xff;
+
+    let touch = max_touch_points.map_or_else(|| "-".to_owned(), |points| points.to_string());
+    let mut hash = OFFSET;
+    for part in [user_agent, platform, touch.as_str()] {
+        for byte in part.bytes().chain(std::iter::once(SEPARATOR)) {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(PRIME);
+        }
+    }
+    format!("{hash:016x}")
+}
+
 /// One connected client: its state, its pad and where to send it messages.
 pub struct Session {
     player_id: u8,
@@ -57,6 +96,7 @@ pub struct Session {
     vibration_enabled: bool,
     layout: String,
     device_info: Option<DeviceInfo>,
+    fingerprint: Option<String>,
     pad: Box<dyn VirtualPad>,
 }
 
@@ -81,6 +121,7 @@ impl Session {
             vibration_enabled: true,
             layout: layout.to_owned(),
             device_info: None,
+            fingerprint: None,
             pad,
         }
     }
@@ -100,6 +141,15 @@ impl Session {
     /// Replaces the layout identifier.
     pub fn set_layout(&mut self, layout: String) {
         self.layout = layout;
+    }
+
+    /// Fingerprint of the device this client reported, once it has.
+    ///
+    /// [`None`] until the browser sends `device_info`: the server then has no
+    /// way to know which device is behind the socket.
+    #[must_use]
+    pub fn fingerprint(&self) -> Option<&str> {
+        self.fingerprint.as_deref()
     }
 
     /// Whether key feedback sounds are enabled.
@@ -162,12 +212,14 @@ impl Session {
                 is_ios,
                 layout,
             } => {
-                self.device_info = Some(DeviceInfo {
+                let info = DeviceInfo {
                     user_agent,
                     platform,
                     max_touch_points,
                     is_ios,
-                });
+                };
+                self.fingerprint = Some(info.fingerprint());
+                self.device_info = Some(info);
                 if let Some(layout) = layout {
                     self.layout = layout;
                 }
@@ -748,6 +800,37 @@ mod tests {
             ["A:true", "A:false"]
         );
         assert_eq!(manager.len(), 0);
+    }
+
+    #[test]
+    fn a_device_fingerprint_is_stable_short_and_hex() {
+        // Red environment: key the config on the raw user agent and this test's
+        // `hashes` are the strings the browser sent, not sixteen hex digits.
+        let iphone = fingerprint("Mozilla/5.0 (iPhone)", "iPhone", Some(5));
+        assert_eq!(
+            iphone,
+            fingerprint("Mozilla/5.0 (iPhone)", "iPhone", Some(5))
+        );
+        assert_eq!(iphone.len(), 16, "{iphone}");
+        assert!(
+            iphone
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+            "{iphone}"
+        );
+
+        // Each of the three fields is part of the identity, and an absent touch
+        // count is not the same as zero.
+        assert_ne!(iphone, fingerprint("Mozilla/5.0 (iPad)", "iPhone", Some(5)));
+        assert_ne!(iphone, fingerprint("Mozilla/5.0 (iPhone)", "iPad", Some(5)));
+        assert_ne!(
+            iphone,
+            fingerprint("Mozilla/5.0 (iPhone)", "iPhone", Some(1))
+        );
+        assert_ne!(fingerprint("u", "p", None), fingerprint("u", "p", Some(0)));
+        // The parts are separated, so two devices cannot collide by shifting a
+        // character across the boundary.
+        assert_ne!(fingerprint("ab", "c", None), fingerprint("a", "bc", None));
     }
 
     #[test]

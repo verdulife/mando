@@ -1,8 +1,8 @@
-//! Read-only access to the layout catalogue.
+//! Layout catalogue: the embedded layouts, the user directory, and the writes
+//! that keep the layout editor working.
 //!
 //! Layouts are JSON files with `{id, name, areas}`. The built-in ones are
-//! embedded in the binary; the user directory adds and overrides them. Writing,
-//! deleting and per-device persistence are task T10.
+//! embedded in the binary; the user directory adds and overrides them.
 //!
 //! Two rules hold the catalogue together, because the frontend fetches a layout
 //! by name and parses the body while it renders:
@@ -16,11 +16,17 @@
 //! Every function takes the user directory as a parameter instead of reading the
 //! environment itself, so the whole module is testable without mutating process
 //! state.
+//!
+//! Writes only ever touch the user directory: an embedded layout is compiled into
+//! the binary and cannot be removed or overwritten by a request. Saving a layout
+//! whose id matches a built-in one is allowed — it shadows the built-in — and the
+//! caller warns about it.
 
 use crate::assets;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
+use std::io;
 use std::path::{Path, PathBuf};
 
 /// One entry of `GET /api/layouts`, shaped as the frontend already expects.
@@ -55,6 +61,32 @@ impl LayoutBody {
     fn is_usable(&self) -> bool {
         self.areas.is_some()
     }
+}
+
+/// A layout the admin panel asked to save.
+///
+/// Exactly the fields `web/layout-builder.js` posts, and all three are required:
+/// the file name and catalogue key come from `id`, the panel shows `name`, and
+/// the renderer iterates `areas`.
+#[derive(Debug, Deserialize)]
+pub struct LayoutDraft {
+    /// Identifier used in URLs; validated before it becomes a path.
+    pub id: String,
+    /// Human readable name shown in the admin panel.
+    pub name: String,
+    /// CSS grid template rows, stored verbatim.
+    pub areas: Vec<String>,
+}
+
+/// A layout as it is written to disk: the same three fields the draft carries.
+///
+/// The `id` is stored inside the file too, because the editor exports the body
+/// verbatim and re-imports it, but the catalogue still keys on the file name.
+#[derive(Debug, Serialize)]
+struct StoredLayout<'a> {
+    id: &'a str,
+    name: &'a str,
+    areas: &'a [String],
 }
 
 /// The user directory, resolved from the environment.
@@ -101,6 +133,61 @@ pub fn list(user_directory: Option<&Path>) -> Vec<LayoutSummary> {
         .into_iter()
         .map(|(id, name)| LayoutSummary { id, name })
         .collect()
+}
+
+/// Whether `id` names one of the embedded layouts.
+#[must_use]
+pub fn is_builtin(id: &str) -> bool {
+    builtin().iter().any(|layout| layout.id == id)
+}
+
+/// Saves a layout in the user directory, replacing one with the same id.
+///
+/// The identifier is validated here as well as in the handler, so no caller can
+/// turn it into a path outside `directory`. The file is written whole: the renderer
+/// parses the body and a half-written layout would break the phone, so the bytes
+/// are produced in memory first.
+///
+/// # Errors
+///
+/// Returns the validation error for an unusable identifier and the underlying
+/// I/O error when the directory or the file cannot be written.
+pub fn save(directory: &Path, draft: &LayoutDraft) -> io::Result<()> {
+    if !is_valid_id(&draft.id) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "identificador de layout inválido",
+        ));
+    }
+    let contents = serde_json::to_vec_pretty(&StoredLayout {
+        id: &draft.id,
+        name: &draft.name,
+        areas: &draft.areas,
+    })
+    .map_err(|error| io::Error::other(error.to_string()))?;
+    std::fs::create_dir_all(directory)?;
+    std::fs::write(directory.join(format!("{}.json", draft.id)), contents)
+}
+
+/// Removes the user layout `id`.
+///
+/// Returns whether a file was removed. Only the user directory is touched, so an
+/// embedded layout can never be deleted: the worst that can happen is a `404` for
+/// one that has no user file. An identifier that could traverse is refused as if
+/// it did not exist.
+///
+/// # Errors
+///
+/// Returns the underlying I/O error when the file exists but cannot be removed.
+pub fn delete(directory: &Path, id: &str) -> io::Result<bool> {
+    if !is_valid_id(id) {
+        return Ok(false);
+    }
+    match std::fs::remove_file(directory.join(format!("{id}.json"))) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 /// Raw JSON of the layout `id`, looked up in the user directory first and then
