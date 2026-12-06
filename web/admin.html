@@ -333,26 +333,19 @@
       renderDeviceTooltip(entry);
     }
 
-    // The info panel describes the device, not the stream: the name it answers to,
-    // the layout it is using, what its browser reported and the address the server
-    // sees. A field the server has nothing for is left out instead of printed
-    // blank, and the panel is rebuilt only when one of the values changed — the pad
-    // channel calls here on every update, thirty times a second while a stick moves.
+    // The info panel answers what the device is, and nothing else: the platform its
+    // browser reported and the address the server sees. The name is not repeated
+    // here — the card no longer shows one — and a field the server has nothing for
+    // is left out instead of printed blank. The panel is rebuilt only when a value
+    // changed: the pad channel calls here thirty times a second while a stick moves.
     function renderDeviceTooltip(entry) {
       const detail = entry.detail;
-      const touchPoints = detail && detail.maxTouchPoints !== null && detail.maxTouchPoints !== undefined
-        ? String(detail.maxTouchPoints)
-        : '';
-      const signature = [entry.label, entry.layout, detail ? detail.platform || '' : '', touchPoints, detail ? 'detail' : 'pending', entry.remoteAddress].join('|');
+      const signature = [detail ? detail.platform || '' : '', detail ? 'detail' : 'pending', entry.remoteAddress].join('|');
       if (signature === entry.tooltipSignature) return;
       entry.tooltipSignature = signature;
 
-      const rows = [tooltipRow('Nombre', entry.label), tooltipRow('Layout', layoutName(entry.layout))];
-      if (detail) {
-        if (detail.platform) rows.push(tooltipRow('Plataforma', detail.platform));
-        if (touchPoints) rows.push(tooltipRow('Puntos táctiles', touchPoints));
-        rows.push(tooltipRow('iOS', detail.isIOS ? 'Sí' : 'No'));
-      }
+      const rows = [];
+      if (detail && detail.platform) rows.push(tooltipRow('Plataforma', detail.platform));
       if (entry.remoteAddress) rows.push(tooltipRow('Dirección', entry.remoteAddress));
       if (!detail) {
         // Not a blank line: the server has no report from this device yet, and
@@ -443,24 +436,21 @@
       card.className = 'flex flex-col items-center gap-2 p-3 bg-bg border border-panel-border rounded-xl min-h-0';
 
       // The identity row: the player number in a squircle — a rounded square, not
-      // a circle — filled with the accent gradient, the automatic name as a small
-      // secondary line, and the info control on the right. The drawing is not here.
+      // a circle — in that pad's own colour, and the info control on the right.
+      // Each pad gets a different soft tone from a palette of eight, cycling past
+      // that, so two devices are never the same colour on screen. The drawing is
+      // not here.
       const header = document.createElement('div');
       header.className = 'flex items-center gap-2 w-full shrink-0 min-w-0';
 
       const badge = document.createElement('span');
-      badge.className = 'squircle accent-fill shrink-0 flex items-center justify-center text-white text-base font-semibold';
+      badge.className = `squircle squircle--${((pad.playerId - 1) % 8) + 1} shrink-0 flex items-center justify-center text-base font-semibold`;
       badge.textContent = String(pad.playerId);
       badge.setAttribute('role', 'img');
       badge.setAttribute('aria-label', `Mando ${pad.playerId}`);
 
-      const nameLine = document.createElement('span');
-      nameLine.className = 'flex-1 min-w-0 truncate text-xs text-muted';
-      nameLine.textContent = pad.label;
-
       const info = document.createElement('div');
-      info.className = 'card-info relative shrink-0';
-      const infoButton = document.createElement('button');
+      info.className = 'card-info relative shrink-0';      const infoButton = document.createElement('button');
       infoButton.type = 'button';
       infoButton.className = 'inline-flex items-center justify-center w-7 h-7 rounded-md bg-panel border border-panel-border text-muted hover:border-accent hover:text-text transition-colors cursor-pointer';
       infoButton.title = 'Qué sabemos de este dispositivo';
@@ -477,7 +467,7 @@
       tooltip.setAttribute('role', 'tooltip');
       tooltip.setAttribute('aria-hidden', 'true');
       info.append(infoButton, tooltip);
-      header.append(badge, nameLine, info);
+      header.append(badge, info);
 
       const preview = document.createElement('mando-preview');
       preview.className = 'w-full flex-1 min-h-0';
@@ -486,7 +476,7 @@
       controls.className = 'flex items-center justify-center gap-2 flex-wrap shrink-0';
 
       const entry = {
-        card, badge, nameLine, preview, tooltip, info, infoButton,
+        card, badge, preview, tooltip, info, infoButton,
         layoutButton: null, layoutText: null, sound: null, vibration: null,
         label: pad.label, layout: pad.layout, playerId: pad.playerId,
         detail: null, remoteAddress: '', tooltipSignature: '', detailSeen: false
@@ -538,7 +528,6 @@
       // worth a second read.
       const introduced = entry.label !== pad.label;
       entry.label = pad.label;
-      entry.nameLine.textContent = pad.label;
       entry.preview.state = { buttons: pad.buttons, axes: pad.axes };
       setPressed(entry.sound, pad.soundEnabled);
       setPressed(entry.vibration, pad.vibrationEnabled);

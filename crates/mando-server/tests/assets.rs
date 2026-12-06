@@ -827,10 +827,11 @@ fn must_carry(source: &str, what: &str, markers: &[&str]) {
 }
 
 /// Red in the tree this test was written against, where the card was a headline
-/// with a pencil: nothing was called `squircle`, nothing described the device and
-/// the name was the biggest thing on the card. Green only when the identity is a
-/// squircle with the player number, the automatic name is a small secondary line,
-/// and the info control describes the device with what `/api/clients` carries.
+/// with a pencil: nothing was called `squircle` and nothing described the device.
+/// Red again when the identity was one gradient for every pad and the name sat
+/// beside it. Green only when each pad's squircle takes its own soft tone from the
+/// eight-tone palette, the name is gone from that row, and the info control reports
+/// the platform and the address and nothing else.
 ///
 /// There is no browser in the suite, so this is an assertion on what `/admin` and
 /// `/styles.css` serve: the same markers the code is written with. The behaviour
@@ -842,10 +843,14 @@ async fn admin_card_identity_is_a_squircle_and_the_tooltip_describes_the_device(
     let body = page.text();
 
     // The identity: a squircle — a rounded square, not a circle — carrying the
-    // player number and filled with the gradient every filled surface shares.
+    // player number in that pad's own colour, so two devices never share one.
     assert!(
-        body.contains("'squircle accent-fill"),
-        "the card's identity must be a squircle with the accent gradient"
+        body.contains("`squircle squircle--${"),
+        "the card's identity must be a squircle in the pad's own colour"
+    );
+    assert!(
+        !body.contains("squircle accent-fill"),
+        "one shared gradient for every pad is exactly what the palette replaced"
     );
     assert!(
         body.contains("badge.textContent = String(pad.playerId)"),
@@ -856,10 +861,10 @@ async fn admin_card_identity_is_a_squircle_and_the_tooltip_describes_the_device(
         "a number alone is not a name: the squircle has to say what it is"
     );
 
-    // The name is secondary now: small, muted, and with no headline above it.
+    // The name is out of that row: the identity is the number, and nothing else.
     assert!(
-        body.contains("nameLine.className = 'flex-1 min-w-0 truncate text-xs text-muted'"),
-        "the automatic name must be a small secondary line, not a headline"
+        !body.contains("nameLine"),
+        "the device name must not be printed beside the squircle"
     );
 
     // The info control, and the tooltip it points at.
@@ -875,35 +880,46 @@ async fn admin_card_identity_is_a_squircle_and_the_tooltip_describes_the_device(
         ],
     );
 
-    // What the tooltip says. `/api/clients` is the only route that carries the
-    // device details, so the panel reads it there instead of inventing a source.
+    // What the tooltip says: the platform the browser reported and the address the
+    // server sees. `/api/clients` is the only route that carries the details.
     must_carry(
         &body,
-        "the info tooltip must describe the device",
+        "the info tooltip must report the platform and the address",
         &[
             "fetch('/api/clients')",
             "summary.deviceInfo",
             "detail.platform",
-            "detail.maxTouchPoints",
-            "detail.isIOS",
-            "tooltipRow('Nombre'",
-            "tooltipRow('Layout'",
+            "tooltipRow('Plataforma'",
+            "tooltipRow('Dirección'",
             "aún no ha enviado sus datos",
         ],
     );
+    for dropped in [
+        "tooltipRow('Nombre'",
+        "tooltipRow('Layout'",
+        "tooltipRow('iOS'",
+        "maxTouchPoints",
+        "isIOS",
+    ] {
+        assert!(
+            !body.contains(dropped),
+            "the tooltip keeps the platform and the address; {dropped} must be gone"
+        );
+    }
     // A field the server has nothing for is left out instead of printed blank.
     assert!(
-        body.contains("if (detail.platform)") && body.contains("if (touchPoints)"),
+        body.contains("if (detail && detail.platform)"),
         "empty fields must be skipped, not printed blank"
     );
 
-    // The squircle is sized and rounded by one rule, and the panel is revealed by
-    // hover and by keyboard focus, never moved by the pointer.
+    // The squircle is sized and rounded by one rule, the palette gives it a tone per
+    // slot with dark ink on top, and the panel is revealed by hover and by keyboard
+    // focus, never moved by the pointer.
     let sheet = get("/styles.css").await;
     assert_eq!(sheet.status, StatusCode::OK);
     let css = sheet.text();
     for rule in [
-        ".squircle{border-radius:34%",
+        ".squircle{",
         ".card-info:hover .card-tooltip",
         ".card-info:focus-within .card-tooltip",
     ] {
@@ -912,6 +928,27 @@ async fn admin_card_identity_is_a_squircle_and_the_tooltip_describes_the_device(
             "the served sheet must carry the card's new rules: {rule} is missing"
         );
     }
+    // Eight tones, one per slot, cycling past eight pads, with the dark ink the
+    // palette's contrast depends on.
+    for slot in 1..=8 {
+        let rule = format!(".squircle--{slot}{{--pad:var(--color-pad-{slot})");
+        assert!(
+            css.contains(&rule),
+            "the palette must define slot {slot}: {rule} is missing"
+        );
+    }
+    assert!(
+        css.contains("border-radius:34%"),
+        "the squircle is a rounded square, not a circle: border-radius:34% is missing"
+    );
+    assert!(
+        css.contains(".squircle{") && css.contains("color:#0a0a0a"),
+        "the numeral must be dark ink: white is unreadable on every one of the eight tones"
+    );
+    assert!(
+        !css.contains(".squircle{--tw-gradient") && !css.contains("squircle.accent-fill"),
+        "the squircle takes a flat palette tone, not the shared gradient"
+    );
 }
 
 /// Red in the tree this test was written against, where sound and vibration were

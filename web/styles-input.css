@@ -49,6 +49,22 @@ html {
 
   --color-muted: #888888;
 
+  /* Eight soft tones for the pad squircles. The first four are the face-button
+     colours of the artwork — green A, red B, blue X, yellow Y — softened, so the
+     squircle belongs to the same family as the buttons it labels; the other four
+     are variants of that family. Every one is light enough for the dark ink of the
+     numeral to read at 10:1 or better (the lightest measures 10.07:1, the
+     darkest 14.64:1), while white on any of them sits between 1.35:1 and
+     1.97:1 and would be unreadable. */
+  --color-pad-1: #8fdfa4;
+  --color-pad-2: #f6a3a3;
+  --color-pad-3: #9dc7f5;
+  --color-pad-4: #f2dd92;
+  --color-pad-5: #c6b0ec;
+  --color-pad-6: #8ddcd6;
+  --color-pad-7: #f7bd8f;
+  --color-pad-8: #f2a9cf;
+
   --font-proto: "Proto Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   --font-orbitron: "Orbitron", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
 }
@@ -232,7 +248,20 @@ html {
     width: 2.25rem;
     height: 2.25rem;
     border-radius: 34%;
+    background-color: var(--pad, var(--color-accent-mid));
+    color: #0a0a0a;
   }
+
+  /* One modifier per palette slot. The panel assigns them by player number, so the
+     eight tones are always in the same order and a ninth pad starts the cycle again. */
+  .squircle--1 { --pad: var(--color-pad-1); }
+  .squircle--2 { --pad: var(--color-pad-2); }
+  .squircle--3 { --pad: var(--color-pad-3); }
+  .squircle--4 { --pad: var(--color-pad-4); }
+  .squircle--5 { --pad: var(--color-pad-5); }
+  .squircle--6 { --pad: var(--color-pad-6); }
+  .squircle--7 { --pad: var(--color-pad-7); }
+  .squircle--8 { --pad: var(--color-pad-8); }
 
   /* The info panel of a card: the header's pill tooltip, anchored under the
      control that owns it. Out of the layout, never capturing the pointer, and
