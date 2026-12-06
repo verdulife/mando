@@ -16,11 +16,21 @@ const ARTWORK_URL = '/preview/gamepad.svg'
 const STICK_TRAVEL = 18
 
 // Layout code → id in the artwork.
+//
+// Two families name the same four face buttons: the wire codes `BA`/`BB`/`BX`/`BY`
+// that a `mando-button` sends, and the refs `A`/`B`/`X`/`Y` that `mando-pad`
+// dispatches in `abxy`/`ab`/`abx` mode. The shipped layouts use the pad
+// containers, so both families must light the same element — otherwise a face
+// button does nothing on every layout that ships.
 const BUTTON_TARGETS = {
   BA: 'BBottom',
+  A: 'BBottom',
   BB: 'BRight',
+  B: 'BRight',
   BX: 'BLeft',
+  X: 'BLeft',
   BY: 'BTop',
+  Y: 'BTop',
   LB: 'L1',
   RB: 'R1',
   LT: 'L2',
@@ -50,10 +60,17 @@ let _artwork = null
 
 function artwork() {
   if (!_artwork) {
-    _artwork = fetch(ARTWORK_URL).then((response) => {
-      if (!response.ok) throw new Error(`No se pudo cargar ${ARTWORK_URL}`)
-      return response.text()
-    })
+    _artwork = fetch(ARTWORK_URL)
+      .then((response) => {
+        if (!response.ok) throw new Error(`No se pudo cargar ${ARTWORK_URL}`)
+        return response.text()
+      })
+      .catch((error) => {
+        // A cached failure would poison every later card, so the next attempt
+        // really fetches again instead of reusing the rejection.
+        _artwork = null
+        throw error
+      })
   }
   return _artwork
 }
@@ -81,22 +98,56 @@ class MandoPreview extends HTMLElement {
     this._painted = new Map()
     this._ready = false
     this._building = false
+    this._retryAfter = 0
   }
 
   connectedCallback() {
-    if (this._ready || this._building) return
-    this._building = true
-    this._build()
+    this._start()
   }
 
   // `{ buttons: ['BA', …], axes: { leftX, leftY, rightX, rightY, leftTrigger, rightTrigger } }`
   set state(state) {
     this._state = state || { buttons: [], axes: {} }
+    // A card whose artwork failed gets another chance as soon as the panel sends
+    // the next state, which happens the moment that pad moves again.
+    this._start()
     this._paint()
   }
 
   get state() {
     return this._state
+  }
+
+  // Starts the one build this card needs, unless it already succeeded, is on its
+  // way, or failed too recently to try again.
+  _start() {
+    if (this._ready || this._building || Date.now() < this._retryAfter) return
+    this._building = true
+    this._build().catch(() => {
+      // The failure is shown in the card and the flag is cleared, so a later
+      // attempt can still succeed instead of leaving an empty box forever. Five
+      // seconds is the cooldown: the panel sends state at up to 30 Hz, and a broken
+      // fetch must not become thirty requests per second while it stays broken.
+      this._building = false
+      this._retryAfter = Date.now() + 5000
+      this._showFailure()
+    })
+  }
+
+  _showFailure() {
+    const style = document.createElement('style')
+    style.textContent = `
+      :host {
+        display: block;
+        background: #f8fafc;
+        border-radius: 0.75rem;
+        padding: 0.75rem;
+      }
+      p { color: #b91c1c; font-size: 0.8rem; text-align: center; }
+    `
+    const message = document.createElement('p')
+    message.textContent = 'No se pudo cargar la vista previa.'
+    this._root.replaceChildren(style, message)
   }
 
   async _build() {

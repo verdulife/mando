@@ -3,6 +3,7 @@
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use mando_server::{AppState, router};
+use std::collections::BTreeMap;
 use std::path::Path;
 use tower::ServiceExt;
 
@@ -198,4 +199,60 @@ async fn the_panel_can_fetch_the_artwork_and_the_component_of_the_preview() {
             .contains("customElements.define('mando-preview'"),
         "the panel asks for the element this file defines"
     );
+}
+
+/// The `CODE: 'target'` entries of the preview component's mapping table.
+fn button_targets(source: &str) -> BTreeMap<String, String> {
+    const MARKER: &str = "const BUTTON_TARGETS = {";
+    let start = source
+        .find(MARKER)
+        .expect("el componente declara la tabla de destinos")
+        + MARKER.len();
+    let rest = &source[start..];
+    let body = &rest[..rest.find('}').expect("la tabla de destinos termina")];
+    body.split(',')
+        .filter_map(|entry| {
+            let (code, target) = entry.split_once(':')?;
+            Some((
+                code.trim().to_owned(),
+                target.trim().trim_matches('\'').to_owned(),
+            ))
+        })
+        .collect()
+}
+
+/// Red when the preview only understands the `B?` family: the shipped layouts use
+/// the pad containers (`AB`, `AX`, `AY`), and `mando-pad` dispatches the refs it
+/// renders — `A`, `B`, `X`, `Y` — so on every layout that ships a face button
+/// lights nothing. Red in the tree this test was written against.
+#[tokio::test]
+async fn the_preview_lights_a_face_button_sent_as_a_pad_reference() {
+    let component = get("/components/mando-preview.js").await;
+    assert_eq!(component.status, StatusCode::OK);
+    let mapping = button_targets(&component.text());
+
+    // The artwork's geometry: BTop is Y, BRight is B, BBottom is A, BLeft is X.
+    for (code, target) in [
+        ("BA", "BBottom"),
+        ("A", "BBottom"),
+        ("BB", "BRight"),
+        ("B", "BRight"),
+        ("BX", "BLeft"),
+        ("X", "BLeft"),
+        ("BY", "BTop"),
+        ("Y", "BTop"),
+    ] {
+        assert_eq!(
+            mapping.get(code).map(String::as_str),
+            Some(target),
+            "{code} tiene que encender {target}"
+        );
+    }
+    assert_eq!(
+        mapping.len(),
+        20,
+        "dieciséis códigos de layout más las cuatro referencias del pad: {mapping:?}"
+    );
+    assert_eq!(mapping.get("UP").map(String::as_str), Some("DUp"));
+    assert_eq!(mapping.get("R3").map(String::as_str), Some("RStickOutline"));
 }

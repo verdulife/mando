@@ -567,3 +567,43 @@ async fn a_dpad_axis_from_a_phone_reaches_both_the_panel_and_the_pad() {
         ]
     );
 }
+
+/// Red when the server stops carrying the pad references: the shipped layouts use
+/// `mando-pad`, which sends `A`/`B`/`X`/`Y`, and the panel has to see exactly the
+/// codes the phone sent for the preview to light them. Red if the session
+/// normalised those codes to the `B?` family or dropped them, which would leave
+/// the panel unable to tell the two families apart.
+#[tokio::test]
+async fn a_face_button_sent_as_a_pad_reference_reaches_the_panel_unchanged() {
+    let server = start().await;
+    let mut admin = connect_admin(server.port).await;
+    let _snapshot = next_json(&mut admin).await;
+    let (mut phone, _id) = connect_phone(server.port).await;
+
+    for code in ["A", "B", "X", "Y"] {
+        let frame = |kind: &str| json!({"type": kind, "button": code}).to_string().into();
+        phone
+            .send(Message::Text(frame("button_down")))
+            .await
+            .unwrap();
+        let pressed = next_matching(&mut admin, |message| {
+            message["type"] == "pad" && message["buttons"] == json!([code])
+        })
+        .await;
+        assert_eq!(pressed["playerId"], 1, "{code} names this pad");
+
+        phone.send(Message::Text(frame("button_up"))).await.unwrap();
+        next_matching(&mut admin, |message| {
+            message["type"] == "pad" && message["buttons"] == json!([])
+        })
+        .await;
+    }
+
+    // The same four references reached the controller, which knows both families.
+    assert_eq!(
+        server.pad_events(),
+        [
+            "A:true", "A:false", "B:true", "B:false", "X:true", "X:false", "Y:true", "Y:false"
+        ]
+    );
+}

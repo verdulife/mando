@@ -2004,8 +2004,9 @@ no se ha revertido nada.
 
 **L34 (T13: vista previa en vivo del panel y el D-pad que el mando virtual no tenía, 2026-12-06):**
 la primera rebanada del frontend que no es paridad con la app Bun: el panel deja de
-preguntar y pasa a escuchar, y por el camino se cierra un defecto real que dejaba
-un D-pad entero sin efecto.
+preguntar por los dispositivos y pasa a escucharlos (la dirección y el QR siguen
+consultándose por HTTP, ver L36), y por el camino se cierra un defecto real que
+dejaba un D-pad entero sin efecto.
 
 - **El defecto del D-pad.** `web/components/mando-pad.js` despacha `UP`, `DOWN`,
   `LEFT` y `RIGHT` en modo `dpad`, y `mando_core::pad::button_input` no los conocía:
@@ -2097,8 +2098,10 @@ un D-pad entero sin efecto.
   encendido/apagado: solo el dibujo. El SVG va sobre una tarjeta clara dentro del
   propio shadow (`#f8fafc`), porque el dibujo tiene trazo oscuro. El archivo
   `web/preview/gamepad.svg` no se ha modificado.
-- **El panel deja de preguntar por los clientes.** `setInterval(refresh, 2000)`
-  sigue consultando `/api/status` para las cinco filas del servidor y el QR, pero
+- **El panel deja de preguntar por los clientes.** `setInterval(refresh, 10000)`
+  sigue consultando `/api/status` —cada diez segundos, no cada dos— para las cinco
+  filas del servidor y el QR (corregido en L36: esta frase se leía antes como que no
+  quedaba ninguna consulta, y no era cierto), pero
   la lista de dispositivos se dibuja solo con lo que llega por `/ws/admin`: una
   tarjeta por mando, con su `label`, su vista previa y los tres controles de
   siempre (sonido, vibración y layout, que siguen escribiendo en
@@ -2221,3 +2224,76 @@ ahora la traduce.
   `mando-server` (sesión), uno en `mando-server/src/admin.rs`, el de kernel del
   D-pad y el del socket del panel. `web/` no se ha tocado: el preview ya se
   iluminaba con `UP`/`DOWN`/`LEFT`/`RIGHT`, y ahora esos códigos llegan.
+
+**L36 (T13.2: los botones de cara que no se encendían, la tarjeta que se quedaba vacía y una frase falsa en L34, 2026-12-06):**
+la verificación independiente se negó a dejar enseñar el panel y tenía razón: en los
+layouts que se envían, pulsar A/B/X/Y no encendía nada. Los otros dos hallazgos eran
+más pequeños, pero uno era una afirmación mía que no se sostenía.
+
+- **El bloqueante: dos familias de código para los mismos cuatro botones.** Los
+  layouts que se envían usan los contenedores de pad (`AB`, `AX`, `AY`), y
+  `web/components/mando-pad.js` despacha las referencias que dibuja: `A`, `B`, `X`,
+  `Y`. La sesión guarda el código tal cual y `button_input` acepta las dos familias,
+  así que el mando virtual funcionaba; pero `web/components/mando-preview.js` solo
+  mapeaba `BA`/`BB`/`BX`/`BY`, de modo que en **todos** los layouts enviados una
+  pulsación de botón de cara no encendía nada. La tabla de destinos acepta ahora las
+  dos, con el mismo elemento en cada pareja según la geometría del dibujo:
+  `A`/`BA`→`BBottom`, `B`/`BB`→`BRight`, `X`/`BX`→`BLeft`, `Y`/`BY`→`BTop`. Las
+  entradas `B?` siguen ahí: un layout con `mando-button` manda el código de cable y
+  también tiene que encender.
+- **El test de regresión, en `crates/mando-server/tests/assets.rs`.** Pide el
+  componente servido (`/components/mando-preview.js`), parsea su tabla
+  `BUTTON_TARGETS` y exige las ocho parejas, que `UP` siga siendo `DUp`, que `R3`
+  siga siendo `RStickOutline` y que la tabla tenga exactamente veinte entradas
+  (dieciséis códigos de layout más las cuatro referencias del pad), para que nadie
+  pueda colar dos códigos apuntando al mismo elemento por accidente. Rojo observado
+  antes del arreglo: `left: None`, `right: Some("BBottom")` para la entrada `A`.
+  Entorno rojo: quitar cualquiera de las cuatro referencias nuevas, o hacer que un
+  `B?` y su referencia no apunten al mismo elemento.
+- **El caso de socket que fija la pareja.**
+  `a_face_button_sent_as_a_pad_reference_reaches_the_panel_unchanged` (en
+  `crates/mando-server/tests/admin.rs`) manda `button_down`/`button_up` con `A`,
+  `B`, `X` y `Y` desde el móvil y comprueba que el canal del panel informa de esos
+  mismos códigos, uno por mensaje y con `buttons` vacío tras soltar, y que el
+  backend grabador del servidor recibió `A:true, A:false, B:true, B:false, X:true,
+  X:false, Y:true, Y:false`. Pasa hoy, como decía el hallazgo: su valor es impedir
+  que alguien normalice los códigos a la familia `B?` o los descarte, que es lo que
+  dejaría al panel sin poder distinguir las dos familias.
+- **La tarjeta que se quedaba vacía para siempre.** Si el `fetch` del dibujo fallaba,
+  la promesa se rechazaba sin nadie que la recogiera, no había reintento y
+  `_building` se quedaba en `true`: la tarjeta era un rectángulo claro vacío hasta
+  recargar la página. Ahora el fallo se ve y se puede recuperar: la tarjeta muestra
+  «No se pudo cargar la vista previa.» (sin nada por consola que un usuario tenga
+  que leer), `_building` se limpia y el estado del siguiente mensaje del canal
+  vuelve a intentar la descarga, con un enfriamiento de cinco segundos: el canal
+  manda estado hasta treinta veces por segundo y un `fetch` roto no puede
+  convertirse en treinta peticiones por segundo. Además el caché del módulo olvida
+  una promesa rechazada, porque si no el primer fallo envenenaba a todas las
+  tarjetas posteriores: el reintento tiene que volver a pedir el archivo de verdad.
+- **La frase falsa de L34, corregida.** El resumen de L34 («el panel deja de
+  preguntar y pasa a escuchar») se leía como que no quedaba ninguna consulta, y no
+  era cierto: `/api/status` se sigue consultando para las cinco filas del servidor,
+  la dirección y el QR. L34 queda corregido en su primera frase y en la viñeta del
+  panel, y el intervalo pasa de 2 s a **10 s**: la dirección y el QR solo cambian si
+  cambia la red o el puerto, y diez segundos bastan mientras evitan repintar la
+  imagen del QR (que el servidor regenera en cada consulta) cada dos. El estado de
+  los mandos sigue llegando por el canal en vivo y no depende de esa consulta. El
+  pie del panel dice ahora «cada 10 segundos».
+- **Conocido y no arreglado, fuera de alcance.** (1) La rama analógica de los
+  gatillos en `mando-preview.js` (relleno proporcional a `leftTrigger`/`rightTrigger`)
+  es hoy inalcanzable: los layouts que se envían mandan `LT`/`RT` como botones, así
+  que el gatillo solo se enciende y se apaga. (2) `web/admin.html` usa
+  `class="card"` en tres contenedores y no hay ninguna regla `card` en
+  `web/styles-input.css`; es deuda del frontend heredado y no cambia nada de lo que
+  se ve.
+- **Verificación.** `cargo run -p xtask -- ci` verde con **250 tests** (25
+  `mando-app`, 5 de AppImage, 11 de instalador, 1 de sonda real, 24 `mando-core`,
+  23 `mando-input`, 8 de integración de `mando-input`, 83 unitarios de
+  `mando-server`, 8 de admin, 10 de estáticos y QR, 8 de descubrimiento, 3 de
+  `health`, 10 de layouts, 2 de mando, 3 de rumble, 6 de status, 1 de avisos, 19 de
+  WebSocket), con `fmt` y `clippy --workspace --all-targets -D warnings` limpios.
+  Los dos tests nuevos sobre los 248 de L35 son el de regresión del mapeo (rojo
+  antes del arreglo) y el del socket que fija la pareja de códigos.
+  `web/styles.css` no cambió al regenerarlo: el digest sigue siendo
+  `e0d5c2a5a97f6278261f5b3c6672b24f48a8ee057d6d9abccdb268bc69deb946`, porque los
+  cambios de `admin.html` fueron texto y ninguna clase nueva.

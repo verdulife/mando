@@ -56,7 +56,7 @@
     </div>
   </div>
 
-  <p class="text-center text-muted text-sm mt-5">El estado del servidor se consulta cada 2 segundos; los dispositivos aparecen y se mueven en vivo.</p>
+  <p class="text-center text-muted text-sm mt-5">El estado del servidor se consulta cada 10 segundos; los dispositivos aparecen y se mueven en vivo.</p>
 
   <script>
     let _layouts = []
@@ -304,7 +304,10 @@
       refresh();
     }
     boot();
-    setInterval(refresh, 2000);
+    // La dirección y el QR solo cambian si cambia la red o el puerto, así que diez
+    // segundos bastan y evitan repintar la imagen del QR cada dos: el estado de los
+    // mandos llega por el canal en vivo y no depende de esta consulta.
+    setInterval(refresh, 10000);
   </script>
 </body>
 
