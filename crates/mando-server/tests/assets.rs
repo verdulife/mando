@@ -92,11 +92,12 @@ async fn admin_serves_the_device_first_panel() {
     assert_eq!(reply.status, StatusCode::OK);
     let body = reply.text();
 
-    // The `+` control and the modal it opens.
+    // The `+` control and the modal it opens. The accessible name says what it
+    // adds; the visible word is the short one.
     assert!(
         body.contains("id=\"connect-button\"")
-            && body.contains("aria-label=\"Conectar un dispositivo\""),
-        "the header must carry the + control that opens the connect modal"
+            && body.contains("aria-label=\"Añadir un dispositivo\""),
+        "the header must carry the connect control, named for what it adds"
     );
     assert!(
         body.contains("<dialog id=\"connect-dialog\"") && body.contains("id=\"connect-close\""),
@@ -452,4 +453,198 @@ async fn the_preview_lights_a_face_button_sent_as_a_pad_reference() {
     );
     assert_eq!(mapping.get("UP").map(String::as_str), Some("DUp"));
     assert_eq!(mapping.get("R3").map(String::as_str), Some("RStickOutline"));
+}
+
+/// Red in the tree this test was written against: the page was capped at
+/// `max-w-7xl`, the preview at `max-w-[560px]`, and the grid was two fixed Tailwind
+/// column classes with intrinsic row height, so a single pad took half of a capped
+/// container and the page — not the grid — was what scrolled. Green only when the
+/// grid owns everything the header leaves and its shape is written from the pad
+/// count as `--cols`/`--rows`.
+///
+/// The three places that must carry no cap are checked where they are written: the
+/// page container in the markup, the card and the preview in the script that builds
+/// them. The QR image keeps its own `max-w-[260px]` inside the dialog, which is not
+/// one of them.
+#[tokio::test]
+async fn admin_grid_fills_the_window_and_follows_the_pad_count() {
+    let reply = get("/admin").await;
+
+    assert_eq!(reply.status, StatusCode::OK);
+    let body = reply.text();
+
+    let page = body.find("<body").expect("the panel needs a body");
+    let container_at = page
+        + body[page..]
+            .find("<div")
+            .expect("the page needs its container");
+    let container_end = container_at + body[container_at..].find('>').expect("the div opens");
+    let container = &body[container_at..container_end];
+    assert!(
+        container.contains("h-full") && container.contains("w-full"),
+        "the page container must fill the window: {container}"
+    );
+    let mut places = vec!["the page container", container];
+    for marker in ["card.className", "preview.className"] {
+        let at = body.find(marker).expect("the panel builds its cards");
+        let line = &body[at..at + body[at..].find('\n').expect("the statement ends")];
+        places.push(marker);
+        places.push(line);
+    }
+    for pair in places.chunks(2) {
+        assert!(
+            !pair[1].contains("max-w-"),
+            "{} must not cap its width: {}",
+            pair[0],
+            pair[1]
+        );
+    }
+
+    // The shape is written from the pad count, on the grid container itself.
+    for marker in [
+        "style.setProperty('--cols'",
+        "style.setProperty('--rows'",
+        "classList.toggle('is-scrollable'",
+        "_pads.size",
+    ] {
+        assert!(
+            body.contains(marker),
+            "the panel must derive the grid shape from the pad map: {marker} is missing"
+        );
+    }
+
+    // The grid consumes them: a variable column and row count, a fixed height, and
+    // scrolling only in the scrollable state.
+    let sheet = get("/styles.css").await;
+    assert_eq!(sheet.status, StatusCode::OK);
+    let css = sheet.text();
+    for rule in [
+        "grid-template-columns:repeat(var(--cols,2), minmax(0, 1fr))",
+        "grid-template-rows:repeat(var(--rows,1), minmax(0, 1fr))",
+        "grid-auto-rows:minmax(20rem,1fr)",
+        "overflow:hidden",
+        "overflow-y:auto",
+    ] {
+        assert!(
+            css.contains(rule),
+            "the served sheet must size the grid from the custom properties: {rule} is missing"
+        );
+    }
+
+    // The drawing fills the box it is given, so a fixed-height cell cannot be
+    // pushed open by a width-scaled image.
+    let component = get("/components/mando-preview.js").await;
+    assert_eq!(component.status, StatusCode::OK);
+    let component = component.text();
+    for rule in ["min-height: 0", "width: 100%", "height: 100%"] {
+        assert!(
+            component.contains(rule),
+            "the preview must fill its box: {rule} is missing"
+        );
+    }
+}
+
+/// Red in the tree this test was written against: the status pill had no
+/// `aria-describedby`, no tooltip element existed, and the connect control was a
+/// bare `+` circle. Green only when the pill names a tooltip that ships empty and
+/// is filled from the status fetched on load plus the pad map, the reveal is plain
+/// CSS, and the connect control keeps the mark but also says `Añadir`.
+#[tokio::test]
+async fn admin_status_pill_describes_itself_with_a_tooltip() {
+    let reply = get("/admin").await;
+
+    assert_eq!(reply.status, StatusCode::OK);
+    let body = reply.text();
+
+    // The pill is the trigger: focusable, and it is described by the tooltip.
+    let chip_at = body
+        .find("id=\"status-chip\"")
+        .expect("the panel needs the status pill");
+    let chip_tag_end = chip_at + body[chip_at..].find('>').expect("the pill opens");
+    let chip_tag = &body[chip_at..chip_tag_end];
+    assert!(
+        chip_tag.contains("aria-describedby=\"status-details\""),
+        "the pill must name the element that describes it"
+    );
+    assert!(
+        chip_tag.contains("tabindex=\"0\""),
+        "the pill must be reachable by keyboard, or the panel is mouse-only"
+    );
+
+    // The tooltip is declared as one, hidden from the tree as a duplicate, and it
+    // ships empty: a placeholder here would show up as a lie while the fetch fails.
+    let tip_at = body
+        .find("id=\"status-details\"")
+        .expect("the panel needs the tooltip");
+    let tip_tag_end = tip_at + body[tip_at..].find('>').expect("the tooltip opens") + 1;
+    let tip_tag = &body[tip_at..tip_tag_end];
+    assert!(tip_tag.contains("role=\"tooltip\""), "{tip_tag}");
+    assert!(
+        tip_tag.contains("aria-hidden=\"true\""),
+        "the tooltip must not be read twice: {tip_tag}"
+    );
+    assert!(
+        body[tip_tag_end..].trim_start().starts_with("</div>"),
+        "the tooltip must ship empty; its values come from /api/status and the pad map"
+    );
+
+    // Filled from the one fetch the load already makes, plus the pad map.
+    for marker in [
+        "renderStatusTooltip",
+        "_status.localIp",
+        "_status.mdns",
+        "_status.version",
+        "_pads.size",
+        "removeAttribute('data-ready')",
+    ] {
+        assert!(
+            body.contains(marker),
+            "the tooltip must be fed from the status and the pad map: {marker} is missing"
+        );
+    }
+
+    // Revealed by CSS only: below the pill, right-aligned, out of the layout, no
+    // pointer, and animated rather than abrupt.
+    let sheet = get("/styles.css").await;
+    assert_eq!(sheet.status, StatusCode::OK);
+    let css = sheet.text();
+    for rule in [
+        ".status-tooltip{",
+        ".status-tooltip:before{",
+        "position:absolute",
+        "pointer-events:none",
+        "opacity:0",
+        "visibility:hidden",
+        "transition:opacity",
+        "#status-wrap[data-ready=true]:hover .status-tooltip",
+        "#status-wrap[data-ready=true]:focus-within .status-tooltip",
+    ] {
+        assert!(
+            css.contains(rule),
+            "the served sheet must style the tooltip: {rule} is missing"
+        );
+    }
+
+    // The connect control: the mark, the visible word, and a name that says what it
+    // adds instead of a bare `Añadir`.
+    let button_at = body
+        .find("<button id=\"connect-button\"")
+        .expect("the header must carry the connect control");
+    let button_end = button_at
+        + body[button_at..]
+            .find("</button>")
+            .expect("the button closes");
+    let button = &body[button_at..button_end];
+    assert!(
+        button.contains(">Añadir<"),
+        "the control must show its label"
+    );
+    assert!(
+        button.contains(">+<") && button.contains("aria-hidden=\"true\""),
+        "the + is decorative once the word is there, or a screen reader says it twice"
+    );
+    assert!(
+        button.contains("aria-label=\"Añadir un dispositivo\""),
+        "the accessible name must say what it adds, not just the verb"
+    );
 }

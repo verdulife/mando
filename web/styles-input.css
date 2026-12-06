@@ -74,6 +74,91 @@
     opacity: 0.9;
   }
 
+  /* The device grid is the page. It fills whatever the header leaves and its
+     shape follows how many pads are connected: `--cols` and `--rows` are written
+     on the container by the panel script from the size of its pad map. Up to
+     eight pads every cell fits on screen; beyond that the grid itself scrolls, so
+     the header stays put. */
+  #clients-list {
+    display: grid;
+    flex: 1;
+    min-height: 0;
+    gap: 1rem;
+    grid-template-columns: repeat(var(--cols, 2), minmax(0, 1fr));
+    grid-template-rows: repeat(var(--rows, 1), minmax(0, 1fr));
+    overflow: hidden;
+  }
+
+  /* No pads: the empty state owns the space, so the grid takes none. */
+  #clients-list:empty {
+    display: none;
+  }
+
+  /* More than eight pads, so the grid scrolls instead of the page. Rows the grid
+     creates for the rest of the pads have no definite height, and a card sized by
+     content would give its drawing zero: every row gets the same floor, the two
+     explicit ones included, so all the cards keep the same height. */
+  #clients-list.is-scrollable {
+    overflow-y: auto;
+    grid-template-rows: repeat(var(--rows, 2), minmax(20rem, 1fr));
+    grid-auto-rows: minmax(20rem, 1fr);
+  }
+
+  /* The pill's focus ring. A focusable span has none by default, and the panel
+     below is only reachable by keyboard if the user can see where the focus is. */
+  #status-chip:focus-visible {
+    outline: 2px solid var(--color-accent);
+    outline-offset: 2px;
+  }
+
+  /* The panel under the status pill. Absolutely positioned so it never moves the
+     page, right-aligned so it cannot leave the window, and it captures no pointer
+     so hovering it changes nothing. It opens on hover and on keyboard focus, and
+     only once the panel has data (`data-ready`). */
+  .status-tooltip {
+    position: absolute;
+    top: 100%;
+    right: 0;
+    z-index: 20;
+    margin-top: 0.75rem;
+    max-width: min(18rem, calc(100vw - 3rem));
+    padding: 0.5rem 0.75rem;
+    border: 1px solid var(--color-panel-border);
+    border-radius: 0.5rem;
+    background: var(--color-panel);
+    color: var(--color-muted);
+    font-size: 0.75rem;
+    line-height: 1.625;
+    box-shadow: 0 12px 32px rgb(0 0 0 / 0.45);
+    pointer-events: none;
+    opacity: 0;
+    visibility: hidden;
+    transform: translateY(-0.25rem);
+    transition: opacity 120ms ease-out, transform 120ms ease-out, visibility 120ms;
+  }
+
+  /* The arrow back to the pill: a rotated square wearing only the two borders that
+     meet the panel's. */
+  .status-tooltip::before {
+    content: '';
+    position: absolute;
+    top: -0.3rem;
+    right: 1.15rem;
+    width: 0.6rem;
+    height: 0.6rem;
+    background: var(--color-panel);
+    border-left: 1px solid var(--color-panel-border);
+    border-top: 1px solid var(--color-panel-border);
+    transform: rotate(45deg);
+  }
+
+  #status-wrap[data-ready='true']:hover .status-tooltip,
+  #status-wrap[data-ready='true']:focus-within .status-tooltip {
+    opacity: 1;
+    visibility: visible;
+    transform: none;
+  }
+
   /* The connect flow is a native modal `<dialog>`. The reset above zeroes every
      margin, and a modal dialog is centred by the margin the user agent sheet
      gives it, so it comes back here. */

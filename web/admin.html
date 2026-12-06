@@ -12,7 +12,7 @@
 </head>
 
 <body class="bg-bg text-text h-screen overflow-y-auto p-6 leading-relaxed font-sans">
-  <div class="max-w-7xl w-full mx-auto min-h-full flex flex-col gap-5">
+  <div class="w-full h-full flex flex-col gap-5">
     <!-- The header says the product name, the version it is running, and on the
          right the two controls the page needs: where the source lives and whether
          the server answers. The address, the port and the pad backend live in the
@@ -29,19 +29,30 @@
           <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true" focusable="false" class="shrink-0"><path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12" /></svg>
           <span>GitHub</span>
         </a>
-        <span id="status-chip" class="flex items-center gap-2 px-3 py-1.5 bg-panel border border-panel-border rounded-full text-sm text-muted">
-          <span id="status-dot" class="w-2 h-2 rounded-full bg-muted"></span>
-          <span id="status-server">Conectando...</span>
-        </span>
-        <button id="connect-button" type="button" title="Conectar un dispositivo" aria-label="Conectar un dispositivo" class="w-10 h-10 flex items-center justify-center rounded-full bg-accent text-white text-2xl leading-none font-semibold hover:brightness-110 transition-all cursor-pointer">+</button>
+        <!-- The pill is focusable so the panel can also be revealed by keyboard:
+             `aria-describedby` is the only path the information takes to assistive
+             technology, and the panel itself is `aria-hidden` so it is not read a
+             second time. -->
+        <div id="status-wrap" class="relative">
+          <span id="status-chip" tabindex="0" aria-describedby="status-details" class="flex items-center gap-2 px-3 py-1.5 bg-panel border border-panel-border rounded-full text-sm text-muted">
+            <span id="status-dot" class="w-2 h-2 rounded-full bg-muted"></span>
+            <span id="status-server">Conectando...</span>
+          </span>
+          <!-- What the header stopped showing: the address, the mDNS name, the
+               version and how many pads are on. It ships empty because every value
+               comes from `/api/status` and the pad map. -->
+          <div id="status-details" role="tooltip" aria-hidden="true" class="status-tooltip"></div>
+        </div>
+        <button id="connect-button" type="button" title="Añadir un dispositivo" aria-label="Añadir un dispositivo" class="inline-flex items-center gap-1.5 pl-3 pr-4 py-1.5 rounded-full bg-accent text-white text-sm font-semibold hover:brightness-110 transition-all cursor-pointer"><span aria-hidden="true" class="text-lg leading-none">+</span><span>Añadir</span></button>
       </div>
     </header>
 
     <!-- The devices are the page: one large card each, the drawing centred and
          the controls tucked under it. No heading sits above the grid, because it
-         would only repeat what the cards say. -->
-    <main class="flex flex-col gap-4 flex-1">
-      <div id="clients-list" class="grid grid-cols-1 xl:grid-cols-2 gap-5 items-start"></div>
+         would only repeat what the cards say. The grid has no fixed shape in the
+         markup: `shapeGrid()` writes `--cols`/`--rows` from the pad count. -->
+    <main class="flex flex-col gap-4 flex-1 min-h-0">
+      <div id="clients-list"></div>
       <!-- The empty page: one sentence and one way in, pushed down so it lands in
            the middle of the space the cards would occupy. -->
       <div id="clients-empty" class="mt-24 text-center">
@@ -83,14 +94,57 @@
       try { const res = await fetch('/api/layouts'); _layouts = await res.json(); } catch { _layouts = []; }
     }
 
-    // The running version is not written into the markup: the header asks the
-    // server once on load. If the request fails the span stays empty, rather than
-    // showing a number it cannot vouch for.
-    async function loadVersion() {
-      const status = await fetchStatus();
-      if (status && status.version) {
-        document.getElementById('app-version').textContent = `v${status.version}`;
+    // One fetch for everything the load needs: the version beside the title and the
+    // pill's tooltip. On failure `_status` stays null, the version stays empty, and
+    // the tooltip never opens — no blanks.
+    let _status = null
+    let _tooltipSignature = ''
+
+    async function loadStatus() {
+      _status = await fetchStatus();
+      if (_status && _status.version) {
+        document.getElementById('app-version').textContent = `v${_status.version}`;
       }
+      renderStatusTooltip();
+    }
+
+    function tooltipRow(label, value) {
+      const row = document.createElement('div');
+      row.className = 'flex items-baseline justify-between gap-3';
+      const name = document.createElement('span');
+      name.textContent = label;
+      const text = document.createElement('span');
+      text.className = 'font-semibold text-text';
+      text.textContent = value;
+      row.append(name, text);
+      return row;
+    }
+
+    // The panel under the pill: address, mDNS name when the server published one,
+    // version, and the number of pads, read from the map so it stays true as pads
+    // come and go. It is rebuilt only when one of those values changes, because the
+    // pad channel calls here on every update.
+    function renderStatusTooltip() {
+      const wrap = document.getElementById('status-wrap');
+      const tooltip = document.getElementById('status-details');
+      if (!_status) {
+        tooltip.replaceChildren();
+        wrap.removeAttribute('data-ready');
+        _tooltipSignature = '';
+        return;
+      }
+      const signature = `${_status.localIp}:${_status.port}|${_status.mdns}|${_status.version}|${_pads.size}`;
+      if (signature === _tooltipSignature) return;
+      _tooltipSignature = signature;
+
+      const rows = [
+        tooltipRow('Dirección', `http://${_status.localIp}:${_status.port}`)
+      ];
+      if (_status.mdns) rows.push(tooltipRow('mDNS', _status.mdns));
+      rows.push(tooltipRow('Versión', `v${_status.version}`));
+      rows.push(tooltipRow('Dispositivos', String(_pads.size)));
+      tooltip.replaceChildren(...rows);
+      wrap.setAttribute('data-ready', 'true');
     }
 
     // `layout-builder.js` calls this after saving a layout: the catalogue changed,
@@ -220,16 +274,19 @@
 
     function createCard(pad) {
       const card = document.createElement('div');
-      card.className = 'flex flex-col items-center gap-3 p-4 bg-bg border border-panel-border rounded-xl';
+      // The card is a column that fills its cell: the name and the controls keep
+      // their height and the drawing takes what is left. `min-h-0` is what stops a
+      // tall drawing from pushing the card past the row the grid assigned it.
+      card.className = 'flex flex-col items-center gap-2 p-3 bg-bg border border-panel-border rounded-xl min-h-0';
 
       const label = document.createElement('span');
-      label.className = 'text-lg font-semibold text-center';
+      label.className = 'text-lg font-semibold text-center shrink-0';
 
       const preview = document.createElement('mando-preview');
-      preview.className = 'w-full max-w-[560px] mx-auto';
+      preview.className = 'w-full flex-1 min-h-0';
 
       const controls = document.createElement('div');
-      controls.className = 'flex items-center justify-center gap-x-4 gap-y-2 flex-wrap text-sm';
+      controls.className = 'flex items-center justify-center gap-x-4 gap-y-2 flex-wrap text-sm shrink-0';
 
       const sound = document.createElement('label');
       sound.className = 'flex items-center gap-1.5 cursor-pointer select-none';
@@ -306,11 +363,26 @@
       updateEmptyState();
     }
 
+    // The grid's shape follows how many pads are on screen, written as custom
+    // properties on the container: two columns for one to four, three for five or
+    // six, four from seven; one row up to two pads and two from three. Past eight
+    // pads the shape stops growing and the grid scrolls, which is what keeps the
+    // header where it is.
+    function shapeGrid() {
+      const count = _pads.size;
+      const list = document.getElementById('clients-list');
+      list.style.setProperty('--cols', String(count >= 7 ? 4 : count >= 5 ? 3 : 2));
+      list.style.setProperty('--rows', String(count >= 3 ? 2 : 1));
+      list.classList.toggle('is-scrollable', count > 8);
+    }
+
     // The empty state is the only thing that knows the count: the header stopped
     // showing it. Its sentence changes, never its structure, so the button that
     // opens the dialog survives every repaint.
     function updateEmptyState() {
       const empty = document.getElementById('clients-empty');
+      shapeGrid();
+      renderStatusTooltip();
       document.getElementById('clients-empty-text').textContent = _emptyNotice;
       if (_pads.size === 0) {
         empty.classList.remove('hidden');
@@ -380,7 +452,7 @@
     async function boot() {
       wireConnectDialog();
       await fetchLayouts();
-      await loadVersion();
+      await loadStatus();
       updateEmptyState();
       connectAdmin();
     }

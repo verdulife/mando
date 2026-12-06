@@ -162,9 +162,14 @@ class MandoPreview extends HTMLElement {
         border-radius: 0.75rem;
         padding: 0.5rem;
         color: #e6e9ef;
+        min-height: 0;
       }
-      .frame { display: block; }
-      svg { display: block; width: 100%; height: auto; }
+      .frame { display: block; height: 100%; min-height: 0; }
+      /* The preview fills the box it is given and lets preserveAspectRatio fit
+         the artwork inside it. With no definite height around — the component on
+         its own — the percentage resolves to auto and the drawing scales by
+         width exactly as before. */
+      svg { display: block; width: 100%; height: 100%; }
     `
     const frame = document.createElement('div')
     frame.className = 'frame'

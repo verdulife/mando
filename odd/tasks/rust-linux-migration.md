@@ -59,6 +59,8 @@ compartidas, que es lo que hace válida esta afirmación.
 | T14 | Panel de administración con los dispositivos como protagonistas: el estado en línea en la cabecera, la conexión tras un botón `+` con modal y el creador de layouts dentro de cada tarjeta | S1 | inline | pendiente |
 | T15 | Panel de administración afinado: el D-pad y los cuatro botones del dibujo se leen como botones, los sticks dejan de estar huecos, la cabecera se queda con el nombre, el estado vacío ofrece su propio botón y el pie trae la versión viva y el enlace al proyecto | S1 | inline | ✔ L40 |
 | T16 | Cabecera del panel: la versión junto al título, el enlace al repositorio como píldora con el Octocat antes del indicador de estado, y el pie fuera | S1 | inline | ✔ L41 |
+| T17 | Rejilla de dispositivos sin tope de ancho: la forma (columnas y filas) sale del número de mandos, llena la ventana y solo se desplaza la propia rejilla a partir del noveno mando | S1 | inline | ✔ L42 |
+| T18 | Cabecera del panel, remate: el panel de datos de la píldora de estado (dirección, mDNS, versión y número de mandos) en hover y en foco, y el control de añadir con la palabra visible `Añadir` | S1 | inline | ✔ L43 |
 
 ## Log
 
@@ -2684,3 +2686,210 @@ Octocat en línea y forma de píldora. El pie se queda sin nada y desaparece.
   1 de avisos, 19 de WebSocket), con `fmt --all --check` y
   `clippy --workspace --all-targets -- -D warnings` limpios. El único aviso es el
   `unused field authors` del manifiesto, que ya estaba.
+
+**L42 (T17: la rejilla de dispositivos llena la ventana y se adapta a cuántos
+mandos hay, 2026-12-06):** la rejilla deja de ser dos clases fijas de Tailwind y
+pasa a deber su forma al número de mandos. Sin tope de ancho en ningún sitio, y con
+el scroll en la rejilla —nunca en la página— a partir del noveno mando.
+
+- **La regla, tal como queda en `shapeGrid()`.** `--cols` = 2 con 1–4 mandos, 3 con
+  5–6, 4 con 7 o más; `--rows` = 1 con 1–2, 2 con 3 o más. De ahí salen los cuatro
+  casos pedidos sin ninguna rama más: un mando ocupa media anchura (2 columnas, una
+  fila, una celda), 2 mandos = 2 × 1, 3–4 = 2 × 2, 5–6 = 3 × 2, 7–8 = 4 × 2, y más
+  de ocho se quedan en 4 × 2 y se desplazan. `count > 8` añade la clase
+  `is-scrollable` a la propia rejilla.
+- **Marcado.** El contenedor de la página pierde `max-w-7xl mx-auto min-h-full` y se
+  queda en `w-full h-full flex flex-col gap-5`: con `min-h-full` la altura no era
+  definida y la rejilla no tenía contra qué recortar. `<main>` pasa a
+  `flex flex-col gap-4 flex-1 min-h-0` y la rejilla queda como `<div
+  id="clients-list">`, sin clases: su forma vive en `web/styles-input.css`, no en
+  utilidades repartidas por el marcado.
+- **CSS de la rejilla** (capa `components`, tokens del tema, `gap: 1rem`):
+  `#clients-list { display: grid; flex: 1; min-height: 0; gap: 1rem;
+  grid-template-columns: repeat(var(--cols, 2), minmax(0, 1fr));
+  grid-template-rows: repeat(var(--rows, 1), minmax(0, 1fr)); overflow: hidden; }`
+  más `#clients-list:empty { display: none; }` para que el estado vacío ocupe el
+  sitio cuando no hay ninguna tarjeta. Los valores por defecto de `var()` son los
+  del caso de un mando, así que el primer pintado ya es correcto antes de que el
+  script escriba nada.
+- **La tarjeta se aparta.** `flex flex-col items-center gap-2 p-3 … rounded-xl
+  min-h-0`; el nombre `shrink-0`, la fila de controles `shrink-0` y el
+  `<mando-preview>` `w-full flex-1 min-h-0` sin `max-w-` ni `mx-auto`. El nombre y
+  los controles conservan su altura y el dibujo se queda con el resto; `min-h-0` en
+  la tarjeta y en la vista previa es lo que impide que un dibujo alto empuje la
+  tarjeta fuera de su celda (los ítems de rejilla se estiran por defecto, así que la
+  celda es la que manda).
+- **La vista previa participa.** En `web/components/mando-preview.js`, `:host` y
+  `.frame` ganan `min-height: 0`, `.frame` pasa a `height: 100%` y el `svg` de
+  `width: 100%; height: auto` a `width: 100%; height: 100%`: con altura definida
+  (celda de rejilla) el dibujo se ajusta con el `preserveAspectRatio` por defecto
+  (`xMidYMid meet`) en lugar de crecer por anchura y desbordar. Sin altura definida
+  —el componente suelto— el porcentaje se resuelve como `auto` y el `width="350"`
+  con el `viewBox="0 0 441 403"` del propio dibujo dan la proporción, así que sigue
+  escalando por anchura como hoy.
+- **Desviación deliberada, y por qué.** Con más de ocho mandos, las filas que la
+  rejilla crea para el resto no tienen altura definida: una tarjeta dimensionada por
+  contenido deja a su vista previa en cero, porque `flex: 1` reparte espacio libre y
+  en una caja automática ese espacio es cero. Por eso `#clients-list.is-scrollable`
+  fija `grid-template-rows: repeat(var(--rows, 2), minmax(20rem, 1fr))` y
+  `grid-auto-rows: minmax(20rem, 1fr)`: el mismo suelo para todas las filas, así las
+  tarjetas que se desplazan conservan altura y todas se ven iguales. El suelo solo
+  existe en ese estado; con ocho o menos mandos la rejilla sigue siendo exactamente
+  `1fr` por fila y no se desplaza.
+- **Lo que se ha verificado leyendo la estructura, no en un navegador.** No hay
+  navegador en este entorno, así que nada de esto es una comprobación visual. Leído
+  del árbol servido: con un mando la rejilla tiene `--cols: 2` y una fila, de modo
+  que la única tarjeta ocupa la primera de dos columnas iguales; con 3–4 los dos
+  valores dan 2 × 2; con 5–6, 3 × 2; con 7–8, 4 × 2; con 9 o más, 4 × 2 más
+  `is-scrollable`, que cambia `overflow: hidden` por `overflow-y: auto` en la
+  rejilla mientras el contenedor de la página es `h-full` dentro de un `body`
+  `h-screen`, así que la cabecera no se mueve. Queda **sin probar**: que la altura
+  de cada celda sea agradable en un viewport corto (una fila de 2 con 600 px de alto
+  deja unos 200 px por tarjeta), el aspecto exacto del dibujo dentro de celdas muy
+  anchas y bajas (se ajusta por `meet`, con bandas), y el comportamiento real de la
+  barra de scroll con fracciones de `1fr` y suelos. Nada de eso se afirma como
+  correcto.
+- **Tests.** `crates/mando-server/tests/assets.rs::admin_grid_fills_the_window_and_follows_the_pad_count`
+  (nuevo, para no engordar el de estructura): la rebanada de la etiqueta del
+  contenedor de página —la primera `<div>` tras `<body>`— contiene `w-full` y
+  `h-full` y ningún `max-w-`; la línea de `card.className` y la de
+  `preview.className` no contienen `max-w-`; el script contiene
+  `setProperty('--cols'`, `setProperty('--rows'`, `classList.toggle('is-scrollable'`
+  y `_pads.size`; la hoja servida contiene
+  `repeat(var(--cols,2), minmax(0, 1fr))`, `repeat(var(--rows,1), minmax(0, 1fr))`,
+  `grid-auto-rows:minmax(20rem,1fr)`, `overflow:hidden` y `overflow-y:auto`; y el
+  componente servido contiene `min-height: 0`, `width: 100%` y `height: 100%`.
+  Entorno rojo observado: con el árbol anterior el test falla en «the page container
+  must not cap its width» con `max-w-7xl` en la etiqueta.
+- **Un fallo de sintaxis que `ci` no ve.** El primer texto del bloque `style` del
+  componente metía `preserveAspectRatio` entre acentos graves dentro de una plantilla
+  de JavaScript, y eso cerraba la plantilla: el componente no habría cargado y
+  `cargo test` seguía verde, porque solo compara cadenas del fichero servido. Lo
+  detectó `node --check web/components/mando-preview.js`, no la suite. Queda como
+  riesgo conocido de este slice: `ci` no valida el JavaScript del frontend.
+- **CSS y caché.** `./web/build-css.sh` regenerado;
+  `web/styles.css` = `41c575ae4841bd67951d953a011ed307711a40296585dc7cf8e8296f53c32899`.
+  `CACHE_NAME` sube a `mando-v10`.
+- **Verificación.** `cargo run -p xtask -- ci` verde con **255 tests** (25
+  `mando-app`, 5 de AppImage, 11 de instalador, 1 de sonda real, 24 `mando-core`,
+  24 `mando-input`, 9 de integración de `mando-input`, 83 unitarios de
+  `mando-server`, 8 de admin, **13 de estáticos y QR** —doce más el nuevo—, 8 de
+  descubrimiento, 3 de `health`, 10 de layouts, 2 de mando, 3 de rumble, 6 de status,
+  1 de avisos, 19 de WebSocket), con `fmt --all --check` y
+  `clippy --workspace --all-targets -- -D warnings` limpios. Los dos ficheros
+  JavaScript tocados, `node --check` limpio.
+
+**L43 (T18: el panel de datos de la píldora de estado y el `+` que dice «Añadir»,
+2026-12-06):** dos remates de cabecera. La píldora de «En línea» gana un panel que
+enseña lo que la cabecera dejó de mostrar —dirección, nombre mDNS, versión y número
+de mandos—, al pasar el ratón y al llegar con el teclado. El botón `+` conserva la
+marca y añade la palabra visible `Añadir`, en el mismo lenguaje de píldora que sus
+vecinos.
+
+- **Marcado.** La píldora y su panel viven en un contenedor nuevo,
+  `<div id="status-wrap" class="relative">`, que es lo que da al panel su punto de
+  anclaje. La píldora `#status-chip` gana `tabindex="0"` —para que el panel sea
+  alcanzable con el teclado— y `aria-describedby="status-details"`. El panel es
+  `<div id="status-details" role="tooltip" aria-hidden="true" class="status-tooltip">`
+  y **nace vacío**: no hay texto de relleno en el marcado, así que mientras la
+  consulta no haya funcionado no hay nada que enseñar ni que anunciar.
+- **`aria-hidden` y `aria-describedby` a la vez, a propósito.** El panel no debe
+  leerse dos veces —es un duplicado visual del estado—, pero sí debe ser la
+  descripción de la píldora. La especificación de *accessible name* incluye el texto
+  de un nodo oculto cuando es el destino directo de `aria-labelledby` o
+  `aria-describedby`, así que `aria-hidden="true"` lo saca del recorrido del lector
+  y `aria-describedby` lo mete como descripción. Si se quitara cualquiera de los dos,
+  se rompería una de las dos cosas.
+- **CSS, en `web/styles-input.css` junto a las otras reglas de componente.**
+  `.status-tooltip`: `position: absolute; top: 100%; right: 0; z-index: 20;
+  margin-top: .75rem; max-width: min(18rem, calc(100vw - 3rem)); padding: .5rem .75rem;
+  border: 1px solid var(--color-panel-border); border-radius: .5rem;
+  background: var(--color-panel); color: var(--color-muted); font-size: .75rem;
+  line-height: 1.625; box-shadow: 0 12px 32px rgb(0 0 0 / 0.45);
+  pointer-events: none; opacity: 0; visibility: hidden;
+  transform: translateY(-.25rem); transition: opacity 120ms ease-out,
+  transform 120ms ease-out, visibility 120ms`. El anillo de foco de la píldora es
+  `#status-chip:focus-visible { outline: 2px solid var(--color-accent);
+  outline-offset: 2px }`. Ningún color nuevo: `var(--color-*)` son los tokens del
+  tema y la sombra es negro con alfa, como el `::backdrop` del diálogo.
+- **La flecha.** `.status-tooltip::before`: un cuadrado de `.6rem` rotado 45°, en
+  `top: -.3rem; right: 1.15rem`, con `background: var(--color-panel)` y solo los dos
+  bordes que tocan el panel (`border-left`, `border-top`). Apunta a la píldora y no
+  añade ningún nodo al DOM.
+- **Cómo se abre.** Solo con CSS: `#status-wrap[data-ready='true']:hover
+  .status-tooltip` y `#status-wrap[data-ready='true']:focus-within .status-tooltip`
+  llevan `opacity: 1; visibility: visible; transform: none`. El atributo
+  `data-ready` es la puerta: sin datos el panel no se abre aunque se pase el ratón
+  por encima. La transición son 120 ms de opacidad y un cuarto de rem de
+  desplazamiento; `visibility` va en la misma transición para que el panel se pueda
+  ocultar después del fundido. `pointer-events: none` y `position: absolute`
+  garantizan que no mueve la página ni roba el puntero, y `right: 0` lo alinea con la
+  píldora sin poder salirse por la derecha; `max-width: min(18rem, 100vw - 3rem)` lo
+  mantiene dentro de la ventana en un móvil.
+- **De dónde salen los valores.** `loadVersion()` pasa a `loadStatus()` pero es la
+  misma consulta única del arranque: guarda `_status` y escribe la versión junto al
+  título como antes. `renderStatusTooltip()` construye las filas con
+  `Dirección` (`http://<localIp>:<port>`), `mDNS` (el valor tal cual, que ya es
+  `mando.local:7355` según `discovery::Endpoint::endpoint()`) **solo si el servidor lo
+  publicó** —si no, la fila no existe, no se deja un hueco—, `Versión` (`v…`) y
+  `Dispositivos` (`_pads.size`). Los valores se escriben con `textContent` en nodos
+  creados uno a uno, nunca como HTML.
+- **Sin consulta, sin panel.** Si `_status` es `null`, `renderStatusTooltip()`
+  vacía el panel y quita `data-ready`, así que no aparece aunque tenga el foco; la
+  versión se queda vacía como en L41. Es la conducta pedida: antes que enseñar
+  huecos, no enseñar nada.
+- **El contador sigue la verdad.** `updateEmptyState()` —que ya corre con cada
+  snapshot, cada actualización y cada `gone`— llama a `renderStatusTooltip()`. Para
+  no reconstruir el DOM treinta veces por segundo, el panel solo se rehace si cambia
+  la firma `localIp:port|mdns|version|número de mandos`.
+- **El botón de añadir.** Misma píldora que el vecindario:
+  `inline-flex items-center gap-1.5 pl-3 pr-4 py-1.5 rounded-full bg-accent
+  text-white text-sm font-semibold hover:brightness-110 transition-all`. Dentro,
+  `<span aria-hidden="true" class="text-lg leading-none">+</span>` y
+  `<span>Añadir</span>`. El nombre accesible es `aria-label="Añadir un dispositivo"`:
+  sigue diciendo qué añade —una `Añadir` a secas no vale— y además contiene la
+  etiqueta visible, que es lo que exige WCAG 2.5.3 para quien use control por voz. El
+  `+` va `aria-hidden` para que no se lea «más Añadir».
+- **Tests.** `crates/mando-server/tests/assets.rs::admin_status_pill_describes_itself_with_a_tooltip`
+  (nuevo): la etiqueta de la píldora lleva `aria-describedby="status-details"` y
+  `tabindex="0"`; la del panel lleva `role="tooltip"` y `aria-hidden="true"`; el
+  panel **nace cerrado** (lo que sigue a su etiqueta de apertura es `</div>`, que es
+  la aserción de «sin texto de relleno»); el script contiene
+  `renderStatusTooltip`, `_status.localIp`, `_status.mdns`, `_status.version`,
+  `_pads.size` y `removeAttribute('data-ready')`; la hoja servida contiene
+  `.status-tooltip{`, `.status-tooltip:before{`, `position:absolute`,
+  `pointer-events:none`, `opacity:0`, `visibility:hidden`, `transition:opacity` y los
+  dos selectores de revelado ya minificados; y el control de añadir contiene `>Añadir<`,
+  la marca `>+<` con `aria-hidden="true"` y `aria-label="Añadir un dispositivo"`. En
+  el test de estructura se **cambia** la aserción del `aria-label` —de «Conectar un
+  dispositivo» a «Añadir un dispositivo», que es el nombre honesto ahora— en vez de
+  borrarla. Entorno rojo observado: con `web/admin.html` en `HEAD` el test nuevo falla
+  en «the pill must name the element that describes it». Además, mi primera versión
+  de la aserción del `+` exigía `aria-hidden="true">+<` pegado y falló por un `class`
+  en medio; se corrigió comprobando los dos hechos por separado (`>+<` y
+  `aria-hidden="true"`), no relajando la comprobación.
+- **CSS y caché.** `./web/build-css.sh` regenerado; el artefacto entregado es
+  `web/styles.css` = `4d89363b0c14150291387ba97990f51c774c8495513f3f6a20e506e4f2993e5b`.
+  Frente a `HEAD` la hoja gana las reglas de la rejilla de L42, las del panel
+  (`#status-chip:focus-visible`, `.status-tooltip`, `.status-tooltip:before`), las
+  utilidades nuevas de la tarjeta y del botón (`.h-full`, `.min-h-0`, `.pl-3`,
+  `.pr-4`) y `.transition`, que es lo que añade este mismo párrafo al nombrar la
+  palabra: Tailwind mira el árbol entero, documentación incluida, y eso está
+  aceptado. Pierde las que ya no usa nadie (`grid-cols-1`, `h-10`, `w-10`, `p-4`).
+  `CACHE_NAME` sube a `mando-v11`. El minificador deja `[data-ready=true]` sin
+  comillas y `min(18rem, 100vw - 3rem)` sin `calc`, que es CSS válido en ambos casos;
+  las aserciones usan la forma minificada a propósito.
+- **Sin probar, por no haber navegador.** Nada de esto es una comprobación visual:
+  el aspecto del panel, la posición real de la flecha, que no se salga por la derecha
+  en una pantalla estrecha, el fundido de 120 ms, el `hover` en un dispositivo táctil
+  y —lo más importante— que un lector de pantalla anuncie de verdad la descripción a
+  través de un nodo con `aria-hidden`, que aquí se razona desde la especificación de
+  *accessible name*, no se comprueba con NVDA ni VoiceOver. `node --check` sí pasa
+  sobre el script del panel y sobre `web/sw.js`.
+- **Verificación.** `cargo run -p xtask -- ci` verde con **256 tests** (25
+  `mando-app`, 5 de AppImage, 11 de instalador, 1 de sonda real, 24 `mando-core`,
+  24 `mando-input`, 9 de integración de `mando-input`, 83 unitarios de
+  `mando-server`, 8 de admin, **14 de estáticos y QR** —trece más el nuevo—, 8 de
+  descubrimiento, 3 de `health`, 10 de layouts, 2 de mando, 3 de rumble, 6 de status,
+  1 de avisos, 19 de WebSocket), con `fmt --all --check` y
+  `clippy --workspace --all-targets -- -D warnings` limpios.
