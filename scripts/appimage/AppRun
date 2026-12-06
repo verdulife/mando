@@ -43,4 +43,15 @@ if [ ! -w "$UINPUT" ]; then
     fi
 fi
 
-exec "$BINARY" serve "$@"
+# Arranca el servidor, salvo que el primer argumento ya sea un subcomando de
+# Mando: así «mando.AppImage doctor --fix-udev» ejecuta doctor y no
+# «mando serve doctor --fix-udev», que clap rechaza con código 2. Sin subcomando
+# se sigue insertando `serve`, para que «mando.AppImage --port 7400» funcione.
+case "${1:-}" in
+    serve | doctor)
+        exec "$BINARY" "$@"
+        ;;
+    *)
+        exec "$BINARY" serve "$@"
+        ;;
+esac

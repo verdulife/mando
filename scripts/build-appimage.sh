@@ -48,7 +48,10 @@ note() {
 }
 
 usage() {
-    sed -n '2,44p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    # Only the leading comment block: stop at the first line that is not a
+    # comment, so the script body is never printed as documentation.
+    awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' \
+        "${BASH_SOURCE[0]}"
 }
 
 while [ "$#" -gt 0 ]; do

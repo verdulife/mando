@@ -32,8 +32,10 @@ con comprobaciones. Se descartan `.rpm` y `.tar.zst`.
    previas y migra la configuración sin sobrescribirla; `mando uninstall`
    deshace todo y conserva `~/.config/mando/` salvo `--purge`.
 6. **Comprobaciones que bloquean:** el instalador falla con código distinto de
-   cero si `mando doctor` no pasa, e incluye una prueba funcional que crea un
-   mando de prueba, verifica que aparece en `/dev/input/by-id` y lo destruye.
+   cero si `mando doctor --probe-pad` no pasa. La prueba funcional crea un mando
+   de prueba, espera su identidad de Xbox 360 en `/sys/class/input`, escribe un
+   botón y un eje, lo destruye y comprueba que el dispositivo ya no está; si
+   falla, no se registra el autostart.
 
 ## Consecuencias
 
@@ -64,12 +66,21 @@ con comprobaciones. Se descartan `.rpm` y `.tar.zst`.
   y las dos llamadas a `udevadm`) se acumulan y se ejecutan en un único
   `pkexec sh -c` o `sudo sh -c`. La unidad, el autostart y la prueba funcional
   corren como el usuario; en una instalación escalonada no se pide nada.
+- **Nunca se ejecuta como root.** Con uid 0 la unidad y el autostart irían al
+  home de root y la prueba funcional comprobaría el usuario equivocado, así que
+  el instalador se para antes de escribir nada con un mensaje en español que
+  pide ejecutarlo con el usuario normal y dejar que pida la contraseña solo para
+  los pasos que la necesitan.
 - **Puerta funcional.** `mando doctor --probe-pad` crea un mando por la fábrica
   real, espera su identidad en `/sys/class/input`, escribe el botón A y el eje X,
   lo destruye y falla si el dispositivo sobrevive o si el kernel rechaza un
   evento. El instalador aborta con el diagnóstico en español que imprime el
   binario. La comprobación compara contra los dispositivos que ya existían, así
   que un mando Xbox real conectado no puede hacerla pasar.
+- **El autostart se instala el último.** La entrada XDG se escribe solo después
+  de que la prueba funcional pase: un gate fallido no deja una máquina armada
+  para arrancar un servidor sin mandos. El resumen de una instalación escalonada
+  no dice que el servidor arranque solo, porque no registra autostart.
 - **Arranque al entrar.** La unidad de usuario se instala para quien quiera
   gestionar Mando con `systemctl --user enable --now mando.service`; el
   instalador no la habilita para no arrancar dos servidores. El arranque
@@ -78,8 +89,18 @@ con comprobaciones. Se descartan `.rpm` y `.tar.zst`.
   `usr/bin/mando`, `AppRun`, `.desktop`, icono renderizado de `assets/icon.svg`)
   y llama a `appimagetool`. El `AppRun` comprueba `/dev/uinput` antes de
   arrancar: con terminal ofrece `mando doctor --fix-udev`; sin terminal avisa y
-  sirve la webapp sin mandos. Necesita un binario musl estático, `appimagetool`
-  y `rsvg-convert` o ImageMagick; se construye en CI porque aquí no hay toolchain
-  musl.
+  sirve la webapp sin mandos. Reenvía los argumentos: si el primero es `serve`
+  o `doctor` los pasa tal cual (`mando.AppImage doctor --fix-udev` ejecuta
+  doctor), y si no, inserta `serve` (`mando.AppImage --port 7400`). Necesita un
+  binario musl estático, `appimagetool` y `rsvg-convert` o ImageMagick; se
+  construye en CI porque aquí no hay toolchain musl.
+- **Repositorio de descarga.** El instalador lleva
+  `UPSTREAM_REPOSITORY="verdulife/mando"`; un test de CI lo compara con
+  `GITHUB_REPOSITORY` y falla si un fork o un renombrado publica URLs que no
+  existen. `MANDO_RELEASE_REPOSITORY` permite apuntar a otro propietario/repo
+  sin editar el script, y solo se acepta con la forma `propietario/repositorio`.
+  Las descargas llevan tiempos acotados (`--max-time`/`--timeout`, reintentos
+  limitados) para que una conexión colgada no deje el instalador esperando para
+  siempre.
 - **`mando uninstall`** queda fuera de T11: revolvería configuración de usuario
   y decisiones de conservación (`--purge`) que merecen su propia tarea.

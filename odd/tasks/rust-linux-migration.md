@@ -1757,3 +1757,128 @@ publicado ni etiquetado.**
   rumble, 6 de status, 1 de avisos, 19 de WebSocket), con `cargo fmt --all
   --check` y `cargo clippy --workspace --all-targets -- -D warnings` limpios. Los
   206 tests de L29 siguen pasando; ninguno se debilitó ni se borró.
+
+**L31 (T11.1: los dos bloqueantes y los cinco avisos de la verificación de
+729313e, 2026-12-06):** cerrados los dos bloqueantes (el AppImage no podía
+ejecutar el comando que él mismo recomienda; ejecutarlo como root instalaba los
+ficheros de usuario en el home de root) y los avisos 3, 4, 5, 7, 8, 9 y 10. Cada
+test nuevo declara en su comentario el entorno que lo pone rojo, y ese rojo se
+observó por mutación, no se supuso.
+
+- **Bloqueante 1 — AppRun reenvía subcomandos.** `scripts/appimage/AppRun`
+  terminaba en `exec "$BINARY" serve "$@"`, así que `./mando.AppImage doctor
+  --fix-udev` se convertía en `mando serve doctor --fix-udev` y clap salía con 2;
+  y ese es justo el comando que AppRun aconseja cuando no hay terminal (el doble
+  clic normal). Ahora el último bloque es un `case` sobre `${1:-}`: `serve` y
+  `doctor` se pasan tal cual (`exec "$BINARY" "$@"`) y cualquier otra cosa
+  conserva la inserción (`exec "$BINARY" serve "$@"`), así que
+  `mando.AppImage --port 7400` sigue funcionando. DOS tests nuevos ejecutan el
+  AppRun real de `scripts/appimage/AppRun` con un binario grabador:
+  `the_runner_forwards_a_subcommand_verbatim` exige que el registro sea
+  exactamente `doctor --fix-udev`, y
+  `the_runner_still_inserts_serve_for_server_options` exige `serve --port 7400`
+  tanto para `--port 7400` como para `serve --port 7400`. ROJO observado
+  revirtiendo AppRun al `exec … serve "$@"` anterior: falla el primer test
+  (`0 passed; 1 failed` en su filtro).
+- **Bloqueante 2 — nunca se ejecuta como root.** Con uid 0 el script no ponía
+  prefijo de escalada y resolvía la unidad y el autostart bajo `$HOME` (`/root`
+  con `sudo`): el usuario del escritorio no recibía autostart, el resumen decía
+  que sí y la prueba funcional comprobaba el usuario equivocado. Ahora
+  `refuse_root` corre justo después de `parse_args`, antes de descargar o
+  escribir nada, y sale con 1 con este mensaje exacto:
+
+  ```
+  mando-installer: error: no ejecutes el instalador como root: la unidad de usuario y el autostart se escribirían en el home de root y la prueba funcional comprobaría el usuario equivocado; ejecútalo con tu usuario normal y te pedirá la contraseña solo cuando haga falta
+  ```
+
+  Se quitó la rama de root de `check_prerequisites` (ya no hay `id -u` = 0 que
+  valga), el consejo «o ejecuta este instalador como root» del error sin
+  `pkexec`/`sudo` y la rama «Ejecutando como root» de `apply_root`, que quedaba
+  inalcanzable; `apply_root` ahora exige un envoltorio y muere si no lo hay.
+  Test `the_installer_refuses_to_run_as_root`: `id` falso que imprime `0` y todos
+  los comandos de root stubbeados; exige salida distinta de cero, el mensaje, el
+  home vacío y el log del ejecutor sin crear. ROJO observado quitando la llamada
+  a `refuse_root` de `main`: el script sigue y el test falla (`0 passed; 1
+  failed`).
+- **Aviso 3 — el resumen describe solo lo instalado.** El resumen afirmaba
+  siempre «El servidor arranca al entrar en el escritorio, sin root», también en
+  `--prefix`, donde no se registra autostart. Ahora la rama escalonada dice «no
+  se ha registrado ninguna entrada de autostart, así que el servidor no arrancará
+  solo» y la normal mantiene la frase de login. El test de `--prefix` exige la
+  frase nueva y prohíbe la antigua. ROJO observado devolviendo la frase de login
+  a la rama escalonada: falla `a_prefix_install_writes_the_expected_tree_and_
+  runs_the_gate`.
+- **Aviso 4 — el autostart se instala el último.** `install_user_files` se parte
+  en `install_unit` e `install_autostart`; `main` ejecuta ahora `install_unit`,
+  `reload_user_services`, `run_probe` y solo entonces `install_autostart`. Un
+  gate fallido ya no deja la máquina armada para arrancar un servidor sin
+  mandos. El mensaje de fallo de `run_probe` se corrigió para decirlo («… y no se
+  ha registrado el autostart»), y el aviso de `reload_user_services` ya no
+  atribuye el arranque a una entrada que todavía no existe. Tests: el de la sonda
+  rota exige que `etc/xdg/autostart/mando.desktop` no exista y que el mensaje
+  nombre el autostart. ROJO observado adelantando `install_autostart` antes de
+  `run_probe`: falla `a_failing_probe_fails_the_installation_and_keeps_the_
+  diagnosis`.
+- **Aviso 5 — repositorio de descarga.** `RELEASE_BASE` ya no es una constante
+  escondida: `UPSTREAM_REPOSITORY="verdulife/mando"` es el valor por defecto y
+  `MANDO_RELEASE_REPOSITORY` (forma `propietario/repositorio`, validada con una
+  expresión regular) permite apuntar a un fork o a un renombrado;
+  `check_release_repository` rechaza cualquier otra forma antes de construir la
+  URL. En CI, `the_installer_points_at_the_repository_that_publishes_it` compara
+  la constante con `GITHUB_REPOSITORY` y se salta cuando la variable no existe
+  (uso local). Tests de comportamiento:
+  `the_release_repository_can_be_overridden_and_malformed_values_are_refused`
+  comprueba que la URL del override llega al plan, que el valor por defecto es
+  `verdulife/mando` y que `acme/mando/extra` se rechaza con
+  «propietario/repositorio». ROJO observado fijando
+  `RELEASE_REPOSITORY="$UPSTREAM_REPOSITORY"`: falla ese test; y ejecutando el
+  test de CI con `GITHUB_REPOSITORY=acme/renamed` falla con el nombre del
+  repositorio esperado (con `verdulife/mando` pasa).
+- **Aviso 7 — descargas acotadas.** `curl` lleva `--connect-timeout 15`,
+  `--max-time 300`, `--retry 3` y `--retry-delay 2`; `wget` lleva
+  `--timeout=30`, `--tries=3` y `--waitretry=2`. Una conexión colgada ya no deja
+  el instalador esperando para siempre. Test
+  `the_downloads_are_bounded_in_time`: el `curl` falso registra su invocación y
+  el test exige `--max-time 300` y `--retry 3`; para el respaldo `wget` se
+  construye un `PATH` mínimo con enlaces a `uname`, `id`, `mktemp`, `rm` y `sh`
+  (sin `curl`) y se exige `--timeout=30` y `--tries=3` en el registro. ROJO
+  observado quitando ambos grupos de banderas: falla el test.
+- **Aviso 8 — ayuda del receta AppImage.** `usage()` usaba
+  `sed -n '2,44p'`, que se pasaba del encabezado y escupía cuerpo de script como
+  documentación. Ahora `awk` imprime solo el bloque de comentarios inicial y
+  para en la primera línea que no es comentario. Test
+  `the_help_prints_only_the_comment_header`: exige «Usage:» y la última frase del
+  encabezado y prohíbe `set -euo pipefail` y `ALLOW_DYNAMIC=` en la salida. ROJO
+  observado restaurando el rango `sed`: falla el test.
+- **Aviso 9 — el ADR nombraba `/dev/input/by-id`.** La prueba funcional mira
+  `/sys/class/input`, no `/dev/input/by-id`. Corregido el punto 6 de la decisión:
+  espera la identidad de Xbox 360 en `/sys/class/input`, escribe un botón y un
+  eje, lo destruye y comprueba que el dispositivo ya no está; si falla, no se
+  registra el autostart. No hay test para texto de ADR; se comprobó con `grep`
+  que no queda ninguna aparición de `by-id`.
+- **Aviso 10 — invocación coherente.** Los activos del release se descargan sin
+  permiso de ejecución, así que la ayuda ya no muestra `./mando-installer.sh`:
+  dice `Uso: bash mando-installer.sh`, explica que el archivo no lleva permiso de
+  ejecución y todos los ejemplos usan `bash`. Test
+  `the_usage_matches_how_the_release_asset_is_invoked`: exige `Uso: bash
+  mando-installer.sh`, prohíbe `./mando-installer.sh` y exige la frase del
+  permiso. ROJO observado volviendo a `./`: falla el test.
+- **Lista de pasos resultante:** comprobar plataforma (tras rechazar root y
+  validar el repositorio), descargar binario y sumas, verificar SHA-256, instalar
+  binario, regla udev y modules-load.d, cargar uinput y recargar udev, aplicar
+  los pasos con privilegios en una sola solicitud, instalar la unidad
+  `systemd --user`, recargar el gestor de usuario, ejecutar `mando doctor
+  --probe-pad` y, solo si pasa, instalar la entrada de autostart, y resumir.
+- **Tests nuevos (8; 11 en `tests/installer.rs` y 5 en `tests/appimage.rs`):**
+  los ocho son los nombrados arriba. Los 223 tests de L30 siguen pasando; ninguno
+  se debilitó ni se borró, y los dos tests de estilo (raíz y uso) afirman el
+  comportamiento observable por la salida, no detalles internos.
+- **Verificación:** `cargo run -p xtask -- ci` verde con **231 tests** (25
+  `mando-app`, 5 de AppImage —3 nuevos—, 11 de instalador —5 nuevos—, 1 de sonda
+  real, 20 `mando-core`, 23 `mando-input`, 6 de integración de `mando-input`, 80
+  unitarios de `mando-server`, 8 de estáticos y QR, 8 de descubrimiento, 3 de
+  `health`, 10 de layouts, 2 de mando, 3 de rumble, 6 de status, 1 de avisos, 19
+  de WebSocket), con `cargo fmt --all --check` y `cargo clippy --workspace
+  --all-targets -- -D warnings` limpios, y `bash -n` de los tres scripts. El
+  build musl estático, el AppImage con `appimagetool` real y el workflow siguen
+  sin poder ejecutarse aquí; no se han tocado.

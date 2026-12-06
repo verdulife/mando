@@ -10,14 +10,22 @@
 #   3. Instala el binario en /usr/local/bin/mando.
 #   4. Instala la regla udev y el fichero de modules-load.d, carga el módulo
 #      uinput y recarga udev. Todo con una sola solicitud de privilegios.
-#   5. Instala una unidad systemd --user y una entrada XDG de autostart, sin
-#      root, para que el servidor arranque al entrar en el escritorio.
+#   5. Instala una unidad systemd --user, sin root.
 #   6. Ejecuta «mando doctor --probe-pad»: crea un mando real, lo usa y lo
 #      destruye. Si la prueba no pasa, la instalación falla con el diagnóstico
-#      en español que imprime el propio binario.
+#      en español que imprime el propio binario y no se registra ningún
+#      autostart.
+#   7. Solo si la prueba pasa, instala la entrada XDG de autostart, para que el
+#      servidor arranque al entrar en el escritorio sin root.
+#
+# No se puede ejecutar como root: la unidad de usuario y el autostart irían al
+# home de root y la prueba funcional comprobaría el usuario equivocado.
 #
 # Reejecutarlo es seguro: actualiza el binario y las unidades, y nunca toca
 # ~/.config/mando (la configuración y los layouts del usuario se conservan).
+#
+# El activo publicado no lleva permiso de ejecución: invócalo con «bash
+# mando-installer.sh», no con «./mando-installer.sh».
 #
 # Modos:
 #   --prefix DIR   Instalación escalonada: escribe bin/, etc/udev,
@@ -34,6 +42,11 @@
 #   --binary FILE  Usa este binario en vez de descargarlo (exige --sums).
 #   --sums FILE    Usa este SHA256SUMS en vez de descargarlo.
 #
+# Variables de entorno:
+#   MANDO_VERSION             versión del release si no va incrustada.
+#   MANDO_RELEASE_REPOSITORY  propietario/repositorio del que se descarga
+#                             (por defecto, el repositorio que publica Mando).
+#
 # Códigos de salida: 0 instalado y probado; 1 error; 2 uso incorrecto.
 
 set -euo pipefail
@@ -41,7 +54,12 @@ set -euo pipefail
 readonly SCRIPT_NAME="mando-installer"
 readonly PROGRAM="mando"
 readonly ASSET="mando-x86_64"
-readonly RELEASE_BASE="https://github.com/verdulife/mando/releases/download"
+# El repositorio que publica Mando. Si se renombra o se hace un fork, el test
+# `the_installer_points_at_the_repository_that_publishes_it` lo compara con
+# GITHUB_REPOSITORY en CI; `MANDO_RELEASE_REPOSITORY` permite apuntar a otro.
+readonly UPSTREAM_REPOSITORY="verdulife/mando"
+RELEASE_REPOSITORY="${MANDO_RELEASE_REPOSITORY:-$UPSTREAM_REPOSITORY}"
+RELEASE_BASE="https://github.com/$RELEASE_REPOSITORY/releases/download"
 readonly RULES_NAME="60-mando-uinput.rules"
 readonly MODULE_NAME="mando-uinput.conf"
 readonly DEFAULT_PREFIX="/usr/local"
@@ -68,11 +86,15 @@ SUMS_FILE=""
 
 usage() {
     cat <<'USAGE'
-Uso: mando-installer.sh [opciones]
+Uso: bash mando-installer.sh [opciones]
 
 Instala Mando en Linux x86_64: binario estático, regla udev, módulo uinput,
-unidad systemd --user y autostart. Termina con «mando doctor --probe-pad» y
-falla si la prueba funcional no pasa.
+unidad systemd --user y, si la prueba funcional pasa, autostart. Termina con
+«mando doctor --probe-pad» y falla si la prueba no pasa.
+
+El archivo descargado del release no lleva permiso de ejecución: invócalo con
+«bash mando-installer.sh». No lo ejecutes como root; pide la contraseña solo
+para los pasos que la necesitan.
 
 Opciones:
   --prefix DIR   Instalación escalonada bajo DIR (sin root, sin tocar el sistema)
@@ -83,9 +105,9 @@ Opciones:
   -h, --help     Muestra esta ayuda
 
 Ejemplos:
-  ./mando-installer.sh
-  ./mando-installer.sh --dry-run
-  ./mando-installer.sh --prefix /tmp/mando-prueba --version v0.1.0 \
+  bash mando-installer.sh
+  bash mando-installer.sh --dry-run
+  bash mando-installer.sh --prefix /tmp/mando-prueba --version v0.1.0 \
       --binary ./mando --sums ./SHA256SUMS
 USAGE
 }
@@ -197,6 +219,18 @@ check_platform() {
     fi
 }
 
+refuse_root() {
+    if [ "$(id -u)" -eq 0 ]; then
+        die "no ejecutes el instalador como root: la unidad de usuario y el autostart se escribirían en el home de root y la prueba funcional comprobaría el usuario equivocado; ejecútalo con tu usuario normal y te pedirá la contraseña solo cuando haga falta"
+    fi
+}
+
+check_release_repository() {
+    if ! [[ "$RELEASE_REPOSITORY" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+        die "«MANDO_RELEASE_REPOSITORY» debe tener la forma propietario/repositorio (por ejemplo verdulife/mando), no «$RELEASE_REPOSITORY»"
+    fi
+}
+
 resolve_version() {
     if [ -n "$VERSION" ]; then
         return
@@ -246,15 +280,12 @@ check_prerequisites() {
         warn "no se encontró «modprobe»; el fichero de modules-load.d queda instalado y la prueba funcional dirá si uinput está disponible"
     fi
     ESCALATION=""
-    if [ "$(id -u)" -eq 0 ]; then
-        return
-    fi
     if command -v pkexec >/dev/null 2>&1; then
         ESCALATION="pkexec"
     elif command -v sudo >/dev/null 2>&1; then
         ESCALATION="sudo"
     else
-        die "no se encontró «pkexec» ni «sudo»: instala polkit (paquete «polkit») o ejecuta este instalador como root"
+        die "no se encontró «pkexec» ni «sudo»: instala polkit (paquete «polkit») para que el instalador pueda pedir la contraseña solo para los pasos que la necesitan"
     fi
 }
 
@@ -280,11 +311,16 @@ simulated_tmp() {
 fetch() {
     local url="$1"
     local destination="$2"
+    # Tiempos acotados: sin `--max-time`/`--timeout` una conexión colgada deja el
+    # instalador esperando para siempre.
     if command -v curl >/dev/null 2>&1; then
-        curl --fail --silent --show-error --location --retry 3 --output "$destination" "$url" ||
+        curl --fail --silent --show-error --location \
+            --connect-timeout 15 --max-time 300 --retry 3 --retry-delay 2 \
+            --output "$destination" "$url" ||
             die "no se pudo descargar $url: comprueba la conexión y que el release $VERSION existe"
     elif command -v wget >/dev/null 2>&1; then
-        wget --quiet --output-document="$destination" "$url" ||
+        wget --quiet --timeout=30 --tries=3 --waitretry=2 \
+            --output-document="$destination" "$url" ||
             die "no se pudo descargar $url: comprueba la conexión y que el release $VERSION existe"
     else
         die "para descargar el release hace falta «curl» o «wget»; instala uno de los dos"
@@ -479,15 +515,11 @@ apply_root() {
         return
     fi
     step "aplicar los pasos que necesitan privilegios (una sola solicitud)"
-    if [ -n "$ESCALATION" ]; then
-        say "Se pedirá autorización una vez con «$ESCALATION»."
-        "$ESCALATION" sh -c "set -e
+    [ -n "$ESCALATION" ] ||
+        die "no se encontró «pkexec» ni «sudo»: sin uno de los dos no se pueden aplicar los pasos que necesitan privilegios"
+    say "Se pedirá autorización una vez con «$ESCALATION»."
+    "$ESCALATION" sh -c "set -e
 $ROOT_SCRIPT" || die "un paso con privilegios falló: la instalación no se ha completado (el mensaje está arriba)"
-    else
-        say "Ejecutando como root, sin volver a pedir contraseña."
-        sh -c "set -e
-$ROOT_SCRIPT" || die "un paso con privilegios falló: la instalación no se ha completado (el mensaje está arriba)"
-    fi
 }
 
 write_file() {
@@ -510,12 +542,15 @@ write_file() {
     say "   escrito: $target"
 }
 
-install_user_files() {
+install_unit() {
     step "instalar la unidad systemd --user en $UNIT_PATH"
     cmd "escribir $UNIT_PATH"
     if [ "$DRY_RUN" -eq 0 ]; then
         write_file "$UNIT_PATH" "$(unit_content)"
     fi
+}
+
+install_autostart() {
     step "instalar la entrada de autostart en $AUTOSTART_PATH"
     cmd "escribir $AUTOSTART_PATH"
     if [ "$DRY_RUN" -eq 0 ]; then
@@ -534,10 +569,9 @@ reload_user_services() {
         return
     fi
     if command -v systemctl >/dev/null 2>&1 && systemctl --user daemon-reload 2>/dev/null; then
-        say "   unidad de usuario registrada; el autostart inicia Mando al entrar en el escritorio"
-        say "   (para gestionarlo con systemd: systemctl --user enable --now mando.service)"
+        say "   unidad de usuario registrada (para gestionarlo con systemd: systemctl --user enable --now mando.service)"
     else
-        warn "no hay un gestor systemd --user: la entrada de autostart inicia Mando al entrar en el escritorio"
+        warn "no hay un gestor systemd --user: la unidad queda instalada sin registrar"
     fi
 }
 
@@ -549,7 +583,7 @@ run_probe() {
         return
     fi
     if ! "$BIN_PATH" doctor --probe-pad; then
-        die "la prueba funcional del mando NO ha pasado: la instalación no se puede dar por buena. El diagnóstico en español está justo arriba."
+        die "la prueba funcional del mando NO ha pasado: la instalación no se puede dar por buena y no se ha registrado el autostart. El diagnóstico en español está justo arriba."
     fi
     say "Prueba funcional superada."
 }
@@ -562,15 +596,18 @@ summary() {
     fi
     say "Mando $VERSION está instalado en $BIN_PATH."
     say "Abre http://localhost:7355/ en el PC y conecta el móvil con la IP o el QR del panel admin."
-    say "El servidor arranca al entrar en el escritorio, sin root."
-    say "Tu configuración de ~/.config/mando no se ha tocado."
     if [ "$STAGED" -eq 1 ]; then
-        say "Modo escalonado: nada de esto se ha escrito fuera de $PREFIX."
+        say "Modo escalonado: no se ha registrado ninguna entrada de autostart, así que el servidor no arrancará solo; nada se ha escrito fuera de $PREFIX."
+    else
+        say "El servidor arranca al entrar en el escritorio por la entrada de autostart, sin root."
     fi
+    say "Tu configuración de ~/.config/mando no se ha tocado."
 }
 
 main() {
     parse_args "$@"
+    refuse_root
+    check_release_repository
     check_platform
     resolve_version
     choose_paths
@@ -583,9 +620,10 @@ main() {
     install_system_files
     load_and_reload
     apply_root
-    install_user_files
+    install_unit
     reload_user_services
     run_probe
+    install_autostart
     summary
 }
 

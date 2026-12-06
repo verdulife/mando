@@ -204,3 +204,79 @@ fn the_appdir_carries_the_binary_runner_desktop_entry_and_icon() {
         fs::read(&icon).expect("the source icon is readable")
     );
 }
+
+/// Copies the checked-in `AppRun` into a scratch `AppDir` with a recording binary.
+fn appdir_with_recorder(scratch: &Scratch) -> PathBuf {
+    let appdir = scratch.join("appdir");
+    fs::create_dir_all(appdir.join("usr/bin")).expect("create the AppDir");
+    let source = repository().join("scripts/appimage/AppRun");
+    let runner = appdir.join("AppRun");
+    fs::copy(&source, &runner).expect("copy the checked-in AppRun");
+    fs::set_permissions(&runner, fs::Permissions::from_mode(0o755))
+        .expect("make AppRun executable");
+    write_file(
+        &appdir.join("usr/bin/mando"),
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$MANDO_EXECUTED\"\nexit 0\n",
+        0o755,
+    );
+    appdir
+}
+
+fn run_apprun(scratch: &Scratch, appdir: &Path, args: &[&str]) -> std::process::Output {
+    Command::new("sh")
+        .arg(appdir.join("AppRun"))
+        .args(args)
+        .env("MANDO_EXECUTED", scratch.join("probe.log"))
+        .output()
+        .expect("AppRun must run")
+}
+
+fn probe_log(scratch: &Scratch) -> String {
+    fs::read_to_string(scratch.join("probe.log")).unwrap_or_default()
+}
+
+#[test]
+fn the_runner_forwards_a_subcommand_verbatim() {
+    // Red environment: `exec "$BINARY" serve "$@"` turns `doctor --fix-udev`
+    // into `serve doctor --fix-udev`, which clap rejects with code 2 — and that
+    // is the exact command AppRun tells a terminal-less first run to use.
+    let scratch = Scratch::new("forward-subcommand");
+    let appdir = appdir_with_recorder(&scratch);
+    let output = run_apprun(&scratch, &appdir, &["doctor", "--fix-udev"]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(probe_log(&scratch).trim(), "doctor --fix-udev");
+}
+
+#[test]
+fn the_runner_still_inserts_serve_for_server_options() {
+    // Red environment: passing every argument through untouched breaks
+    // `mando.AppImage --port 7400`, which is how the server is started without a
+    // subcommand. `serve --port 7400` must stay a no-op insertion.
+    let scratch = Scratch::new("forward-options");
+    let appdir = appdir_with_recorder(&scratch);
+    let output = run_apprun(&scratch, &appdir, &["--port", "7400"]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(probe_log(&scratch).trim(), "serve --port 7400");
+
+    fs::write(scratch.join("probe.log"), "").expect("clear the recorder log");
+    let explicit = run_apprun(&scratch, &appdir, &["serve", "--port", "7400"]);
+    assert!(explicit.status.success(), "{explicit:?}");
+    assert_eq!(probe_log(&scratch).trim(), "serve --port 7400");
+}
+
+#[test]
+fn the_help_prints_only_the_comment_header() {
+    // Red environment: a `sed` line range that runs past the header dumps the
+    // script body (`set -euo pipefail`, the option loop) as documentation.
+    let output = Command::new("bash")
+        .arg(repository().join("scripts/build-appimage.sh"))
+        .arg("--help")
+        .output()
+        .expect("the recipe must run");
+    let report = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(output.status.success(), "{report}");
+    assert!(report.contains("Usage:"), "{report}");
+    assert!(report.contains("a release must never pass it"), "{report}");
+    assert!(!report.contains("set -euo pipefail"), "{report}");
+    assert!(!report.contains("ALLOW_DYNAMIC="), "{report}");
+}
