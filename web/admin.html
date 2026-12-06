@@ -249,6 +249,20 @@
       return span;
     }
 
+    // A rename can be live and still not survive: the server says so in `notice` when
+    // it could not write the file, or when the device has not introduced itself yet.
+    // The card says it once, beside the name, and lets it fade on its own.
+    function showCardNotice(entry, text) {
+      const previous = entry.card.querySelector('.card-notice');
+      if (previous) previous.remove();
+      const notice = document.createElement('p');
+      notice.className = 'card-notice text-xs text-danger text-center';
+      notice.setAttribute('role', 'status');
+      notice.textContent = text;
+      entry.card.append(notice);
+      setTimeout(() => notice.remove(), 6000);
+    }
+
     // The name the panel stored for this device, or the automatic label when it has
     // none. The server has already trimmed it and refused the invalid ones, so an
     // empty answer here means "forget it".
@@ -264,9 +278,9 @@
           alert((data && data.error) || 'No se pudo cambiar el nombre');
           return;
         }
-        // The name is live but its device has not introduced itself yet, so the
-        // server cannot key it to a fingerprint and it will not survive a reload.
-        if (data && data.notice) alert(data.notice);
+        // The name is applied either way; `notice` is the difference between a name
+        // that will come back and one that will not.
+        if (data && data.notice) showCardNotice(entry, data.notice);
       } catch {
         alert('No se pudo cambiar el nombre');
       }

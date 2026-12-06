@@ -869,4 +869,19 @@ async fn the_panel_renames_a_device_with_a_pencil_in_place() {
         body.contains("/settings`"),
         "the request goes to the per-client settings route"
     );
+
+    // A name the server could not remember says so beside the card and lets the
+    // notice go on its own, without reloading and without replacing the change with
+    // a modal the user has to dismiss.
+    for marker in [
+        "showCardNotice",
+        "notice.setAttribute('role', 'status')",
+        "setTimeout(() => notice.remove(), 6000)",
+        "showCardNotice(entry, data.notice)",
+    ] {
+        assert!(
+            body.contains(marker),
+            "the panel must surface a name that was not saved: {marker} is missing"
+        );
+    }
 }

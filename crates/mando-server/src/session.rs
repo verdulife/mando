@@ -21,6 +21,13 @@ use tokio::sync::mpsc::UnboundedSender;
 pub const NAME_WITHOUT_DEVICE: &str =
     "El nombre se aplica solo a esta sesión: el dispositivo aún no se ha identificado";
 
+/// What the server answers when writing the name to the config file failed.
+///
+/// The name is applied to the live session — the panel shows it — but the file kept
+/// its previous contents, so a restart loses it. Saying so is the difference between
+/// a request that worked and a persistence that did not.
+pub const NAME_NOT_SAVED: &str = "No se pudo guardar el nombre: no sobrevivirá a un reinicio";
+
 /// Longest custom device name accepted from the panel, in characters.
 ///
 /// Twenty-four is enough for a room or a person and short enough that the card
@@ -38,6 +45,8 @@ pub enum NameError {
     TooLong,
     /// Carries a control character, which a browser has no use for.
     ControlCharacters,
+    /// Nothing in it would draw a pixel on the card once trimmed.
+    Invisible,
 }
 
 impl NameError {
@@ -47,8 +56,33 @@ impl NameError {
         match self {
             Self::TooLong => "El nombre no puede tener más de 24 caracteres",
             Self::ControlCharacters => "El nombre contiene caracteres no válidos",
+            Self::Invisible => "El nombre no puede quedar vacío",
         }
     }
+}
+
+/// Whether `character` takes no visible room on the card.
+///
+/// Whitespace, control characters and the format characters draw nothing: a
+/// zero-width space, a zero-width joiner, a bidi mark, the byte-order mark and the
+/// variation selectors are all part of a name only as decoration. A name made of
+/// nothing but these would leave the card blank while the file claims it remembers
+/// a name, so it is refused instead.
+fn is_invisible(character: char) -> bool {
+    character.is_control()
+        || character.is_whitespace()
+        || matches!(
+            character,
+            '\u{00AD}'
+                | '\u{061C}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{206F}'
+                | '\u{FE00}'..='\u{FE0F}'
+                | '\u{FEFF}'
+        )
 }
 
 /// Cleans a device name coming from the panel.
@@ -56,19 +90,28 @@ impl NameError {
 /// The string comes from a browser, so it is not trusted: it is trimmed, control
 /// characters are refused instead of stored, and anything past [`MAX_NAME_LEN`]
 /// characters is a rejection rather than a silent cut — the owner typed a name and
-/// has to know which one was saved. An empty result means "forget the custom
-/// name": the panel clears the field to fall back to the automatic label.
+/// has to know which one was saved. A name that would draw nothing (only spaces,
+/// zero-width spaces or joiners) is refused too: storing it would leave the card
+/// blank while the config file says the device has a name.
+///
+/// Only a genuinely empty string means "forget the custom name": the panel clears
+/// the field to fall back to the automatic label. A field the browser filled with
+/// blanks is a mistake, not a clear.
 ///
 /// # Errors
 ///
-/// Returns [`NameError`] when the name is too long or carries a control character.
+/// Returns [`NameError`] when the name is too long, carries a control character or
+/// has nothing visible in it.
 pub fn clean_name(raw: &str) -> Result<Option<String>, NameError> {
+    if raw.is_empty() {
+        return Ok(None);
+    }
     if raw.chars().any(char::is_control) {
         return Err(NameError::ControlCharacters);
     }
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
+    if trimmed.chars().all(is_invisible) {
+        return Err(NameError::Invisible);
     }
     if trimmed.chars().count() > MAX_NAME_LEN {
         return Err(NameError::TooLong);
@@ -1081,10 +1124,30 @@ mod tests {
     fn a_name_is_trimmed_capped_and_emptied() {
         // Red environment: store the string as the browser sent it and an empty
         // value blanks the card, a 300-character one is written into the file, and
-        // a control character reaches JSON and the panel.
+        // a control character reaches JSON and the panel. Red as well while a name
+        // made only of invisible characters is accepted: the card shows nothing
+        // although the device has a name.
         assert_eq!(clean_name("  Salón  "), Ok(Some("Salón".to_owned())));
-        assert_eq!(clean_name("   "), Ok(None));
         assert_eq!(clean_name(""), Ok(None));
+
+        // Nothing visible is not a name. A blank field is a mistake, not a clear:
+        // only the empty string forgets the custom name.
+        for invisible in [
+            "   ",
+            "\u{200B}",
+            "\u{200B}\u{200D}",
+            "\u{200B} \u{200D}",
+            "\u{FEFF}",
+        ] {
+            assert_eq!(
+                clean_name(invisible),
+                Err(NameError::Invisible),
+                "{invisible:?}"
+            );
+        }
+
+        // Visible glyphs of any script, emoji included, are accepted.
+        assert_eq!(clean_name("🎮🎮"), Ok(Some("🎮🎮".to_owned())));
 
         // The cap counts characters, not bytes: twenty-four accented vowels are
         // twenty-four, however many bytes they take.
@@ -1109,6 +1172,10 @@ mod tests {
         assert_eq!(
             NameError::ControlCharacters.message(),
             "El nombre contiene caracteres no válidos"
+        );
+        assert_eq!(
+            NameError::Invisible.message(),
+            "El nombre no puede quedar vacío"
         );
     }
 

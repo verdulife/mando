@@ -1009,3 +1009,138 @@ async fn a_name_without_a_fingerprint_lives_only_in_this_session() {
         "a name with no fingerprint must not write the config"
     );
 }
+
+/// Makes one directory read-only, so the next config write fails.
+///
+/// The owner of the directory is the user running the suite, so `0555` is what
+/// turns a save into `EACCES`; root would ignore it, which is why the test also
+/// asserts the rejected case instead of only the happy one.
+fn make_read_only(directory: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o555))
+        .expect("a read-only directory");
+}
+
+/// Gives the directory its write bit back, so its own cleanup can remove it.
+fn make_writable(directory: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o755))
+        .expect("a writable directory");
+}
+
+#[tokio::test]
+async fn a_name_that_cannot_be_saved_is_not_reported_as_remembered() {
+    // Red environment: log the `io::Error` of `remember_name` and answer
+    // `nameRemembered: true` anyway, and a rename reports a persistence that never
+    // happened: the file is untouched and the name is gone after a restart.
+    let server = start().await;
+    let mut ws = connect(server.port).await;
+    let _ = next_json(&mut ws).await;
+    ws.send(device_info(IPHONE, "iPhone", 5, "default"))
+        .await
+        .unwrap();
+    wait_for_device_info(&server, 1).await;
+
+    let directory = server.directories.config.clone();
+    make_read_only(&directory);
+    let (status, body) = post_settings_body(&server, 1, r#"{"name":"Salón"}"#).await;
+    make_writable(&directory);
+
+    assert_eq!(status, StatusCode::OK, "the request itself worked: {body}");
+    assert_eq!(body["success"], true);
+    assert_eq!(
+        body["nameRemembered"], false,
+        "the file was never written: {body}"
+    );
+    assert_eq!(
+        body["notice"], "No se pudo guardar el nombre: no sobrevivirá a un reinicio",
+        "the caller has to know the name will not survive"
+    );
+    assert!(
+        !server.config_file().exists(),
+        "a failed save must not create the file"
+    );
+
+    // A restart reads the same directory and finds no name for this device.
+    let fingerprint = mando_server::session::fingerprint(IPHONE, "iPhone", Some(5));
+    let reloaded = mando_server::config::ConfigStore::load(Some(server.directories.config.clone()));
+    assert_eq!(reloaded.name_for(&fingerprint), None);
+
+    // The live session is renamed anyway: the panel shows it now, the file does not.
+    assert_eq!(client_name(&server, 1).await.as_deref(), Some("Salón"));
+}
+
+#[tokio::test]
+async fn a_layout_that_cannot_be_saved_is_not_reported_as_remembered() {
+    // Red environment: the same swallowed error on the layout path, and the panel is
+    // told the choice will come back after a restart it will never survive. The
+    // successful answer keeps its old shape: `{"success": true}` with no extra field.
+    let server = start().await;
+    let mut ws = connect(server.port).await;
+    let _ = next_json(&mut ws).await;
+    ws.send(device_info(IPHONE, "iPhone", 5, "default"))
+        .await
+        .unwrap();
+    wait_for_device_info(&server, 1).await;
+
+    let directory = server.directories.config.clone();
+    make_read_only(&directory);
+    let (status, body) = post_settings_body(&server, 1, r#"{"layout":"racing"}"#).await;
+    make_writable(&directory);
+
+    assert_eq!(status, StatusCode::OK, "the request itself worked: {body}");
+    assert_eq!(body["success"], true);
+    assert_eq!(body["layoutRemembered"], false, "{body}");
+    assert_eq!(
+        body["layoutNotice"], "No se pudo guardar el layout: no sobrevivirá a un reinicio",
+        "the caller has to know the layout will not survive"
+    );
+    assert!(
+        !server.config_file().exists(),
+        "a failed save must not create the file"
+    );
+    // The layout still applies to the live session.
+    assert_eq!(client_layout(&server, 1).await, "racing");
+}
+
+#[tokio::test]
+async fn a_name_with_no_visible_characters_is_refused() {
+    // Red environment: reject only control characters and a name of zero-width
+    // spaces is accepted, the card draws nothing, and the config file claims this
+    // device has a name its owner cannot see.
+    let server = start().await;
+    let mut ws = connect(server.port).await;
+    let _ = next_json(&mut ws).await;
+    ws.send(device_info(IPHONE, "iPhone", 5, "default"))
+        .await
+        .unwrap();
+    wait_for_device_info(&server, 1).await;
+
+    for invisible in [
+        r#"{"name":"\u200b"}"#,
+        r#"{"name":"\u200b\u200d"}"#,
+        r#"{"name":"   "}"#,
+        r#"{"name":"\ufeff"}"#,
+    ] {
+        let (status, body) = post_settings_body(&server, 1, invisible).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{invisible}: {body}");
+        assert_eq!(
+            body["error"], "El nombre no puede quedar vacío",
+            "{invisible}"
+        );
+        assert_eq!(client_name(&server, 1).await, None, "{invisible}");
+    }
+    assert!(
+        !server.config_file().exists(),
+        "an invisible name must not write the config"
+    );
+
+    // Visible names, of any script, still pass and are remembered.
+    for visible in ["Salón", "🎮🎮"] {
+        let (status, body) =
+            post_settings_body(&server, 1, &format!(r#"{{"name":"{visible}"}}"#)).await;
+        assert_eq!(status, StatusCode::OK, "{visible}: {body}");
+        assert_eq!(body["nameRemembered"], true, "{visible}");
+        assert_eq!(client_name(&server, 1).await.as_deref(), Some(visible));
+    }
+}

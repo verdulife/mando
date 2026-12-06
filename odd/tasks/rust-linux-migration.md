@@ -62,7 +62,7 @@ compartidas, que es lo que hace válida esta afirmación.
 | T17 | Rejilla de dispositivos sin tope de ancho: la forma (columnas y filas) sale del número de mandos, llena la ventana y solo se desplaza la propia rejilla a partir del noveno mando | S1 | inline | ✔ L42 |
 | T18 | Cabecera del panel, remate: el panel de datos de la píldora de estado (dirección, mDNS, versión y número de mandos) en hover y en foco, y el control de añadir con la palabra visible `Añadir` | S1 | inline | ✔ L43 |
 | T19 | Palabra del producto en Orbitron y acento de acero: la rampa del casco como tokens, el degradado del marcador en el logo y en los rellenos de acento, con la etiqueta blanca por encima de AA | S1 | inline | ✔ L44 |
-| T20 | Nombre por dispositivo: lápiz en cada tarjeta, campo en el sitio, validación en el servidor y persistencia junto al layout | S1 | inline | ✔ L45 |
+| T20 | Nombre por dispositivo: lápiz en cada tarjeta, campo en el sitio, validación en el servidor y persistencia junto al layout | S1 | inline | ✔ L45, L46 |
 
 ## Log
 
@@ -3111,4 +3111,80 @@ móvil vuelve con su nombre tras recargar, reconectar o reiniciar el servidor.
   nuevo—, **17 de estáticos y QR** —los 16 más el nuevo—, 8 de descubrimiento, 3 de
   `health`, 10 de layouts, 3 de logo, 2 de mando, 3 de rumble, 6 de status, 1 de
   avisos, **22 de WebSocket** —los 19 más los 3 nuevos—), con `fmt --all --check` y
+  `clippy --workspace --all-targets -- -D warnings` limpios.
+
+**L46 (T20, corrección: solo se dice «recordado» si el fichero se escribió, y un
+nombre invisible no se acepta, 2026-12-06):** el verificador encontró dos defectos de
+verdad en L45. El primero era una promesa falsa: con el directorio de configuración en
+solo lectura, un renombrado contestaba `200 {"nameRemembered":true,"success":true}`, el
+fichero no cambiaba y el nombre desaparecía al reiniciar. El segundo era un nombre que
+nadie puede ver: `clean_name()` solo rechazaba caracteres de control, así que un
+`U+200B` se aceptaba y la tarjeta quedaba en blanco con un nombre «puesto».
+
+- **El fallo de guardado ya no se traga.** `remember_name()` y `remember_layout()`
+  devuelven `io::Error`; `update_settings` lo descartaba con un `warn!` y contestaba
+  igual. Ahora `persist_settings()` devuelve `SavedSettings { layout: Option<bool>,
+  name: Option<bool> }` —`None` significa que el patch no tocó ese ajuste— y la
+  respuesta se construye desde ahí. Con el directorio en solo lectura, un renombrado
+  contesta `200 {"success":true,"nameRemembered":false,"notice":"No se pudo guardar el
+  nombre: no sobrevivirá a un reinicio"}`, el fichero no se crea y un reinicio no trae
+  nombre. El `warn!` se queda, porque el registro sigue siendo el sitio donde se
+  diagnostica.
+- **El mismo error en el camino del layout.** También se descartaba, y la respuesta
+  prometía una persistencia que no había. Se corrige sin tocar la respuesta del caso
+  correcto: solo cuando la escritura falla aparecen `layoutRemembered: false` y
+  `layoutNotice: "No se pudo guardar el layout: no sobrevivirá a un reinicio"`; un
+  guardado correcto sigue contestando exactamente `{"success": true}` —más
+  `nameRemembered` cuando el patch traía nombre, como en L45—. La forma del éxito no
+  cambia.
+- **El panel lo dice sin recargar.** `saveName()` ya no abre un `alert` con el `notice`
+  del servidor: `showCardNotice(entry, text)` añade un `<p role="status">` con las
+  clases `card-notice text-xs text-danger text-center` al final de la tarjeta y
+  `setTimeout(() => notice.remove(), 6000)` lo retira solo. Los `400` de validación
+  siguen con `alert`, porque son un error de lo que se escribió y no un aviso de
+  persistencia.
+- **Un nombre invisible no es un nombre.** `clean_name()` rechaza un nombre que, ya
+  recortado, no tenga ni un carácter visible: espacios, `U+200B` (espacio de ancho
+  cero), `U+200D` (joiner), `U+FEFF` (BOM) y el resto de marcas de formato (`00AD`,
+  `061C`, `180E`, `200B–200F`, `202A–202E`, `2060–2064`, `2066–206F`, `FE00–FE0F`,
+  `FEFF`) cuentan como invisibles. La cadena vacía exacta sigue significando «olvida el
+  nombre»; una cadena de solo espacios ya no: es un `400` con
+  `"El nombre no puede quedar vacío"`, en la misma familia que los otros dos mensajes.
+  `"Salón"` y `"🎮🎮"` se aceptan: los glifos visibles de cualquier script valen.
+- **Tests.** `tests/websocket.rs` (3 nuevos):
+  `a_name_that_cannot_be_saved_is_not_reported_as_remembered` y
+  `a_layout_that_cannot_be_saved_is_not_reported_as_remembered` ponen el directorio de
+  configuración en `0555` con `make_read_only()` y comprueban `200` con
+  `success: true`, el `nameRemembered`/`layoutRemembered` en `false` con su aviso
+  exacto, que el fichero no se crea y que un `ConfigStore::load` del mismo directorio
+  —el reinicio— no trae nombre; el de layout añade que el layout sigue aplicado en
+  vivo. `a_name_with_no_visible_characters_is_refused` recorre `"\u200b"`,
+  `"\u200b\u200d"`, `"   "` y `"\ufeff"` (400 con el mensaje) y después `"Salón"` y
+  `"🎮🎮"` (200, recordados en el fichero). En `session.rs`,
+  `a_name_is_trimmed_capped_and_emptied` cambia la expectativa de `"   "` —de `Ok(None)`
+  a `Err(Invisible)`— y añade los invisibles, los dos nombres visibles y el mensaje
+  nuevo. En `tests/assets.rs`, el test del panel exige `showCardNotice`,
+  `notice.setAttribute('role', 'status')`, el `setTimeout` de retirada y la llamada con
+  `data.notice`.
+- **Rojos observados.** Contra la versión de L45 en una copia temporal (nunca
+  commiteada, con los dos `warn!` devolviendo `true` y el `clean_name` anterior): el
+  nombre falla en `left: Bool(true), right: false` con
+  `{"nameRemembered":true,"success":true}`, el layout en `left: Null, right: false` y el
+  nombre invisible en `left: 200, right: 400`.
+- **Refactor por clippy.** La versión directa pasaba de 100 líneas en `update_settings`
+  (`too_many_lines`) y usaba `Option<Option<String>>` (`option_option`,
+  `type_complexity`, `ref_option`), así que salieron `NameChange`
+  (`Untouched`/`Forget`/`Set`), `PendingSettings` y `SavedSettings`, con
+  `apply_settings()`, `persist_settings()` y `settings_response()`. Sin `#[allow]` y sin
+  cambiar ninguna respuesta del caso correcto.
+- **CSS y caché.** `./web/build-css.sh` regenerado sin cambios de hash
+  (`1e042d99d52c4f3a4cbef604eadb7d4582fbbed52f17245e2af7c99d834e817c`: las clases del
+  aviso ya existían); `CACHE_NAME` sube de `mando-v14` a `mando-v15`; `node --check`
+  limpio en `web/sw.js` y en el script inline de `web/admin.html`.
+- **Verificación.** `cargo run -p xtask -- ci` verde con **277 tests** (25
+  `mando-app`, 5 de AppImage, 11 de instalador, 1 de sonda real, 24 `mando-core`,
+  24 `mando-input`, 9 de integración de `mando-input`, 91 unitarios de `mando-server`,
+  9 de admin, 17 de estáticos y QR, 8 de descubrimiento, 3 de `health`, 10 de layouts,
+  3 de logo, 2 de mando, 3 de rumble, 6 de status, 1 de avisos, **25 de WebSocket**
+  —los 22 de L45 más los 3 nuevos—), con `fmt --all --check` y
   `clippy --workspace --all-targets -- -D warnings` limpios.

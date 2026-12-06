@@ -35,13 +35,18 @@ use crate::admin::{AdminChannel, PadEvent};
 use crate::config::{ConfigStore, Remembered};
 use crate::discovery::{Announcement, Publication, Publisher};
 use crate::layouts::{LayoutDraft, LayoutSummary};
-use crate::session::{ClientSummary, NAME_WITHOUT_DEVICE, Session, SessionManager, clean_name};
+use crate::session::{
+    ClientSummary, NAME_NOT_SAVED, NAME_WITHOUT_DEVICE, Session, SessionManager, clean_name,
+};
 
 /// Port Mando listens on when nothing else is configured.
 pub const DEFAULT_PORT: u16 = 7355;
 
 /// Layout used for clients that have not chosen one.
 pub const DEFAULT_LAYOUT: &str = config::DEFAULT_LAYOUT;
+
+/// What the settings answer when the layout could not be written to the file.
+const LAYOUT_NOT_SAVED: &str = "No se pudo guardar el layout: no sobrevivirá a un reinicio";
 
 /// Configuration the server is created with.
 #[derive(Debug, Clone)]
@@ -628,6 +633,138 @@ fn render_qr(url: &str) -> Result<String, qrcode::types::QrError> {
     Ok(svg.strip_prefix(XML_DECLARATION).unwrap_or(&svg).to_owned())
 }
 
+/// What a settings patch asks about the custom name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NameChange {
+    /// The patch did not carry a name.
+    Untouched,
+    /// The panel sent an empty field: forget the custom name.
+    Forget,
+    /// A name, already trimmed and validated.
+    Set(String),
+}
+
+impl NameChange {
+    /// Whether this patch said anything about the name.
+    fn is_untouched(&self) -> bool {
+        matches!(self, Self::Untouched)
+    }
+}
+
+/// The device values one patch has to persist after it was applied.
+///
+/// A value only lands here when the device has a fingerprint: without one there is
+/// nothing stable to key it on, and the caller is told instead of being promised a
+/// persistence that cannot happen.
+#[derive(Debug, Default)]
+struct PendingSettings {
+    /// Fingerprint and the layout the device chose.
+    layout: Option<(String, String)>,
+    /// Fingerprint and the custom name, or [`None`] to forget it.
+    name: Option<(String, Option<String>)>,
+}
+
+/// Whether each write of one patch reached the config file.
+///
+/// [`None`] means the patch did not touch that setting.
+#[derive(Debug, Default)]
+struct SavedSettings {
+    layout: Option<bool>,
+    name: Option<bool>,
+}
+
+/// Records one settings patch in its session and returns the values to persist.
+fn apply_settings(
+    session: &mut Session,
+    patch: SettingsPatch,
+    name: &NameChange,
+) -> PendingSettings {
+    let mut pending = PendingSettings::default();
+    if let Some(value) = patch.sound_enabled {
+        session.set_sound_enabled(value);
+    }
+    if let Some(value) = patch.vibration_enabled {
+        session.set_vibration_enabled(value);
+    }
+    if let Some(layout) = patch.layout {
+        session.set_layout(layout.clone());
+        if let Some(fingerprint) = session.fingerprint() {
+            pending.layout = Some((fingerprint.to_owned(), layout));
+        }
+    }
+    match name {
+        NameChange::Untouched => {}
+        NameChange::Forget => {
+            session.set_name(None);
+            if let Some(fingerprint) = session.fingerprint() {
+                pending.name = Some((fingerprint.to_owned(), None));
+            }
+        }
+        NameChange::Set(value) => {
+            session.set_name(Some(value.clone()));
+            if let Some(fingerprint) = session.fingerprint() {
+                pending.name = Some((fingerprint.to_owned(), Some(value.clone())));
+            }
+        }
+    }
+    pending
+}
+
+/// Writes what the panel changed, reporting whether each write reached the file.
+///
+/// A failed write leaves the value in memory — the panel shows it now — but the file
+/// keeps its previous contents, so the caller is told instead of being promised a
+/// persistence that did not happen.
+fn persist_settings(config: &mut ConfigStore, pending: PendingSettings) -> SavedSettings {
+    let layout = pending.layout.map(|(fingerprint, layout)| {
+        match config.remember_layout(&fingerprint, &layout) {
+            Ok(()) => true,
+            Err(error) => {
+                warn!(%error, "no se pudo guardar el layout del dispositivo");
+                false
+            }
+        }
+    });
+    let name = pending.name.map(|(fingerprint, device_name)| {
+        match config.remember_name(&fingerprint, device_name.as_deref()) {
+            Ok(()) => true,
+            Err(error) => {
+                warn!(%error, "no se pudo guardar el nombre del dispositivo");
+                false
+            }
+        }
+    });
+    SavedSettings { layout, name }
+}
+
+/// The answer to a settings patch.
+///
+/// The shape of a request that saved is unchanged: `{"success": true}`, plus
+/// `nameRemembered` when the patch carried a name. Fields about a failed write
+/// appear only when the write failed, and each carries the Spanish sentence the
+/// panel shows as it is.
+fn settings_response(name: &NameChange, saved: &SavedSettings) -> serde_json::Value {
+    let mut response = json!({ "success": true });
+    if saved.layout == Some(false) {
+        response["layoutRemembered"] = json!(false);
+        response["layoutNotice"] = json!(LAYOUT_NOT_SAVED);
+    }
+    if !name.is_untouched() {
+        let remembered = saved.name == Some(true);
+        response["nameRemembered"] = json!(remembered);
+        if !remembered {
+            if saved.name == Some(false) {
+                // The write failed: the name is live but will not survive a restart.
+                response["notice"] = json!(NAME_NOT_SAVED);
+            } else if matches!(name, NameChange::Set(_)) {
+                // There is no fingerprint to key the name on: session only.
+                response["notice"] = json!(NAME_WITHOUT_DEVICE);
+            }
+        }
+    }
+    response
+}
+
 async fn update_settings(
     State(shared): State<Shared>,
     Path(player_id): Path<u8>,
@@ -660,22 +797,25 @@ async fn update_settings(
     // A name that cannot be stored is refused the same way: the owner typed it, so
     // a silent truncation would leave the panel showing a name the server never
     // saved. An empty string is not an error: it is how the panel clears the name.
-    let name = match patch.name.as_deref().map(clean_name).transpose() {
-        Ok(name) => name,
-        Err(error) => {
-            warn!(reason = error.message(), "nombre de dispositivo rechazado");
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": error.message() })),
-            )
-                .into_response();
-        }
+    let name = match patch.name.as_deref() {
+        None => NameChange::Untouched,
+        Some(raw) => match clean_name(raw) {
+            Ok(Some(value)) => NameChange::Set(value),
+            Ok(None) => NameChange::Forget,
+            Err(error) => {
+                warn!(reason = error.message(), "nombre de dispositivo rechazado");
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": error.message() })),
+                )
+                    .into_response();
+            }
+        },
     };
 
+    let named = !name.is_untouched();
     let mut state = lock(&shared);
-    let mut learned: Option<(String, String)> = None;
-    let mut learned_name: Option<(String, Option<String>)> = None;
-    {
+    let pending = {
         let Some(session) = state.sessions.get_mut(player_id) else {
             return (
                 StatusCode::NOT_FOUND,
@@ -683,54 +823,12 @@ async fn update_settings(
             )
                 .into_response();
         };
-        if let Some(value) = patch.sound_enabled {
-            session.set_sound_enabled(value);
-        }
-        if let Some(value) = patch.vibration_enabled {
-            session.set_vibration_enabled(value);
-        }
-        if let Some(layout) = patch.layout {
-            session.set_layout(layout.clone());
-            // Only a device the browser has introduced can be remembered: with no
-            // fingerprint there is nothing stable to key the choice on.
-            if let Some(fingerprint) = session.fingerprint() {
-                learned = Some((fingerprint.to_owned(), layout));
-            }
-        }
-        if let Some(value) = &name {
-            session.set_name(value.clone());
-            // Same rule as the layout: without a fingerprint the name applies to
-            // this session only, and the response says so instead of pretending it
-            // will survive the reconnect.
-            if let Some(fingerprint) = session.fingerprint() {
-                learned_name = Some((fingerprint.to_owned(), value.clone()));
-            }
-        }
-    }
-    let name_remembered = learned_name.is_some();
-
-    // The choice belongs to this device only. The default layout is a separate
-    // setting that comes from the config file, so changing one phone never changes
-    // what the next one gets.
-    if let Some((fingerprint, layout)) = learned {
-        if let Err(error) = state.config.remember_layout(&fingerprint, &layout) {
-            warn!(%error, "no se pudo guardar el layout del dispositivo");
-        }
-    }
-    // The name lives beside the layout, so this write never drops the layout: a
-    // rename must not cost the device the choice the admin made before.
-    if let Some((fingerprint, device_name)) = learned_name {
-        if let Err(error) = state
-            .config
-            .remember_name(&fingerprint, device_name.as_deref())
-        {
-            warn!(%error, "no se pudo guardar el nombre del dispositivo");
-        }
-    }
+        apply_settings(session, patch, &name)
+    };
+    let saved = persist_settings(&mut state.config, pending);
 
     let summary = state.sessions.get(player_id).map(Session::summary);
     let delivered = state.sessions.send_settings(player_id);
-    let named = name.is_some();
     drop(state);
     // A panel shows these three settings and the device name, and it is not polling
     // any more.
@@ -748,17 +846,7 @@ async fn update_settings(
         );
     }
 
-    let mut response = json!({ "success": true });
-    if named {
-        response["nameRemembered"] = json!(name_remembered);
-        let stored_a_name = name.as_ref().is_some_and(Option::is_some);
-        if !name_remembered && stored_a_name {
-            // The panel does not have to guess: the rename is live but will not
-            // survive the reload that gives this device its fingerprint.
-            response["notice"] = json!(NAME_WITHOUT_DEVICE);
-        }
-    }
-    Json(response).into_response()
+    Json(settings_response(&name, &saved)).into_response()
 }
 
 /// Upgrades a request to a WebSocket.
