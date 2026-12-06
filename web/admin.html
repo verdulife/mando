@@ -7,6 +7,7 @@
   <meta name="theme-color" content="#0a0a0a">
   <title>Mando</title>
   <link rel="stylesheet" href="/styles.css">
+  <link rel="icon" type="image/svg+xml" href="/logo.svg">
   <script type="module" src="/components/mando-preview.js"></script>
   <script type="module" src="/layout-builder.js"></script>
 </head>
@@ -18,9 +19,12 @@
          the server answers. The address, the port and the pad backend live in the
          dialog, not here. -->
     <header class="flex items-center justify-between gap-4">
-      <div class="flex items-baseline gap-2">
-        <h1 class="text-2xl">Mando</h1>
-        <span id="app-version" class="text-sm text-muted"></span>
+      <div class="flex items-center gap-2.5">
+        <img src="/logo.svg" alt="" aria-hidden="true" class="h-8 w-auto shrink-0">
+        <div class="flex items-baseline gap-2">
+          <h1 class="text-2xl">Mando</h1>
+          <span id="app-version" class="text-sm text-muted"></span>
+        </div>
       </div>
       <div class="flex items-center gap-3">
         <!-- The Octocat mark is inline: no extra request, and it inherits the
