@@ -58,6 +58,7 @@ compartidas, que es lo que hace válida esta afirmación.
 | T13 | Vista previa en vivo en el panel admin: canal de solo lectura `/ws/admin` (snapshot, actualizaciones por cambio, `gone`, coalescencia de ejes a 30 Hz) y las cuatro direcciones del D-pad que el mando virtual no declaraba | S1 | inline | pendiente |
 | T14 | Panel de administración con los dispositivos como protagonistas: el estado en línea en la cabecera, la conexión tras un botón `+` con modal y el creador de layouts dentro de cada tarjeta | S1 | inline | pendiente |
 | T15 | Panel de administración afinado: el D-pad y los cuatro botones del dibujo se leen como botones, los sticks dejan de estar huecos, la cabecera se queda con el nombre, el estado vacío ofrece su propio botón y el pie trae la versión viva y el enlace al proyecto | S1 | inline | ✔ L40 |
+| T16 | Cabecera del panel: la versión junto al título, el enlace al repositorio como píldora con el Octocat antes del indicador de estado, y el pie fuera | S1 | inline | ✔ L41 |
 
 ## Log
 
@@ -2613,3 +2614,73 @@ tocó nada fuera de `web/` y del test de estáticos.
   WebSocket) con `fmt --all --check` y
   `clippy --workspace --all-targets -- -D warnings` limpios. `gamepad-source.svg`
   no se ha tocado.
+
+**L41 (T16: la versión junto al título y el repositorio como píldora en la
+cabecera, 2026-12-06):** dos retoques de cabecera. La versión deja el pie y se
+sienta al lado de `Mando`, más pequeña; el enlace al repositorio sube a la derecha
+de la cabecera, **antes** del indicador de en línea, con la marca oficial del
+Octocat en línea y forma de píldora. El pie se queda sin nada y desaparece.
+
+- **Cabecera resultante.** `<h1 class="text-2xl">Mando</h1>` y
+  `<span id="app-version" class="text-sm text-muted"></span>` dentro de un
+  `div.flex.items-baseline.gap-2` a la izquierda — la versión comparte línea base
+  con el título, que es lo que la deja «pegada» a él y no flotando—; a la derecha,
+  en este orden, el enlace `#source-link`, la píldora `#status-chip` y el `+`.
+- **La versión sigue viniendo del servidor.** `loadVersion()` se queda como
+  estaba: un `fetchStatus()` en `boot()`, y escribe `` `v${status.version}` `` en
+  `#app-version`. No hay número en el marcado (el test lo prohíbe buscando
+  `v0.1.0`) y si la petición falla el `span` se queda vacío, que es la misma
+  conducta prudente de antes: no enseñar una cifra que no puede sostener. Es el
+  único lector de `/api/status` en la carga; el diálogo sigue siendo el otro, al
+  abrirse.
+- **La píldora del repositorio.** `<a id="source-link">` con `target="_blank"`,
+  `rel="noreferrer"`, `aria-label="Abrir el repositorio de Mando en GitHub en una
+  pestaña nueva"` —la etiqueta visible, «GitHub», es corta, así que el nombre
+  accesible lo dice el `aria-label`— y una clase
+  `inline-flex items-center gap-2 px-3 py-1.5 bg-panel border border-panel-border
+  rounded-full text-sm text-muted hover:border-accent hover:text-text
+  transition-colors`: la misma forma y los mismos tokens que la píldora de
+  estado, para que las dos se lean como hermanas. La marca va inline, sin
+  petición extra: `<svg viewBox="0 0 24 24" width="16" height="16"
+  fill="currentColor" aria-hidden="true" focusable="false" class="shrink-0">` con
+  el `path` oficial del Octocat, exactamente el que se pidió. `fill="currentColor"`
+  hace que herede el `text-muted` y el `text-text` del hover, así que no se
+  inventó ningún color.
+- **El pie desaparece.** El `<footer>` con `#app-version` y «Código en GitHub» se
+  va entero, con su `pt-4`, su `border-t` y su `justify-between`. El contenedor
+  conserva `min-h-full flex flex-col gap-5` y `<main>` su `flex-1`: sin pie, el
+  `flex-1` ya no empuja nada, pero tampoco deja una franja vacía, porque el `gap`
+  solo separa a los dos hijos que quedan (cabecera y `main`).
+- **CSS y caché.** `./web/build-css.sh` regenerado:
+  `web/styles.css` = `fa0ec2024ca253ebf03d11570ecf67d3a4e798ee35bd43f11771ad912503b622`.
+  Comparado contra `HEAD` por conjuntos de selectores, la hoja gana **una** clase,
+  `items-baseline`, y no pierde ninguna (las del pie —`border-t`, `pt-4`,
+  `flex-wrap`— siguen usándose en otros sitios). `CACHE_NAME` sube a `mando-v9`.
+- **Tests.** El bloque del pie se reescribe y se separa en un test propio,
+  `crates/mando-server/tests/assets.rs::admin_header_carries_the_version_and_the_source_pill`,
+  porque entero no compilaba: el test original llegó a 138 líneas y `clippy`
+  (`too_many_lines`, 100) lo rechaza, y no se relaja un lint. El test nuevo recorta
+  la cabecera (`<header>`…`</header>`) y afirma, sobre esa rebanada:
+  `id="app-version"` dentro de la cabecera, `status.version` en el script, la
+  **ausencia** de `v0.1.0`, la **ausencia** de `<footer` en toda la página, y que
+  la URL del repositorio aparece **antes** que `id="status-chip"`. Sobre la
+  etiqueta de apertura del enlace: `rel="noreferrer"`, `target="_blank"`,
+  `aria-label="Abrir el repositorio…"` y `rounded-full`. Sobre el contenido de la
+  píldora: `<svg`, `viewBox="0 0 24 24"`, `fill="currentColor"`,
+  `aria-hidden="true"`, `focusable="false"` y el `d="M12 .297c-6.63` del Octocat.
+  El test de estructura conserva todas sus aserciones y solo cede el bloque de
+  cabecera. Entorno rojo observado en dos pasos: con el árbol de `HEAD` falla en
+  «the header must carry the element the running version is written into», que es
+  donde el `id="app-version"` estaba en el pie; ya con la cabecera nueva, el
+  propio test falló una vez en «the link keeps rel=noreferrer» por un error mío de
+  rebanada —cortaba la etiqueta justo en el `href`, dejando fuera `target` y
+  `rel`—, y se corrigió cortando la etiqueta de apertura completa hasta su `>`,
+  no relajando la aserción.
+- **Verificación.** `cargo run -p xtask -- ci` verde con **254 tests** (25
+  `mando-app`, 5 de AppImage, 11 de instalador, 1 de sonda real, 24 `mando-core`,
+  24 `mando-input`, 9 de integración de `mando-input`, 83 unitarios de
+  `mando-server`, 8 de admin, **12 de estáticos y QR** —once más el nuevo—, 8 de
+  descubrimiento, 3 de `health`, 10 de layouts, 2 de mando, 3 de rumble, 6 de status,
+  1 de avisos, 19 de WebSocket), con `fmt --all --check` y
+  `clippy --workspace --all-targets -- -D warnings` limpios. El único aviso es el
+  `unused field authors` del manifiesto, que ya estaba.

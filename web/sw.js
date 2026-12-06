@@ -9,7 +9,7 @@
 // `CACHE_NAME` es la palanca de versión: al subirla, `activate` borra las cachés
 // anteriores y los clientes recogen el frontend nuevo. Súbela siempre que cambien
 // `index.html`, `styles.css` o los componentes.
-const CACHE_NAME = 'mando-v8';
+const CACHE_NAME = 'mando-v9';
 const PRECACHE_ASSETS = [
   '/',
   '/index.html',

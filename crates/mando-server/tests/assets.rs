@@ -79,12 +79,12 @@ async fn admin_serves_the_admin_panel() {
 /// that opens the connect modal, and a chip that says nothing but whether the
 /// server answers.
 ///
-/// Red again when the panel is refined: the footer carries the running version,
-/// the empty state offers its own way to connect, and the artwork draws the eight
-/// D-pad and face buttons as buttons instead of clipped outlines. The footer is
-/// red while `app-version` does not exist, the empty-state block is red while its
-/// button does not, and the artwork is red while its `<mask>` and `mask="url(…)"`
-/// remain.
+/// Red again when the panel is refined: the empty state offers its own way to
+/// connect, and the artwork draws the eight D-pad and face buttons as buttons
+/// instead of clipped outlines. The empty-state block is red while its button does
+/// not exist, and the artwork is red while its `<mask>` and `mask="url(…)"`
+/// remain. The header itself is covered by
+/// [`admin_header_carries_the_version_and_the_source_pill`].
 #[tokio::test]
 async fn admin_serves_the_device_first_panel() {
     let reply = get("/admin").await;
@@ -153,25 +153,6 @@ async fn admin_serves_the_device_first_panel() {
         "the empty state must say, in Spanish, that no device is connected"
     );
 
-    // The footer: the running version and the way to the source. The version is
-    // read from `/api/status`, so the number never lives in the markup.
-    assert!(
-        body.contains("id=\"app-version\""),
-        "the footer must carry the element the running version is written into"
-    );
-    assert!(
-        body.contains("status.version"),
-        "the footer version must come from /api/status, never from the markup"
-    );
-    assert!(
-        !body.contains("v0.1.0"),
-        "the version must not be hardcoded in the panel"
-    );
-    assert!(
-        body.contains("https://github.com/verdulife/mando"),
-        "the footer must link to the project"
-    );
-
     // The QR and the URLs are fetched when the modal opens, so no timer stands in
     // for them any more.
     assert!(
@@ -197,6 +178,93 @@ async fn admin_serves_the_device_first_panel() {
         !artwork.contains("<mask") && !artwork.contains("mask=\"url("),
         "the D-pad and the face buttons must be drawn as buttons, so the artwork must carry no mask"
     );
+}
+
+/// Red in the tree this test was written against, where the panel carried the
+/// version and the source link in a footer: the first assertion fails because
+/// `app-version` is not inside `<header>`, and the footer assertion fails because
+/// the `<footer>` element still exists. Green only when the header holds, left to
+/// right, the title with the running version and then the source pill before the
+/// status chip, and the page has no footer at all.
+#[tokio::test]
+async fn admin_header_carries_the_version_and_the_source_pill() {
+    let reply = get("/admin").await;
+
+    assert_eq!(reply.status, StatusCode::OK);
+    let body = reply.text();
+
+    // The header, left to right: the title followed by the running version, and on
+    // the right the link to the source before the status chip. The version is read
+    // from `/api/status`, so the number never lives in the markup.
+    let header_start = body.find("<header").expect("the panel needs a header");
+    let header_end = body.find("</header>").expect("the header must close") + "</header>".len();
+    let header = &body[header_start..header_end];
+
+    assert!(
+        header.contains("id=\"app-version\""),
+        "the header must carry the element the running version is written into"
+    );
+    assert!(
+        body.contains("status.version"),
+        "the version must come from /api/status, never from the markup"
+    );
+    assert!(
+        !body.contains("v0.1.0"),
+        "the version must not be hardcoded in the panel"
+    );
+    assert!(
+        !body.contains("<footer"),
+        "the footer must be gone: the version and the source link live in the header"
+    );
+
+    // The source pill, before the status chip, with the Octocat mark inline.
+    let link_at = header
+        .find("https://github.com/verdulife/mando")
+        .expect("the header must link to the project");
+    let chip_at = header
+        .find("id=\"status-chip\"")
+        .expect("the header must carry the status chip");
+    assert!(
+        link_at < chip_at,
+        "the source pill must sit before the status chip"
+    );
+
+    let tag_at = header
+        .rfind("<a ")
+        .expect("the source link must be an anchor");
+    let tag_end = tag_at + header[tag_at..].find('>').expect("the anchor must open") + 1;
+    let tag = &header[tag_at..tag_end];
+    assert!(
+        tag.contains("rel=\"noreferrer\""),
+        "the link keeps rel=noreferrer"
+    );
+    assert!(
+        tag.contains("target=\"_blank\""),
+        "the link opens in a new tab"
+    );
+    assert!(
+        tag.contains("aria-label=\"Abrir el repositorio"),
+        "the visible label may be short, so the link names what it opens"
+    );
+    assert!(
+        tag.contains("rounded-full"),
+        "the source link is a pill, like the status chip"
+    );
+
+    let pill = &header[link_at..chip_at];
+    for mark in [
+        "<svg",
+        "viewBox=\"0 0 24 24\"",
+        "fill=\"currentColor\"",
+        "aria-hidden=\"true\"",
+        "focusable=\"false\"",
+        "d=\"M12 .297c-6.63",
+    ] {
+        assert!(
+            pill.contains(mark),
+            "the pill must draw the official mark inline: {mark} is missing"
+        );
+    }
 }
 
 #[tokio::test]
