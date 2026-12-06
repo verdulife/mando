@@ -17,20 +17,19 @@ const STICK_TRAVEL = 18
 
 // Layout code → id in the artwork.
 //
-// Two families name the same four face buttons: the wire codes `BA`/`BB`/`BX`/`BY`
-// that a `mando-button` sends, and the refs `A`/`B`/`X`/`Y` that `mando-pad`
-// dispatches in `abxy`/`ab`/`abx` mode. The shipped layouts use the pad
-// containers, so both families must light the same element — otherwise a face
-// button does nothing on every layout that ships.
+// Exactly one code per element, on purpose. `_paint` walks this table and asks of
+// each entry whether its code is held, so two codes claiming one element would let
+// the order of these lines decide the picture: the entry nobody is holding would
+// repaint the element off right after the entry that lit it.
+//
+// The second family of names — the refs `mando-pad` dispatches — is folded into
+// these codes by `canonicalCode` before anything is looked up here; it never gets
+// a line of its own.
 const BUTTON_TARGETS = {
   BA: 'BBottom',
-  A: 'BBottom',
   BB: 'BRight',
-  B: 'BRight',
   BX: 'BLeft',
-  X: 'BLeft',
   BY: 'BTop',
-  Y: 'BTop',
   LB: 'L1',
   RB: 'R1',
   LT: 'L2',
@@ -43,6 +42,22 @@ const BUTTON_TARGETS = {
   RIGHT: 'DRight',
   L3: 'LStickOutline',
   R3: 'RStickOutline'
+}
+
+// The other spelling of the four face buttons: `A`/`B`/`X`/`Y` are the refs
+// `mando-pad` dispatches in `abxy`/`ab`/`abx` mode.
+//
+// The catalogue codes are canonical because they are the ones a layout can name:
+// `web/layouts/diccionario.js` declares `BA`/`BB`/`BX`/`BY` and gives them the face
+// button labels, and `grid-engine.js` hands that code to a `mando-button` as its
+// name, while a ref is an internal detail of one component that no layout ever
+// spells. Both reach the panel — a layout the builder wrote sends the codes, a
+// shipped one sends the refs — so the ref has to be spelled the canonical way
+// before the table above can answer with its element.
+const CANONICAL_CODES = { A: 'BA', B: 'BB', X: 'BX', Y: 'BY' }
+
+function canonicalCode(code) {
+  return CANONICAL_CODES[code] || code
 }
 
 // Buttons that are an outline only: they light up their stroke, not their fill.
@@ -187,7 +202,10 @@ class MandoPreview extends HTMLElement {
 
   _paint() {
     if (!this._ready) return
-    const pressed = new Set(this._state.buttons || [])
+    // One spelling per button before anything is looked up: the panel receives
+    // whatever the layout emitted, and the table above only knows the canonical
+    // code of each element.
+    const pressed = new Set((this._state.buttons || []).map(canonicalCode))
     const axes = this._state.axes || {}
 
     for (const [code, id] of Object.entries(BUTTON_TARGETS)) {

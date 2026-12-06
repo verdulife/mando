@@ -442,27 +442,115 @@ fn button_targets(source: &str) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// Red when the preview only understands the `B?` family: the shipped layouts use
-/// the pad containers (`AB`, `AX`, `AY`), and `mando-pad` dispatches the refs it
-/// renders — `A`, `B`, `X`, `Y` — so on every layout that ships a face button
-/// lights nothing. Red in the tree this test was written against.
+/// The `REF: 'code'` entries of the preview component's face-button alias map.
+fn canonical_codes(source: &str) -> BTreeMap<String, String> {
+    const MARKER: &str = "const CANONICAL_CODES = {";
+    let Some(start) = source.find(MARKER) else {
+        return BTreeMap::new();
+    };
+    let rest = &source[start + MARKER.len()..];
+    let body = &rest[..rest.find('}').expect("el mapa de alias termina")];
+    body.split(',')
+        .filter_map(|entry| {
+            let (reference, code) = entry.split_once(':')?;
+            Some((
+                reference.trim().to_owned(),
+                code.trim().trim_matches('\'').to_owned(),
+            ))
+        })
+        .collect()
+}
+
+/// One file of the frontend, read from the tree the binary embeds.
+fn frontend(relative: &str) -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../web")
+        .join(relative);
+    std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("no se pudo leer {}: {error}", path.display()))
+}
+
+/// The `CODE: { type: "kind" }` entries of the catalogue the layout builder draws
+/// its palette from.
+///
+/// One entry per line, which is the shape `web/layouts/diccionario.js` has: a line
+/// this parser cannot read is a line that changed shape, so it fails loudly
+/// instead of leaving a code unaudited.
+fn catalogue(source: &str) -> BTreeMap<String, String> {
+    let mut entries = BTreeMap::new();
+    for line in source.lines() {
+        let Some((code, rest)) = line.split_once(": {") else {
+            continue;
+        };
+        let Some(kind) = rest.split_once("type: \"").map(|(_, tail)| tail) else {
+            continue;
+        };
+        let Some(kind) = kind.split_once('"').map(|(kind, _)| kind) else {
+            continue;
+        };
+        let code = code.trim();
+        if code.is_empty()
+            || !code
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+        {
+            continue;
+        }
+        entries.insert(code.to_owned(), kind.to_owned());
+    }
+    assert!(
+        entries.len() > 10,
+        "el diccionario tiene que declarar el catálogo entero: {entries:?}"
+    );
+    entries
+}
+
+/// The layout codes one catalogue entry can put on the wire.
+///
+/// A `button` sends its own code, because `grid-engine.js` names the component
+/// after the code of the cell. The four pad containers dispatch the refs
+/// `mando-pad` renders. `dpad` sends `dpadVert`/`dpadHorz`, which the session turns
+/// into the four directions before anything else sees them. A joystick sends axes,
+/// which reach the preview as axes and never as buttons.
+fn emitted_codes(code: &str, kind: &str) -> Vec<String> {
+    let refs: &[&str] = match kind {
+        "ab" => &["A", "B"],
+        "abx" => &["A", "B", "X"],
+        "abxy" => &["A", "B", "X", "Y"],
+        "dpad" => &["UP", "DOWN", "LEFT", "RIGHT"],
+        "button" => return vec![code.to_owned()],
+        _ => &[],
+    };
+    refs.iter()
+        .map(|reference| (*reference).to_owned())
+        .collect()
+}
+
+/// Red when the preview only understands one of the two families: the shipped
+/// layouts use the pad containers (`AB`, `AX`, `AY`), and `mando-pad` dispatches
+/// the refs it renders — `A`, `B`, `X`, `Y` — while a layout the builder wrote
+/// places `mando-button`s, which send the catalogue codes `BA`/`BB`/`BX`/`BY`.
+/// Both spellings have to name the same element of the drawing.
 #[tokio::test]
 async fn the_preview_lights_a_face_button_sent_as_a_pad_reference() {
     let component = get("/components/mando-preview.js").await;
     assert_eq!(component.status, StatusCode::OK);
-    let mapping = button_targets(&component.text());
+    let source = component.text();
+    let mapping = button_targets(&source);
+    let aliases = canonical_codes(&source);
 
     // The artwork's geometry: BTop is Y, BRight is B, BBottom is A, BLeft is X.
-    for (code, target) in [
-        ("BA", "BBottom"),
-        ("A", "BBottom"),
-        ("BB", "BRight"),
-        ("B", "BRight"),
-        ("BX", "BLeft"),
-        ("X", "BLeft"),
-        ("BY", "BTop"),
-        ("Y", "BTop"),
+    for (code, reference, target) in [
+        ("BA", "A", "BBottom"),
+        ("BB", "B", "BRight"),
+        ("BX", "X", "BLeft"),
+        ("BY", "Y", "BTop"),
     ] {
+        assert_eq!(
+            aliases.get(reference).map(String::as_str),
+            Some(code),
+            "la referencia {reference} tiene que plegarse al código canónico {code}"
+        );
         assert_eq!(
             mapping.get(code).map(String::as_str),
             Some(target),
@@ -471,11 +559,159 @@ async fn the_preview_lights_a_face_button_sent_as_a_pad_reference() {
     }
     assert_eq!(
         mapping.len(),
-        20,
-        "dieciséis códigos de layout más las cuatro referencias del pad: {mapping:?}"
+        16,
+        "un código por elemento del dibujo: {mapping:?}"
     );
     assert_eq!(mapping.get("UP").map(String::as_str), Some("DUp"));
     assert_eq!(mapping.get("R3").map(String::as_str), Some("RStickOutline"));
+}
+
+/// Red in the tree this test was written against, where `BUTTON_TARGETS` gave one
+/// element two codes — `BA` and `A` both `BBottom`, and the three other face
+/// buttons the same. `_paint` walks the table in order and paints every entry from
+/// its own code, so the unheld alias that follows a held one repaints the element
+/// off: pressing `BA` painted `BBottom` and then `A` cleared it, which is why a
+/// face button on a layout the builder wrote lit nothing. Green only when every
+/// element of the drawing is named by exactly one code of the table and the other
+/// family is folded in before the lookup.
+#[tokio::test]
+async fn the_preview_names_one_element_per_code() {
+    let component = get("/components/mando-preview.js").await;
+    assert_eq!(component.status, StatusCode::OK);
+    let source = component.text();
+    let mapping = button_targets(&source);
+    let aliases = canonical_codes(&source);
+
+    let mut claimed: BTreeMap<&str, &str> = BTreeMap::new();
+    for (code, target) in &mapping {
+        if let Some(previous) = claimed.insert(target.as_str(), code.as_str()) {
+            panic!(
+                "{target} lo encienden {previous} y {code}: el orden de la tabla decidiría \
+                 la imagen y el código que llega después apagaría el que se está pulsando"
+            );
+        }
+    }
+
+    // An alias folds a reference into the table, so it cannot also be a key of the
+    // table and it cannot name an element nobody paints.
+    for (reference, code) in &aliases {
+        assert!(
+            !mapping.contains_key(reference),
+            "{reference} está en las dos tablas: se plegaría dos veces"
+        );
+        assert!(
+            mapping.contains_key(code),
+            "{reference} se pliega a {code}, que la tabla no conoce"
+        );
+    }
+    assert_eq!(
+        aliases.len(),
+        4,
+        "las cuatro referencias del pad: {aliases:?}"
+    );
+}
+
+/// The audit of every button code a layout can produce, as a test.
+///
+/// The panel lights the drawing from the code it receives, so a code with no
+/// target is a button that does nothing and says nothing: that is how `BA`/`BX`
+/// were dead. This walks the catalogue the layout builder draws its palette from,
+/// expands each entry into the codes it can actually put on the wire, and checks
+/// every one of them against the preview's tables and the artwork's ids. Red when
+/// a code the catalogue declares has no element, when the preview paints an id the
+/// artwork does not carry, or when a shipped layout names a token the catalogue
+/// does not declare.
+#[tokio::test]
+async fn every_button_code_the_layouts_can_emit_lights_an_element_of_the_preview() {
+    let component = get("/components/mando-preview.js").await;
+    assert_eq!(component.status, StatusCode::OK);
+    let source = component.text();
+    let mapping = button_targets(&source);
+    let aliases = canonical_codes(&source);
+    let artwork = get("/preview/gamepad.svg").await.text();
+
+    // The full table: every code a layout can produce, and the element it lights.
+    // The four references are the refs `mando-pad` dispatches; the rest are
+    // catalogue codes.
+    let expected = [
+        ("A", "BBottom"),
+        ("B", "BRight"),
+        ("X", "BLeft"),
+        ("Y", "BTop"),
+        ("BA", "BBottom"),
+        ("BB", "BRight"),
+        ("BX", "BLeft"),
+        ("BY", "BTop"),
+        ("LB", "L1"),
+        ("RB", "R1"),
+        ("LT", "L2"),
+        ("RT", "R2"),
+        ("SE", "LMeta"),
+        ("ST", "RMeta"),
+        ("UP", "DUp"),
+        ("DOWN", "DDown"),
+        ("LEFT", "DLeft"),
+        ("RIGHT", "DRight"),
+        ("L3", "LStickOutline"),
+        ("R3", "RStickOutline"),
+    ];
+
+    let catalogue = catalogue(&frontend("layouts/diccionario.js"));
+    let mut audited: BTreeMap<String, String> = BTreeMap::new();
+    for (code, kind) in &catalogue {
+        for emitted in emitted_codes(code, kind) {
+            let canonical = aliases
+                .get(&emitted)
+                .cloned()
+                .unwrap_or_else(|| emitted.clone());
+            let element = mapping.get(&canonical).unwrap_or_else(|| {
+                panic!("el código {emitted} ({code}: {kind}) no enciende nada en la vista previa")
+            });
+            assert!(
+                artwork.contains(&format!("id=\"{element}\"")),
+                "{emitted} se pinta en {element}, que el dibujo no tiene"
+            );
+            audited.insert(emitted, element.clone());
+        }
+    }
+    let documented: BTreeMap<String, String> = expected
+        .iter()
+        .map(|(code, element)| ((*code).to_owned(), (*element).to_owned()))
+        .collect();
+    assert_eq!(audited, documented, "la tabla del catálogo entero");
+
+    // The table lights nothing else: an element for a code no layout can emit is
+    // a code that never arrives, not an extra target.
+    for code in mapping.keys() {
+        assert!(
+            audited.keys().any(|emitted| emitted == code),
+            "{code} está en la tabla y ningún layout lo emite"
+        );
+    }
+
+    // Every token of every shipped layout is a catalogue entry, so nothing that
+    // ships renders as an empty cell silently.
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/layouts");
+    let mut layouts = 0;
+    for entry in std::fs::read_dir(&dir).expect("the shipped layouts are in web/layouts") {
+        let path = entry.expect("readable entry").path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        layouts += 1;
+        let body = std::fs::read_to_string(&path).expect("readable layout");
+        let layout: serde_json::Value = serde_json::from_str(&body).expect("a layout is JSON");
+        for row in layout["areas"].as_array().expect("a layout has areas") {
+            for token in row.as_str().expect("a row is a string").split_whitespace() {
+                assert!(
+                    token == "--" || catalogue.contains_key(token),
+                    "{} nombra {token}, que el catálogo no declara",
+                    path.display()
+                );
+            }
+        }
+    }
+    assert_eq!(layouts, 9, "los nueve layouts que se entregan");
 }
 
 /// Red in the tree this test was written against: the page was capped at

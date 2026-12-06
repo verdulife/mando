@@ -65,6 +65,7 @@ compartidas, que es lo que hace válida esta afirmación.
 | T20 | Nombre por dispositivo: lápiz en cada tarjeta, campo en el sitio, validación en el servidor y persistencia junto al layout | S1 | inline | ✔ L45, L46 |
 | T21 | Tarjeta de dispositivo rediseñada y selector de layouts como modal con miniaturas: el número en un squircle, el nombre como línea secundaria, el panel de información del dispositivo, sonido y vibración como iconos con el estado dibujado, y cada layout dibujado por el motor de rejilla real | S1 | inline | ✔ L47 |
 | T22 | Mandos numerados por posición: el número que se lee es 1..N (campo derivado `number`), `playerId` sigue siendo la identidad, el panel repinta tras un desconectado y el saludo conserva el número del momento | S1 | inline | ✔ L48 |
+| T23 | Vista previa del panel: un botón de cara emitido con el código del catálogo (`BA`, `BB`, `BX`, `BY`) vuelve a encender su elemento del dibujo, con un código por elemento y las referencias del pad plegadas al código canónico antes de pintar | S1 | inline | ✔ L49 |
 
 ## Log
 
@@ -3393,6 +3394,93 @@ en el roster, continua por construcción; `playerId` no se toca.
   `mando-app`, 5 de AppImage, 11 de instalador, 1 de sonda real, 24 `mando-core`,
   24 `mando-input`, 9 de integración de `mando-input`, 92 unitarios de
   `mando-server`, 11 de admin, 21 de estáticos y QR, 8 de descubrimiento, 3 de
+  `health`, 10 de layouts, 3 de logo, 2 de mando, 3 de rumble, 6 de status, 1 de
+  avisos, 25 de WebSocket), con `fmt --all --check` y
+  `clippy --workspace --all-targets -- -D warnings` limpios y sin ningún `#[allow]`
+  nuevo. El árbol se deja sin commitear por indicación del encargo.
+
+**L49 (T23: un botón de cara pulsado se enciende en la vista previa con las dos
+familias de nombres, 2026-12-06):** el fallo no estaba ni en el teléfono ni en el
+servidor, sino en el último eslabón: la vista previa del panel.
+
+- **La cadena, medida eslabón por eslabón.** `grid-engine.js:61` pone al
+  `mando-button` el código de su celda como `name`, `mando-button.js` lo emite en
+  el `button-down`, `mando-gamepad.js:133` lo manda tal cual en el `button_down`,
+  `session.rs:371` lo guarda en `buttons`, `session.rs:477` lo publica en
+  `PadView::buttons`, `admin.rs` lo envía en el mensaje `pad` y `admin.html:549` lo
+  pasa a la vista previa. Todos los eslabones conservan `BA`: el test nuevo
+  `a_face_button_sent_as_a_layout_code_reaches_the_panel_and_the_pad` está verde en
+  el árbol sin el arreglo. El eslabón que lo tiraba es
+  `web/components/mando-preview.js:193-196` (en el árbol anterior al cambio).
+- **La causa, exacta.** `BUTTON_TARGETS` daba dos códigos al mismo elemento (`BA` y
+  `A` ambos a `BBottom`, y los otros tres botones de cara igual), y `_paint` recorre
+  la tabla en el orden de sus líneas decidiendo `on = pressed.has(code)` para cada
+  entrada. Con `BA` pulsado, la entrada `BA` pintaba `BBottom` encendido y la
+  entrada siguiente, `A`, que nadie pulsa, lo repintaba apagado
+  (`_paintElement('BBottom', { fill: '' })`). El resultado dependía del orden de la
+  tabla: `A`/`B`/`X`/`Y` funcionaban porque para esas el código pulsado es el último
+  de su pareja, y `BA`/`BB`/`BX`/`BY` no encendían nada nunca. Cuatro botones
+  muertos, y el mismo fallo latente para cualquier alias futuro.
+- **El arreglo, en el panel.** La tabla se queda con un código por elemento (los
+  dieciséis del catálogo) y el otro nombre se pliega al canónico antes de mirar:
+  `CANONICAL_CODES = { A: 'BA', B: 'BB', X: 'BX', Y: 'BY' }` y `canonicalCode()`,
+  aplicados en `_paint` sobre el conjunto de códigos pulsados. Un elemento se pinta
+  exactamente una vez por fotograma, así que el orden de la tabla ya no puede
+  decidir la imagen. **La familia canónica es la del catálogo** (`BA`/`BB`/`BX`/`BY`)
+  porque es la única que un layout puede nombrar: `web/layouts/diccionario.js` los
+  declara como entradas `button` con la etiqueta de la cara, y `grid-engine.js`
+  entrega ese código al componente; `A`/`B`/`X`/`Y` son referencias internas que
+  `mando-pad` dibuja y despacha, y no existen en el diccionario. Se descartó
+  normalizar en el servidor porque el canal `/ws/admin` ya documenta —y el test
+  `a_face_button_sent_as_a_pad_reference_reaches_the_panel_unchanged` fija desde
+  T13— que el panel ve exactamente el código que emitió el teléfono.
+- **La auditoría, en tabla y como test.** Código → elemento: `BA`→`BBottom`,
+  `A`→`BBottom`, `BB`→`BRight`, `B`→`BRight`, `BX`→`BLeft`, `X`→`BLeft`,
+  `BY`→`BTop`, `Y`→`BTop`, `LB`→`L1`, `RB`→`R1`, `LT`→`L2`, `RT`→`R2`,
+  `SE`→`LMeta`, `ST`→`RMeta`, `UP`→`DUp`, `DOWN`→`DDown`, `LEFT`→`DLeft`,
+  `RIGHT`→`DRight`, `L3`→`LStickOutline`, `R3`→`RStickOutline`. Veinte códigos, y
+  los veinte tienen destino: los doce del catálogo (`diccionario.js`: `BA`, `BB`,
+  `BX`, `BY`, `LB`, `RB`, `LT`, `RT`, `SE`, `ST`, `L3`, `R3`), las cuatro
+  referencias que despachan los contenedores `ab`/`abx`/`abxy` y las cuatro
+  direcciones en que la sesión convierte `dpadVert`/`dpadHorz`. Ningún código del
+  catálogo se queda sin elemento, y ningún elemento se queda con dos códigos.
+- **Tests.** (1) `every_button_code_the_layouts_can_emit_lights_an_element_of_the_preview`
+  (estáticos) recorre el catálogo que sirve el árbol, expande cada entrada a los
+  códigos que puede emitir, los resuelve con las dos tablas del componente y exige
+  que el id exista en `preview/gamepad.svg`; además comprueba que los nueve layouts
+  entregados sólo nombran tokens del catálogo. Rojo si un código del catálogo no
+  tiene destino, si la tabla pinta un id que el dibujo no trae o si un layout nombra
+  un token que el diccionario no declara. (2)
+  `the_preview_names_one_element_per_code` (estáticos) es el guardián del fallo:
+  falla en cuanto dos códigos de `BUTTON_TARGETS` reclaman el mismo elemento —en el
+  árbol anterior fallaba con «`BBottom` lo encienden `A` y `BA`»— y comprueba además
+  que un alias no sea clave de la tabla ni apunte a un elemento que la tabla no
+  conozca. (3) `the_preview_lights_a_face_button_sent_as_a_pad_reference`
+  (estáticos, reescrito) mantiene la intención de T13 —las dos familias encienden el
+  mismo elemento— pero ahora por el pliegue: `aliases[A] == BA` y
+  `mapping[BA] == BBottom`. (4)
+  `a_face_button_sent_as_a_layout_code_reaches_the_panel_and_the_pad` (admin) abre
+  un `/ws/admin` y un teléfono, pulsa `BA` y `BX` y exige que el mensaje `pad`
+  llegue con `buttons: ["BA"]`/`["BX"]` y que el mando virtual reciba `A`/`X` y sus
+  sueltas; es el test que el encargo pedía como mínimo, y en el árbol anterior ya
+  estaba verde: es la prueba de que el servidor no era el eslabón.
+- **Comprobación diferencial fuera de la suite.** No hay motor de JavaScript en CI,
+  así que el comportamiento del panel se afirma sobre el fichero servido, como ya
+  hacen los estáticos. Para no dejar sólo esa prueba, se aplicó la misma regla de
+  pintado a las tablas reales del árbol anterior y del actual sobre los veinte
+  códigos: `A`, `B`, `X`, `Y`, `LB`, `RB`, `LT`, `RT`, `SE`, `ST`, `UP`, `DOWN`,
+  `LEFT`, `RIGHT`, `L3` y `R3` pintan lo mismo antes y después, y sólo cambian
+  `BA`/`BB`/`BX`/`BY`, que antes no encendían nada y ahora encienden `BBottom`,
+  `BRight`, `BLeft` y `BTop`. Ninguna otra diferencia.
+- **CSS y caché.** El motor fijado (Tailwind `4.3.5`) produce byte a byte el mismo
+  `web/styles.css` que está commiteado (mismo `sha256`), así que la hoja no se toca
+  pese a las palabras nuevas de los comentarios. `CACHE_NAME` sube de `mando-v22` a
+  `mando-v23`. `node --check` limpio en `web/components/mando-preview.js` y en
+  `web/sw.js`.
+- **Verificación.** `cargo run -p xtask -- ci` verde con **287 tests** (25
+  `mando-app`, 5 de AppImage, 11 de instalador, 1 de sonda real, 24 `mando-core`,
+  24 `mando-input`, 9 de integración de `mando-input`, 92 unitarios de
+  `mando-server`, 12 de admin, 23 de estáticos y QR, 8 de descubrimiento, 3 de
   `health`, 10 de layouts, 3 de logo, 2 de mando, 3 de rumble, 6 de status, 1 de
   avisos, 25 de WebSocket), con `fmt --all --check` y
   `clippy --workspace --all-targets -- -D warnings` limpios y sin ningún `#[allow]`

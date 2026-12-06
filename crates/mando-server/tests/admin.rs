@@ -710,6 +710,51 @@ async fn a_face_button_sent_as_a_pad_reference_reaches_the_panel_unchanged() {
     );
 }
 
+/// Red when the server stops carrying the layout codes a `mando-button` sends.
+///
+/// A button placed in the layout builder carries the catalogue code of its cell
+/// (`grid-engine.js` sets `name` to the code, `mando-button.js` sends it), so
+/// `BA`/`BX` are what the phone emits — and `PadView::buttons` is the only thing
+/// the admin preview lights the drawing from. A session that respelled or dropped
+/// them left a face button that did nothing in the panel while the pad worked,
+/// which is exactly the pair of symptoms this test separates: the code has to
+/// arrive unchanged *and* reach the controller.
+#[tokio::test]
+async fn a_face_button_sent_as_a_layout_code_reaches_the_panel_and_the_pad() {
+    let server = start().await;
+    let mut admin = connect_admin(server.port).await;
+    let _snapshot = next_json(&mut admin).await;
+    let (mut phone, _id) = connect_phone(server.port).await;
+
+    let mut expected: Vec<String> = Vec::new();
+    for (code, button) in [("BA", "A"), ("BX", "X")] {
+        let frame = |kind: &str| json!({"type": kind, "button": code}).to_string().into();
+        phone
+            .send(Message::Text(frame("button_down")))
+            .await
+            .unwrap();
+        let pressed = next_matching(&mut admin, |message| {
+            message["type"] == "pad" && message["buttons"] == json!([code])
+        })
+        .await;
+        assert_eq!(pressed["playerId"], 1, "{code} names this pad");
+        expected.push(format!("{button}:true"));
+
+        phone.send(Message::Text(frame("button_up"))).await.unwrap();
+        next_matching(&mut admin, |message| {
+            message["type"] == "pad" && message["buttons"] == json!([])
+        })
+        .await;
+        expected.push(format!("{button}:false"));
+
+        assert_eq!(
+            server.pad_events(),
+            expected,
+            "{code} tiene que llegar al mando virtual como {button}"
+        );
+    }
+}
+
 /// The rename request the panel sends, in the shape `update_settings` accepts.
 async fn rename(server: &Server, player_id: u8, body: &str) -> axum::http::StatusCode {
     let request = Request::builder()
