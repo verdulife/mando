@@ -51,8 +51,8 @@ const OUTLINE_TARGETS = new Set(['LStickOutline', 'RStickOutline'])
 // Triggers show pressure, so they get their own treatment.
 const TRIGGER_TARGETS = new Set(['L2', 'R2'])
 
-const PRESSED_FILL = 'rgba(59, 130, 246, 0.85)'
-const PRESSED_STROKE = '#1d4ed8'
+const PRESSED_FILL = 'rgba(96, 165, 250, 0.9)'
+const PRESSED_STROKE = '#93c5fd'
 const PRESSED_STROKE_WIDTH = '5'
 
 // One shared copy of the artwork for every instance on the page.
@@ -139,11 +139,11 @@ class MandoPreview extends HTMLElement {
     style.textContent = `
       :host {
         display: block;
-        background: #f8fafc;
         border-radius: 0.75rem;
         padding: 0.75rem;
+        color: #e6e9ef;
       }
-      p { color: #b91c1c; font-size: 0.8rem; text-align: center; }
+      p { color: #f87171; font-size: 0.8rem; text-align: center; }
     `
     const message = document.createElement('p')
     message.textContent = 'No se pudo cargar la vista previa.'
@@ -152,15 +152,16 @@ class MandoPreview extends HTMLElement {
 
   async _build() {
     const markup = await artwork()
-    // The light card is part of the component: the artwork draws with dark
-    // strokes and would be unreadable straight on the dark panel.
+    // The artwork draws its strokes with `currentColor`, so `color` here is what
+    // makes the controller light on the dark panel; there is no card behind it by
+    // design, the panel is the background.
     const style = document.createElement('style')
     style.textContent = `
       :host {
         display: block;
-        background: #f8fafc;
         border-radius: 0.75rem;
         padding: 0.5rem;
+        color: #e6e9ef;
       }
       .frame { display: block; }
       svg { display: block; width: 100%; height: auto; }

@@ -4,6 +4,13 @@
 //! when this machine cannot create virtual pads: skipping silently would hide
 //! the only thing that proves a client gets a real controller.
 //!
+//! No test resolves "the Xbox 360 pad" by name. This machine may already own
+//! pads with exactly that name, vendor, product and version — the user's
+//! `mando serve` creates them — so each test snapshots the identity directories
+//! *before* creating its own and works on the one that was not there, the same
+//! approach `crate::probe` uses. Resolving by name is what made this whole file
+//! fail whenever the application was running.
+//!
 //! Each test states, in its own comment, the environment that turns it red.
 
 #![cfg(target_os = "linux")]
@@ -27,8 +34,9 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Serialises the tests of this file.
 ///
-/// They all look for *the* Xbox 360 pad in sysfs, so two running at once would
-/// each see the other's device and fail for the wrong reason.
+/// Two at once would each create a device the other has to classify as foreign,
+/// and the force-feedback test would see effects delivered around both. The lock
+/// keeps the sysfs picture small enough to reason about.
 fn exclusive() -> MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
     LOCK.lock()
@@ -79,17 +87,82 @@ fn xbox360_directories() -> Vec<PathBuf> {
     directories
 }
 
-fn wait_for_identity() -> PathBuf {
+/// How long the kernel gets to report the marker press that settles ownership.
+const MARK_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// The device this test just created, identified by set difference.
+///
+/// Name and identity cannot tell two Mando pads apart: the server the user is
+/// running creates a device with exactly the same name, vendor, product and
+/// version, so "the Xbox 360 pad in sysfs" may be somebody else's. The identity
+/// that does hold is temporal — ours is the one that was not published before
+/// this test created its pad — which is the rule `crate::probe` follows too.
+///
+/// A phone connecting in the same instant makes two devices appear in that
+/// window. Then the handle itself settles it: pressing A on this pad and seeing
+/// which event node reports `BTN_SOUTH` is the only statement the kernel makes
+/// about which device a descriptor owns, and it names our own, never "whichever
+/// appeared last".
+fn own_device(pad: &mut UinputPad, foreign: &[PathBuf]) -> PathBuf {
     let deadline = Instant::now() + TIMEOUT;
     loop {
-        if let Some(directory) = xbox360_directories().into_iter().next() {
-            return directory;
+        let candidates: Vec<PathBuf> = xbox360_directories()
+            .into_iter()
+            .filter(|directory| !foreign.contains(directory))
+            .collect();
+        if let [only] = candidates.as_slice() {
+            // The common case: the pad created above is the only new device, so it
+            // is ours without asking the kernel anything else.
+            return only.clone();
+        }
+        if !candidates.is_empty() {
+            if let Some(own) = identify(pad, &candidates) {
+                return own;
+            }
         }
         assert!(
             Instant::now() < deadline,
-            "no device named {NAME} appeared in /sys/class/input within {TIMEOUT:?}"
+            "no device appeared that was not published before the pad was created; \
+             already present: {foreign:?}"
         );
         std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Which of `candidates` belongs to `pad`, decided by the pad itself.
+///
+/// The marker is pressed and released on the handle, so the pad is left exactly as
+/// the caller expects to find it.
+fn identify(pad: &mut UinputPad, candidates: &[PathBuf]) -> Option<PathBuf> {
+    let nodes: Vec<(PathBuf, Device)> = candidates
+        .iter()
+        .map(|directory| (directory.clone(), open_event_node(directory)))
+        .collect();
+    pad.set_button(PadButton::A, true)
+        .expect("the marker press is sent");
+    let own = wait_for_marker(&nodes, KeyCode::BTN_SOUTH).map(|index| nodes[index].0.clone());
+    pad.set_button(PadButton::A, false)
+        .expect("the marker release is sent");
+    own
+}
+
+/// The index of the candidate reporting `key` as pressed, or [`None`] when none
+/// does within [`MARK_TIMEOUT`].
+fn wait_for_marker(nodes: &[(PathBuf, Device)], key: KeyCode) -> Option<usize> {
+    let deadline = Instant::now() + MARK_TIMEOUT;
+    loop {
+        for (index, (_directory, device)) in nodes.iter().enumerate() {
+            if device
+                .get_key_state()
+                .is_ok_and(|state| state.contains(key))
+            {
+                return Some(index);
+            }
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -183,8 +256,9 @@ fn every_dpad_direction_reaches_the_kernel_as_its_own_btndpad_key() {
     let _guard = exclusive();
     require_uinput();
 
+    let foreign = xbox360_directories();
     let mut pad = UinputPad::open().expect("a pad");
-    let directory = wait_for_identity();
+    let directory = own_device(&mut pad, &foreign);
     let device = open_event_node(&directory);
 
     let declared = device
@@ -234,8 +308,9 @@ fn the_edges_a_dpad_axis_resolves_to_reach_the_kernel() {
     let _guard = exclusive();
     require_uinput();
 
+    let foreign = xbox360_directories();
     let mut pad = UinputPad::open().expect("a pad");
-    let directory = wait_for_identity();
+    let directory = own_device(&mut pad, &foreign);
     let device = open_event_node(&directory);
 
     apply(&mut pad, "dpadVert", 1.0);
@@ -294,8 +369,9 @@ fn the_created_device_reports_the_xbox_360_identity() {
     let _guard = exclusive();
     require_uinput();
 
-    let pad = UinputPad::open().expect("the kernel accepts a new virtual pad");
-    let directory = wait_for_identity();
+    let foreign = xbox360_directories();
+    let mut pad = UinputPad::open().expect("the kernel accepts a new virtual pad");
+    let directory = own_device(&mut pad, &foreign);
 
     assert_eq!(read_text(&directory.join("name")).as_deref(), Some(NAME));
     assert_eq!(
@@ -338,16 +414,21 @@ fn dropping_the_pad_destroys_the_device() {
     let _guard = exclusive();
     require_uinput();
 
-    let pad = UinputPad::open().expect("a pad");
-    let directory = wait_for_identity();
+    let foreign = xbox360_directories();
+    let mut pad = UinputPad::open().expect("a pad");
+    let directory = own_device(&mut pad, &foreign);
     assert!(directory.exists());
 
     drop(pad);
 
     wait_until_gone(&directory);
+    // Only this test's own device is claimed: another phone may connect or
+    // disconnect while it runs, and counting every Xbox 360 device in the machine
+    // would then fail for something the test does not own.
     assert!(
-        xbox360_directories().is_empty(),
-        "no Xbox 360 device may survive its pad"
+        !directory.exists(),
+        "the device this pad created must be gone, and {} was a foreign pad",
+        foreign.len()
     );
 }
 
@@ -359,8 +440,9 @@ fn dropping_a_pad_while_a_button_is_held_leaves_no_pressed_button() {
     let _guard = exclusive();
     require_uinput();
 
+    let foreign = xbox360_directories();
     let mut pad = UinputPad::open().expect("a pad");
-    let directory = wait_for_identity();
+    let directory = own_device(&mut pad, &foreign);
     let device = open_event_node(&directory);
 
     pad.set_button(PadButton::A, true)
@@ -390,8 +472,9 @@ fn the_kernel_sees_the_declared_ranges_and_full_scale_values() {
     let _guard = exclusive();
     require_uinput();
 
+    let foreign = xbox360_directories();
     let mut pad = UinputPad::open().expect("a pad");
-    let directory = wait_for_identity();
+    let directory = own_device(&mut pad, &foreign);
     let device = open_event_node(&directory);
 
     let info = |axis: AbsoluteAxisCode| {
@@ -450,40 +533,39 @@ fn each_pad_is_its_own_device() {
     let _guard = exclusive();
     require_uinput();
 
-    let first = UinputPad::open().expect("a pad");
-    let second = UinputPad::open().expect("a second pad");
+    // One snapshot for both: the second pad is told apart from the first by the
+    // same rule, and by the marker press if both appeared in the same window.
+    let foreign = xbox360_directories();
+    let mut first = UinputPad::open().expect("a pad");
+    let first_directory = own_device(&mut first, &foreign);
+    let mut second = UinputPad::open().expect("a second pad");
+    let second_directory = own_device(&mut second, &foreign);
 
-    let deadline = Instant::now() + TIMEOUT;
-    while xbox360_directories().len() < 2 {
-        assert!(
-            Instant::now() < deadline,
-            "two pads must be two devices, saw {:?}",
-            xbox360_directories()
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    assert_ne!(
+        first_directory, second_directory,
+        "two handles must own two devices"
+    );
+    assert!(
+        !foreign.contains(&first_directory) && !foreign.contains(&second_directory),
+        "neither device may be one that was already there"
+    );
 
     drop(first);
-    let deadline = Instant::now() + TIMEOUT;
-    while xbox360_directories().len() != 1 {
-        assert!(
-            Instant::now() < deadline,
-            "dropping one pad must leave exactly one device, saw {:?}",
-            xbox360_directories()
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    wait_until_gone(&first_directory);
+    assert!(
+        second_directory.exists(),
+        "dropping one pad must leave the other's device"
+    );
 
     drop(second);
-    let deadline = Instant::now() + TIMEOUT;
-    while !xbox360_directories().is_empty() {
-        assert!(
-            Instant::now() < deadline,
-            "both devices must be gone, saw {:?}",
-            xbox360_directories()
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    wait_until_gone(&second_directory);
+
+    // Both of this test's devices are gone, and nothing else is claimed: the
+    // machine may have grown or lost somebody else's pad meanwhile.
+    assert!(
+        !first_directory.exists() && !second_directory.exists(),
+        "both devices this test created must be gone"
+    );
 }
 
 /// The effect a game uploads when it wants the pad to rumble.
@@ -519,13 +601,14 @@ fn a_game_that_uploads_and_plays_a_rumble_effect_reaches_the_sink() {
     require_uinput();
 
     let (reported, values) = mpsc::channel::<f32>();
+    let foreign = xbox360_directories();
     let mut pad = UinputPad::open().expect("the kernel accepts a new virtual pad");
     pad.attach_rumble(RumbleSink::new(move |value| {
         // The actor reports from its own thread; a closed channel only means the
         // test already finished, which is not an error for the pad.
         let _dropped = reported.send(value);
     }));
-    let directory = wait_for_identity();
+    let directory = own_device(&mut pad, &foreign);
     let mut client = open_event_node(&directory);
 
     let supported = client

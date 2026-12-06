@@ -2297,3 +2297,75 @@ más pequeños, pero uno era una afirmación mía que no se sostenía.
   `web/styles.css` no cambió al regenerarlo: el digest sigue siendo
   `e0d5c2a5a97f6278261f5b3c6672b24f48a8ee057d6d9abccdb268bc69deb946`, porque los
   cambios de `admin.html` fueron texto y ninguna clase nueva.
+
+**L37 (T13.3: los tests de kernel encontraban el mando de otro, 2026-12-06):** un
+defecto de aislamiento, no del cambio anterior. Con `mando serve` en marcha y un
+móvil conectado, los ocho tests de `crates/mando-input/tests/uinput.rs` fallaban en
+cualquier máquina: el fichero resolvía «el mando Xbox 360» por nombre en
+`/sys/class/input`, así que encontraba el dispositivo del servidor del usuario —mismo
+nombre, mismo `045e:028e`, misma versión— y concluía que el suyo no se había
+destruido. En esta máquina el suyo era `event28`, del servidor del usuario, mientras
+el test miraba su propio `input963`. Un test que falla siempre que la aplicación está
+abierta, que es casi siempre, no es un test.
+
+- **Cómo se identifica ahora el dispositivo propio.** Cada test toma una foto de los
+  directorios de identidad **antes** de crear su mando
+  (`let foreign = xbox360_directories();`), abre el suyo y se queda con el que no
+  estaba: `own_device(&mut pad, &foreign)` hace la diferencia de conjuntos, que es
+  exactamente la regla que ya seguía `crate::probe` para el `doctor --probe-pad`
+  (`published` + `wait_for_new`). El nombre se deja de usar como identidad: los
+  dispositivos se comparan por su directorio canónico, y `xbox360_directories`
+  sigue exigiendo el nombre y los identificadores (`id/vendor`, `id/product`) para
+  publicar un candidato.
+- **Si aparecen dos a la vez.** Si el usuario conecta otro móvil en esa misma
+  ventana, la diferencia de conjuntos trae dos candidatos y el test no elige «el
+  último que apareció»: pregunta al mando. `identify` pulsa A en su propio handle y
+  espera `BTN_SOUTH` en el nodo `event` de cada candidato; el que lo reporta es el
+  que está detrás de ese descriptor, y es el único sitio donde el kernel dice algo
+  sobre la propiedad del dispositivo. Después suelta A, así que el mando queda como
+  el test espera encontrarlo. Con un solo candidato no hay marcador: es el propio.
+- **Qué afirma cada test.** Solo lo que es suyo. `dropping_the_pad_destroys_the_device`
+  espera a que **su** directorio desaparezca, y en vez de contar todos los mandos de
+  la máquina —que un móvil conectándose o desconectándose a mitad del test rompería—
+  comprueba que el suyo ya no está. `each_pad_is_its_own_device` identifica sus dos
+  mandos con la misma foto, exige que los dos directorios sean distintos, y tras
+  soltar cada handle comprueba que desaparece el suyo y sigue el otro; al final,
+  que no queda ninguno de los dos. El de force-feedback también identifica su
+  dispositivo, y los de D-pad y rangos abren el nodo `event` del propio, no el del
+  primero que aparezca. La identidad exacta se sigue afirmando donde toca
+  (`NAME`, `045e:028e`, versión `0114`, `BUS_USB`), así que el test sigue probando
+  lo que probaba.
+- **Evidencia de que ahora pasa con un mando ajeno delante.** Se levantó una segunda
+  instancia (`target/debug/mando serve --port 7403`, PID 2555388) y un cliente
+  WebSocket que mantiene un mando real: `/sys/class/input/event28/device/name`
+  publicaba `Microsoft X-Box 360 pad` antes de lanzar la suite. Con ese mando vivo,
+  `cargo test -p mando-input --test uinput` dio **8 de 8 en verde** (0.68 s), y
+  `cargo run -p xtask -- ci` completo dio **250 tests, 0 fallos** con el mando ajeno
+  todavía presente. El servidor del usuario (PID 2548959, puerto 7355) estaba en
+  marcha al mismo tiempo, aunque sin móvil conectado en ese momento. Después se
+  pararon los dos procesos propios por PID exacto y el mando ajeno desapareció; el
+  servidor del usuario no se tocó.
+- **Evidencia de que sigue cazando una fuga de verdad.** Con el mando ajeno delante
+  se rompió a propósito la destrucción en `Drop for UinputPad` (`std::mem::forget`
+  del canal y del `JoinHandle`, así que el actor mantiene el descriptor abierto):
+  `dropping_the_pad_destroys_the_device` falló con
+  `/sys/devices/virtual/input/input963 still exists: the device was not destroyed`,
+  o sea el nombre propio del mando del test, no el ajeno. Se deshizo la mutación
+  editando a mano (nunca con `git checkout`), `git diff crates/mando-input/src/uinput.rs`
+  quedó vacío, el mismo test volvió a verde con el mando ajeno todavía presente, y el
+  dispositivo filtrado desapareció al terminar el proceso de test (lo cierra el
+  kernel al cerrarse el descriptor). La misma comprobación se había hecho antes con
+  `input931`.
+- **Nada relajado.** No hay `#[ignore]`, ni `#[allow]`, ni `unsafe`, ni se quitó
+  ninguna aserción: `exclusive()` sigue serializando el fichero y
+  `require_uinput()` sigue fallando con el arreglo exacto cuando la máquina no puede
+  crear mandos. `web/` no se ha tocado en esta rebanada (el árbol trae cambios sin
+  confirmar del padre en el SVG y en el componente, y se han dejado tal cual).
+- **Verificación.** `cargo run -p xtask -- ci` verde con **250 tests** (25
+  `mando-app`, 5 de AppImage, 11 de instalador, 1 de sonda real, 24 `mando-core`,
+  23 `mando-input`, 8 de integración de `mando-input`, 83 unitarios de
+  `mando-server`, 8 de admin, 10 de estáticos y QR, 8 de descubrimiento, 3 de
+  `health`, 10 de layouts, 2 de mando, 3 de rumble, 6 de status, 1 de avisos, 19 de
+  WebSocket), con `fmt` y `clippy --workspace --all-targets -D warnings` limpios,
+  medido con un mando ajeno vivo en la máquina. `web/styles.css` no se ha
+  regenerado: esta rebanada no toca ninguna hoja ni ninguna clase.
