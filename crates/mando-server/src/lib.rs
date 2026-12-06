@@ -35,7 +35,7 @@ use crate::admin::{AdminChannel, PadEvent};
 use crate::config::{ConfigStore, Remembered};
 use crate::discovery::{Announcement, Publication, Publisher};
 use crate::layouts::{LayoutDraft, LayoutSummary};
-use crate::session::{ClientSummary, Session, SessionManager};
+use crate::session::{ClientSummary, NAME_WITHOUT_DEVICE, Session, SessionManager, clean_name};
 
 /// Port Mando listens on when nothing else is configured.
 pub const DEFAULT_PORT: u16 = 7355;
@@ -229,6 +229,9 @@ struct SettingsPatch {
     sound_enabled: Option<bool>,
     vibration_enabled: Option<bool>,
     layout: Option<String>,
+    /// Custom name for this device. An empty string forgets it, which is how the
+    /// panel clears a rename and falls back to the automatic label.
+    name: Option<String>,
 }
 
 /// Builds the application router with fresh state.
@@ -654,8 +657,24 @@ async fn update_settings(
         }
     }
 
+    // A name that cannot be stored is refused the same way: the owner typed it, so
+    // a silent truncation would leave the panel showing a name the server never
+    // saved. An empty string is not an error: it is how the panel clears the name.
+    let name = match patch.name.as_deref().map(clean_name).transpose() {
+        Ok(name) => name,
+        Err(error) => {
+            warn!(reason = error.message(), "nombre de dispositivo rechazado");
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": error.message() })),
+            )
+                .into_response();
+        }
+    };
+
     let mut state = lock(&shared);
     let mut learned: Option<(String, String)> = None;
+    let mut learned_name: Option<(String, Option<String>)> = None;
     {
         let Some(session) = state.sessions.get_mut(player_id) else {
             return (
@@ -678,7 +697,17 @@ async fn update_settings(
                 learned = Some((fingerprint.to_owned(), layout));
             }
         }
+        if let Some(value) = &name {
+            session.set_name(value.clone());
+            // Same rule as the layout: without a fingerprint the name applies to
+            // this session only, and the response says so instead of pretending it
+            // will survive the reconnect.
+            if let Some(fingerprint) = session.fingerprint() {
+                learned_name = Some((fingerprint.to_owned(), value.clone()));
+            }
+        }
     }
+    let name_remembered = learned_name.is_some();
 
     // The choice belongs to this device only. The default layout is a separate
     // setting that comes from the config file, so changing one phone never changes
@@ -688,11 +717,23 @@ async fn update_settings(
             warn!(%error, "no se pudo guardar el layout del dispositivo");
         }
     }
+    // The name lives beside the layout, so this write never drops the layout: a
+    // rename must not cost the device the choice the admin made before.
+    if let Some((fingerprint, device_name)) = learned_name {
+        if let Err(error) = state
+            .config
+            .remember_name(&fingerprint, device_name.as_deref())
+        {
+            warn!(%error, "no se pudo guardar el nombre del dispositivo");
+        }
+    }
 
     let summary = state.sessions.get(player_id).map(Session::summary);
     let delivered = state.sessions.send_settings(player_id);
+    let named = name.is_some();
     drop(state);
-    // A panel shows these three settings, and it is not polling any more.
+    // A panel shows these three settings and the device name, and it is not polling
+    // any more.
     publish(&shared, PadEvent::Now { player_id });
 
     if let Some(summary) = summary {
@@ -701,11 +742,23 @@ async fn update_settings(
             sound_enabled = summary.sound_enabled,
             vibration_enabled = summary.vibration_enabled,
             layout = %summary.layout,
+            named,
             delivered,
             "ajustes actualizados"
         );
     }
-    Json(json!({ "success": true })).into_response()
+
+    let mut response = json!({ "success": true });
+    if named {
+        response["nameRemembered"] = json!(name_remembered);
+        let stored_a_name = name.as_ref().is_some_and(Option::is_some);
+        if !name_remembered && stored_a_name {
+            // The panel does not have to guess: the rename is live but will not
+            // survive the reload that gives this device its fingerprint.
+            response["notice"] = json!(NAME_WITHOUT_DEVICE);
+        }
+    }
+    Json(response).into_response()
 }
 
 /// Upgrades a request to a WebSocket.
@@ -835,6 +888,15 @@ fn apply_client_message(shared: &Shared, player_id: u8, message: ClientMessage) 
     let Some(fingerprint) = fingerprint else {
         return;
     };
+    // The name comes back before the layout is reconciled: it is what the panel
+    // shows, and a phone that reconnects must appear under the name its owner gave
+    // it, not under the one its browser reports. The `device_info` event already
+    // published a change, so the card updates without a reload.
+    if let Some(name) = state.config.name_for(&fingerprint).map(ToOwned::to_owned) {
+        if let Some(session) = state.sessions.get_mut(player_id) {
+            session.set_name(Some(name));
+        }
+    }
     let directory = state.layouts_directory.clone();
     let known = |id: &str| layouts::exists(directory.as_deref(), id);
 

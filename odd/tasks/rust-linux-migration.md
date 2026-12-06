@@ -61,6 +61,8 @@ compartidas, que es lo que hace válida esta afirmación.
 | T16 | Cabecera del panel: la versión junto al título, el enlace al repositorio como píldora con el Octocat antes del indicador de estado, y el pie fuera | S1 | inline | ✔ L41 |
 | T17 | Rejilla de dispositivos sin tope de ancho: la forma (columnas y filas) sale del número de mandos, llena la ventana y solo se desplaza la propia rejilla a partir del noveno mando | S1 | inline | ✔ L42 |
 | T18 | Cabecera del panel, remate: el panel de datos de la píldora de estado (dirección, mDNS, versión y número de mandos) en hover y en foco, y el control de añadir con la palabra visible `Añadir` | S1 | inline | ✔ L43 |
+| T19 | Palabra del producto en Orbitron y acento de acero: la rampa del casco como tokens, el degradado del marcador en el logo y en los rellenos de acento, con la etiqueta blanca por encima de AA | S1 | inline | ✔ L44 |
+| T20 | Nombre por dispositivo: lápiz en cada tarjeta, campo en el sitio, validación en el servidor y persistencia junto al layout | S1 | inline | ✔ L45 |
 
 ## Log
 
@@ -2892,4 +2894,221 @@ vecinos.
   `mando-server`, 8 de admin, **14 de estáticos y QR** —trece más el nuevo—, 8 de
   descubrimiento, 3 de `health`, 10 de layouts, 2 de mando, 3 de rumble, 6 de status,
   1 de avisos, 19 de WebSocket), con `fmt --all --check` y
+  `clippy --workspace --all-targets -- -D warnings` limpios.
+
+**L44 (T19: la palabra en Orbitron y el acento de acero en el casco y en los
+botones, 2026-12-06):** el marcador de posición deja de ser azul y el nombre del
+producto deja de ser texto de sistema. La rampa sale de la fotografía de referencia
+del casco del Mandaloriano: acero frío, medios tonos, sin negros y sin nada cercano
+al blanco.
+
+- **La rampa, como tokens.** En `@theme` de `web/styles-input.css`, junto a los que
+  ya estaban: `--color-accent-deep: #3f4a51` (la mejilla en sombra),
+  `--color-accent-mid: #6d7a84` (el tono medio) y `--color-accent-light: #8f9ba4`
+  (el brillo difuso de la cúpula; el especular blanco queda fuera a propósito).
+  `--color-accent` deja de ser `#3b82f6` y apunta a `#6d7a84`, así que bordes, texto
+  y anillo de foco siguen teniendo un color sólido con el que trabajar: el medio
+  mide 4.15:1 sobre el panel `#151515` y 4.49:1 sobre el fondo de tarjeta `#0a0a0a`,
+  por encima del 3:1 que pide un límite no textual.
+- **El casco (`web/logo.svg`).** Un `<linearGradient id="helmet">` con
+  `gradientUnits="userSpaceOnUse"` y el vector `x1=3947 y1=728 x2=10452 y2=8666`,
+  que es exactamente la caja del `viewBox` (`3947 728` + `6505 × 7938`): la luz cae
+  desde arriba a la izquierda y la rampa cubre el casco una sola vez en lugar de
+  repetirse dentro de cada `path`. Tres paradas, ninguna extra: `0 → #8f9ba4`,
+  `0.45 → #6d7a84`, `1 → #3f4a51`. Los tres `path` pasan a `fill="url(#helmet)"` y
+  desaparece el `fill="#e6e9ef"` plano que heredaba la raíz. Se conservan el
+  `viewBox`, `role="img"` y `aria-label="Mando"`; el fichero sigue sin `transform`,
+  sin ids de editor y en una sola línea.
+- **El relleno de acento, en un solo sitio.** `.accent-fill {
+  background-image: linear-gradient(135deg, var(--color-accent-deep), #5d6972) }`
+  en la capa de componentes. El extremo claro es `#5d6972` y **no**
+  `--color-accent-light`: con la etiqueta blanca encima, la parada clara tiene que
+  pasar AA en todo el relleno, y `#8f9ba4` mide 2.84:1 con blanco. El valor vive en
+  la regla y no como cuarto token para que la rampa siga siendo exactamente la
+  pedida; el comentario de la regla dice de dónde sale. `#connect-button` y
+  `#connect-empty` cambian `bg-accent` por `accent-fill` y conservan
+  `hover:brightness-110`, que oscurece o aclara el degradado entero por igual, así
+  que el hover sigue funcionando.
+- **Contraste medido (blanco `#ffffff` sobre el relleno).** Peor caso en la parada
+  clara `#5d6972`: **5.63:1**; extremo profundo `#3f4a51`: **9.09:1**. Los dos pasan
+  AA para texto normal. Para la comparación: `#6d7a84` daría 4.41:1 y `#8f9ba4`
+  2.84:1, que son los números que descartaron usar el extremo claro bajo una
+  etiqueta. El sombreado `brightness-110` solo puede subir el contraste del blanco
+  (aclara el fondo) y bajarlo como mucho a 9.09:1/1.1², que sigue muy por encima.
+- **La fuente.** `@font-face` en `web/styles-input.css`, fuera de toda capa:
+  `font-family: "Orbitron"`, `src: url("/fonts/orbitron-600.woff2") format("woff2")`,
+  `font-weight: 600`, `font-style: normal`, `font-display: swap` y un
+  `unicode-range` limitado a latino (el del subset de Google: `U+0000-00FF`,
+  `U+0131`, `U+0152-0153`, `U+02BB-02BC`, `U+02C6`, `U+02DA`, `U+02DC`, `U+0304`,
+  `U+0308`, `U+0329`, `U+2000-206F`, `U+2074`, `U+20AC`, `U+2122`, `U+2191`,
+  `U+2193`, `U+2212`, `U+2215`, `U+FEFF`, `U+FFFD`), de modo que un glifo suelto se
+  quede en la pila del sistema en vez de arrastrar otra familia. La familia se
+  declara como `--font-orbitron: "Orbitron", ui-sans-serif, system-ui,
+  -apple-system, "Segoe UI", Roboto, sans-serif`, que es lo que genera la utilidad
+  `font-orbitron`.
+- **Dónde se aplica.** Solo en `<h1 class="text-2xl font-orbitron font-semibold">`.
+  El cuerpo, las etiquetas, los botones, el panel de la píldora y el resto del panel
+  siguen en `font-proto`. El test lo comprueba contando una única aparición de
+  `font-orbitron` en `/admin`. Resto del panel y app del móvil, intactos: la app
+  comparte hoja y hereda el acento nuevo sin tocar su marcado (hoy no pinta ningún
+  relleno de acento, así que no cambia nada en ella).
+- **Tests.** `crates/mando-server/tests/logo.rs::the_logo_is_painted_with_the_steel_gradient`:
+  `linearGradient`, `gradientUnits="userSpaceOnUse"`, el vector del `viewBox`, las
+  tres paradas con sus offsets y colores, tres `fill="url(#` y ni un `fill="#`. Las
+  dos aserciones anteriores del viewBox apretado y del no-`matrix` se conservan.
+  En `crates/mando-server/tests/assets.rs`:
+  `the_wordmark_font_is_served_and_only_the_title_uses_it` (`/fonts/orbitron-600.woff2`
+  responde 200 como `font/woff2`, más de 4 KB, empieza por `wOF2`; la hoja declara
+  `@font-face`, la URL, `font-display:swap` y `unicode-range:`; el `<h1>` pide
+  `font-orbitron` y `font-semibold`; `font-orbitron` aparece una sola vez; y la
+  licencia `web/fonts/OFL.txt` existe, menciona «SIL Open Font License» y la nota de
+  «Reserved Font Name» — se lee del árbol, no por HTTP, porque la tabla de tipos de
+  `src/assets.rs` no mapea `txt` y ese fichero está fuera de este slice; el `.txt`
+  viaja igualmente dentro del binario, que es lo que empotra `web/`) y
+  `the_accent_fill_is_a_gradient_a_label_can_sit_on` (los cuatro tokens en la hoja
+  servida, `.accent-fill` con `linear-gradient(135deg`, el extremo profundo antes
+  que `#5d6972` en el degradado, sin `--color-accent-light` dentro de la regla, el
+  panel usando `accent-fill` y `bg-accent` a cero apariciones). Entorno rojo
+  observado en los tres: el del logo falla en «the mark must be painted with a
+  gradient, not a flat colour», el del acento en «the palette must expose the steel
+  ramp as tokens: --color-accent-deep:#3f4a51 is missing» y el de la fuente en «the
+  served sheet must declare the face: @font-face is missing», todos ejecutados antes
+  del cambio correspondiente.
+- **CSS y caché.** `./web/build-css.sh` regenerado;
+  `web/styles.css` = `32def110c9247ce0336a2189473d349730be163254383da21ca0bbb69fc3bd8b`.
+  `CACHE_NAME` sube de `mando-v12` a `mando-v13`: la hoja, el logo y el icono cambian
+  y el service worker los sirve caché primero.
+- **Sin probar, por no haber navegador.** Nada visual: que Orbitron se vea bien —
+  es ancha y el título `text-2xl` puede quedar apretado contra la versión en
+  `text-sm` con `gap-2`—, que el degradado del casco dé la sensación de metal
+  pulido, que el relleno de los botones se lea como acero y no como gris, y que el
+  `hover:brightness-110` se note. Tampoco se ha comprobado que el navegador aplique
+  el `unicode-range` al glifo «ó» de otros textos: solo lo usa el `<h1>`, que es
+  ASCII. La app del móvil comparte la hoja y no se ha abierto.
+- **Verificación.** `cargo run -p xtask -- ci` verde con **261 tests** (25
+  `mando-app`, 5 de AppImage, 11 de instalador, 1 de sonda real, 24 `mando-core`,
+  24 `mando-input`, 9 de integración de `mando-input`, 83 unitarios de
+  `mando-server`, 8 de admin, **16 de estáticos y QR** —los 14 de `HEAD` más los dos
+  nuevos—, 8 de descubrimiento, 3 de `health`, 10 de layouts, **3 de logo** —los 2
+  de `HEAD` más el nuevo—, 2 de mando, 3 de rumble, 6 de status, 1 de avisos, 19 de
+  WebSocket), con `fmt --all --check` y
+  `clippy --workspace --all-targets -- -D warnings` limpios. `node --check` limpio en
+  `web/sw.js`, que es el único JavaScript tocado; el `logo.svg` parsea como XML y sus
+  tres `path` comparten un único degradado.
+
+**L45 (T20: cada dispositivo se renombra desde el panel y el nombre sobrevive al
+reconectar, 2026-12-06):** la tarjeta gana un lápiz junto al nombre y el nombre deja
+de ser efímero: vive en el mismo sitio que el layout recordado, así que el mismo
+móvil vuelve con su nombre tras recargar, reconectar o reiniciar el servidor.
+
+- **La representación del fichero.** `[devices]` pasa de `BTreeMap<String, String>`
+  a `BTreeMap<String, DeviceEntry>`, donde `DeviceEntry` es una enum `untagged`:
+  `Layout(String)` o `Settings { layout: Option<String>, name: Option<String> }`.
+  El fichero que ya existía sigue siendo válido y sigue siendo el mismo texto:
+  `6edbb434c3973303 = "racing"` se lee como «racing, sin nombre propio», y una entrada
+  solo crece a tabla cuando se le pone nombre:
+
+  ```toml
+  [devices]
+  "3f2a91c0d4e5b607" = "racing"
+
+  [devices."8a1c55d0e29b7f34"]
+  layout = "shooter"
+  name = "Salón"
+  ```
+
+  Se eligió esto y no una tabla para todas las entradas porque el fichero lo lee una
+  persona: el formulario corto es el que ya estaba y el largo aparece solo cuando hay
+  algo más que contar. `DeviceEntry::normalized()` colapsa a `Layout` cuando no hay
+  nombre y elimina la entrada cuando no queda ningún campo, de modo que limpiar un
+  nombre no deja `name = ""` ni una tabla vacía. Escribir un nombre conserva el
+  layout porque ambos son campos de la misma entrada; escribir un layout conserva el
+  nombre por la misma razón. Un fichero mixto —valores y tablas en el mismo
+  `[devices]`— se serializa bien: los valores van antes que las tablas.
+- **Sesión y etiqueta.** `Session` gana `name: Option<String>`; `label()` resuelve en
+  este orden: nombre propio, plataforma que reportó el navegador, `iOS`, `Mando N`.
+  `PadView` y `ClientSummary` publican además `name` (`null` cuando no hay) porque la
+  tarjeta necesita el valor crudo para pre-rellenar el campo, no la etiqueta ya
+  resuelta, que puede ser «iPhone».
+- **La API.** `SettingsPatch` acepta `name` junto a `soundEnabled`, `vibrationEnabled`
+  y `layout`. `session::clean_name()` recorta espacios, cuenta **caracteres** (24 como
+  máximo), rechaza caracteres de control y devuelve `None` para la cadena vacía, que
+  significa «olvida el nombre propio». Los dos rechazos son un `400` con el mensaje
+  exacto en español:
+  - `El nombre no puede tener más de 24 caracteres`
+  - `El nombre contiene caracteres no válidos`
+
+  No se trunca nunca en silencio: quien escribió el nombre tiene que saber cuál se
+  guardó. Las dos validaciones —layout y nombre— corren antes de tocar nada, así que
+  un patch rechazado no aplica el resto ni escribe el fichero.
+- **Sin huella todavía.** Un cliente que no ha enviado `device_info` no tiene
+  fingerprint, y sin fingerprint no hay clave estable donde guardar. El nombre se
+  aplica a la sesión —la tarjeta se actualiza— pero no al fichero, y la respuesta lo
+  dice en vez de callarlo:
+  `{"success":true,"nameRemembered":false,"notice":"El nombre se aplica solo a esta sesión: el dispositivo aún no se ha identificado"}`.
+  Con huella, `nameRemembered` es `true`. `nameRemembered` viaja solo cuando el patch
+  traía `name`, así que la respuesta de sonido, vibración o layout no cambia.
+- **Al reconectar.** `apply_client_message()` lee `config.name_for(fingerprint)` al
+  recibir `device_info` y lo pone en la sesión **antes** de reconciliar el layout, de
+  modo que el evento que ya se publica para ese mensaje lleva la etiqueta nueva. La
+  entrada caducada de un layout borrado conserva el nombre: `forget_layout()` quita
+  solo el layout.
+- **En vivo.** El nombre viaja en `PadView`, y como `flush()` compara la vista entera,
+  un renombrado llega al socket abierto como un `pad`; el snapshot de una pestaña
+  abierta después también lo trae.
+- **El panel.** Cada tarjeta pone el nombre y el lápiz en una fila propia. El lápiz es
+  un `<button>` con `aria-label="Cambiar el nombre del dispositivo"` y un SVG inline de
+  14 px con `stroke="currentColor"`, `aria-hidden="true"` y `focusable="false"`. Al
+  pulsarlo, la etiqueta se sustituye **en el sitio** por un `<input>` con
+  `aria-label="Nombre del dispositivo"` y `maxLength = 24`: Enter o perder el foco
+  guardan, Escape cancela —el `finished` evita que el blur que sigue al Escape guarde
+  lo cancelado— y el valor vacío manda `{"name":""}`, que el servidor lee como borrar
+  el nombre y volver a la etiqueta automática. La petición es la de siempre,
+  `POST /api/clients/:id/settings`, con `name` al lado de los otros ajustes. Si el
+  servidor contesta `400`, el panel enseña su mensaje; si la respuesta trae `notice`,
+  también. Mientras el campo está abierto, `applyPad()` no toca la etiqueta: una
+  actualización del flujo no puede pisar lo que se está escribiendo.
+- **Tests.** `crates/mando-server/src/config.rs` (6 nuevos):
+  `the_short_form_a_file_had_before_names_still_loads`,
+  `a_name_and_a_layout_round_trip_together`, `adding_a_name_does_not_drop_the_layout`,
+  `a_renamed_device_does_not_rewrite_the_entries_of_the_others`,
+  `clearing_the_name_leaves_the_layout_and_an_empty_entry_is_removed` y
+  `a_corrupt_device_entry_does_not_take_the_server_down`; el de huella vacía se
+  amplía para cubrir también `remember_name`. `session.rs` (2 nuevos):
+  `a_name_is_trimmed_capped_and_emptied` y
+  `the_label_prefers_the_custom_name_then_the_report_then_the_id`.
+  `tests/websocket.rs` (3 nuevos): `a_renamed_device_keeps_its_name_when_it_comes_back`
+  —renombrar con huella, desconectar, reconectar con el mismo `device_info` y el nombre
+  sigue; el layout sigue también; y `{"name":""}` lo borra—,
+  `an_invalid_name_is_refused_and_stores_nothing` y
+  `a_name_without_a_fingerprint_lives_only_in_this_session`.
+  `tests/admin.rs` (1 nuevo): `a_rename_reaches_the_open_panel_and_a_later_snapshot`.
+  `tests/assets.rs` (1 nuevo): `the_panel_renames_a_device_with_a_pencil_in_place`.
+  Entornos rojos observados, ejecutando los tests contra `HEAD` en una copia temporal
+  (nunca commiteada): el de persistencia falla en `left: Null, right: true`
+  (`nameRemembered` no existía), el de validación en `left: 200, right: 400`, el de la
+  sesión sin huella en `left: Null, right: false`, el del panel en vivo agota el tiempo
+  esperando el `pad` con el nombre, el del panel servido falla en «the pencil needs the
+  name a screen reader reads» y el del formulario de tabla en
+  `left: None, right: Some("racing")`. Los tests unitarios nuevos no compilan contra
+  `HEAD` (`name_for`, `remember_name` y `clean_name` no existían), que es su rojo.
+- **CSS y caché.** `./web/build-css.sh` regenerado (el lápiz, el campo y la fila del
+  nombre traen utilidades nuevas); `web/styles.css` =
+  `1e042d99d52c4f3a4cbef604eadb7d4582fbbed52f17245e2af7c99d834e817c`.
+  `CACHE_NAME` sube de `mando-v13` a `mando-v14`. `node --check` limpio en `web/sw.js`
+  y en el script inline de `web/admin.html`, extraído a un fichero temporal para
+  comprobarlo.
+- **Sin probar, por no haber navegador.** El gesto completo no se ha visto funcionando:
+  que el foco entre en el campo y seleccione el texto, que Escape no guarde nada, que
+  el blur guarde una sola vez, que un nombre de 24 caracteres no rompa la fila de la
+  tarjeta y que el lápiz se vea a 14 px junto a la etiqueta. Tampoco se ha comprobado
+  en un móvil real que el nombre no le importe a la app: el protocolo del navegador no
+  cambia, el nombre solo lo leen el panel y `/api/clients`.
+- **Verificación.** `cargo run -p xtask -- ci` verde con **274 tests** (25
+  `mando-app`, 5 de AppImage, 11 de instalador, 1 de sonda real, 24 `mando-core`,
+  24 `mando-input`, 9 de integración de `mando-input`, **91 unitarios de
+  `mando-server`** —los 83 de `HEAD` más los 8 nuevos—, **9 de admin** —los 8 más el
+  nuevo—, **17 de estáticos y QR** —los 16 más el nuevo—, 8 de descubrimiento, 3 de
+  `health`, 10 de layouts, 3 de logo, 2 de mando, 3 de rumble, 6 de status, 1 de
+  avisos, **22 de WebSocket** —los 19 más los 3 nuevos—), con `fmt --all --check` y
   `clippy --workspace --all-targets -- -D warnings` limpios.

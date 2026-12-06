@@ -607,3 +607,69 @@ async fn a_face_button_sent_as_a_pad_reference_reaches_the_panel_unchanged() {
         ]
     );
 }
+
+/// The rename request the panel sends, in the shape `update_settings` accepts.
+async fn rename(server: &Server, player_id: u8, body: &str) -> axum::http::StatusCode {
+    let request = Request::builder()
+        .method("POST")
+        .uri(format!("/api/clients/{player_id}/settings"))
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_owned()))
+        .unwrap();
+    server.http.clone().oneshot(request).await.unwrap().status()
+}
+
+/// Red environment: publish nothing when a name changes, or leave `name` out of
+/// `PadView`, and the open panel keeps drawing `iPhone` until it reconnects while a
+/// panel opened afterwards shows the name — the two disagree about the same pad.
+#[tokio::test]
+async fn a_rename_reaches_the_open_panel_and_a_later_snapshot() {
+    let server = start().await;
+    let mut admin = connect_admin(server.port).await;
+    let _snapshot = next_json(&mut admin).await;
+
+    let (mut phone, _id) = connect_phone(server.port).await;
+    phone
+        .send(Message::Text(
+            json!({
+                "type": "device_info",
+                "userAgent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)",
+                "platform": "iPhone",
+                "maxTouchPoints": 5,
+                "isIOS": true
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    next_matching(&mut admin, |message| {
+        message["type"] == "pad" && message["label"] == "iPhone"
+    })
+    .await;
+
+    assert_eq!(
+        rename(&server, 1, r#"{"name":"Salón"}"#).await,
+        axum::http::StatusCode::OK
+    );
+
+    // The open socket carries the new name without a reload.
+    let renamed = next_matching(&mut admin, |message| {
+        message["type"] == "pad" && message["name"] == "Salón"
+    })
+    .await;
+    assert_eq!(renamed["playerId"], 1);
+    assert_eq!(renamed["label"], "Salón");
+
+    // And a panel that opens later sees it in the snapshot, not only in updates.
+    let mut later = connect_admin(server.port).await;
+    let snapshot = next_json(&mut later).await;
+    assert_eq!(snapshot["type"], "pads");
+    let pads = snapshot["pads"].as_array().expect("pads is a list");
+    let pad = pads
+        .iter()
+        .find(|pad| pad["playerId"] == 1)
+        .expect("the renamed pad is in the snapshot");
+    assert_eq!(pad["label"], "Salón");
+    assert_eq!(pad["name"], "Salón");
+}

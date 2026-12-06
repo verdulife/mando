@@ -146,6 +146,10 @@ pub struct PadView {
     pub vibration_enabled: bool,
     /// Layout identifier this client is using.
     pub layout: String,
+    /// Custom name the panel gave this device, or [`None`] while it uses the
+    /// automatic label. The card needs it to pre-fill the rename field, because
+    /// `label` may be the reported platform instead.
+    pub name: Option<String>,
 }
 
 /// A message the admin channel sends.

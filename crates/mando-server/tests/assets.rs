@@ -648,3 +648,225 @@ async fn admin_status_pill_describes_itself_with_a_tooltip() {
         "the accessible name must say what it adds, not just the verb"
     );
 }
+
+/// Red in the tree this test was written against, where `web/fonts/` had just been
+/// added but nothing declared the face: `/fonts/orbitron-600.woff2` was already
+/// served (the asset table maps `woff2`), yet the stylesheet carried no
+/// `@font-face` and the title asked for no family, so the browser fell back
+/// silently. Green only when the subset is served as a font, the declaration points
+/// at it, the title is the one place that asks for it, and the licence travels with
+/// the file.
+#[tokio::test]
+async fn the_wordmark_font_is_served_and_only_the_title_uses_it() {
+    let font = get("/fonts/orbitron-600.woff2").await;
+
+    assert_eq!(font.status, StatusCode::OK);
+    assert!(
+        font.content_type_starts_with("font/woff2"),
+        "a font served with another type is not applied: {}",
+        font.content_type
+    );
+    assert!(
+        font.body.len() > 4096,
+        "a plausible subset, not a stub: {} bytes",
+        font.body.len()
+    );
+    assert_eq!(
+        &font.body[..4],
+        b"wOF2",
+        "browsers only accept the WOFF2 container"
+    );
+
+    // The face is declared once, pointing at that file, swapped in rather than
+    // blocking the first paint, and limited to latin so a stray glyph stays on the
+    // system stack instead of pulling another family.
+    let sheet = get("/styles.css").await;
+    assert_eq!(sheet.status, StatusCode::OK);
+    let css = sheet.text();
+    for rule in [
+        "@font-face",
+        "/fonts/orbitron-600.woff2",
+        "font-display:swap",
+        "unicode-range:",
+    ] {
+        assert!(
+            css.contains(rule),
+            "the served sheet must declare the face: {rule} is missing"
+        );
+    }
+
+    // The wordmark only: the title asks for the family, and nothing else in the
+    // panel does — the body text, the buttons and the tooltip stay in the sans.
+    let page = get("/admin").await;
+    assert_eq!(page.status, StatusCode::OK);
+    let page = page.text();
+    let title_at = page.find("<h1").expect("the panel needs its title");
+    let title = &page[title_at..title_at + 200];
+    assert!(
+        title.contains("font-orbitron") && title.contains("font-semibold"),
+        "the title must use the wordmark face at weight 600"
+    );
+    assert_eq!(
+        page.matches("font-orbitron").count(),
+        1,
+        "the face is for the wordmark only; a second use is a running-text choice"
+    );
+
+    // The OFL requires the licence to travel with the face. It is not served — the
+    // asset table has no `txt` mapping and `src/assets.rs` is outside this slice —
+    // so the check is on the file that sits in `web/` and is embedded in the binary
+    // with the rest of the tree.
+    let licence = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/fonts/OFL.txt"),
+    )
+    .expect("the licence must ship next to the font");
+    assert!(licence.contains("SIL Open Font License"));
+    assert!(
+        licence.contains("Reserved Font Name"),
+        "the reserved-name note is part of what OFL 1.1 requires to travel"
+    );
+}
+
+/// Red in the tree this test was written against: `--color-accent` was the flat
+/// `#3b82f6` and the filled buttons painted themselves with it, so a white label
+/// sat on a single hue. Green only when the palette exposes the steel ramp and every
+/// filled accent surface takes one shared gradient whose lightest stop still carries
+/// a white label.
+///
+/// The worst case is measured, not assumed: white on `#5d6972` is 5.63:1 and on
+/// `#3f4a51` is 9.09:1, so the lightest stop the fill is allowed to reach is
+/// `#5d6972`. The ramp's own `#8f9ba4` measures 2.84:1 with white and is therefore
+/// reserved for the helmet mark, which carries no text.
+#[tokio::test]
+async fn the_accent_fill_is_a_gradient_a_label_can_sit_on() {
+    let sheet = get("/styles.css").await;
+
+    assert_eq!(sheet.status, StatusCode::OK);
+    let css = sheet.text();
+    for token in [
+        "--color-accent-deep:#3f4a51",
+        "--color-accent-mid:#6d7a84",
+        "--color-accent-light:#8f9ba4",
+        "--color-accent:#6d7a84",
+    ] {
+        assert!(
+            css.contains(token),
+            "the palette must expose the steel ramp as tokens: {token} is missing"
+        );
+    }
+
+    // One rule carries the gradient, so no filled surface can drift from it.
+    let at = css
+        .find(".accent-fill{")
+        .expect("the filled accent surfaces share one rule");
+    let rule = &css[at..at + css[at..].find('}').expect("the rule closes")];
+    assert!(
+        rule.contains("linear-gradient(135deg"),
+        "the fill must be the gradient: {rule}"
+    );
+    let deep = rule
+        .find("var(--color-accent-deep)")
+        .expect("the gradient starts at the deep end");
+    let light = rule
+        .find("#5d6972")
+        .expect("the gradient ends at the text-safe light stop");
+    assert!(
+        deep < light,
+        "the gradient must run from the deep end to the light one: {rule}"
+    );
+    assert!(
+        !rule.contains("--color-accent-light"),
+        "the ramp's light tone must never sit behind a label: {rule}"
+    );
+
+    // The panel asks for it and no longer fills with the flat accent.
+    let page = get("/admin").await;
+    assert_eq!(page.status, StatusCode::OK);
+    let page = page.text();
+    assert!(
+        page.contains("accent-fill"),
+        "the panel's filled buttons must take the shared gradient"
+    );
+    assert_eq!(
+        page.matches("bg-accent").count(),
+        0,
+        "a filled accent must be the gradient; `bg-accent` is the flat colour again"
+    );
+}
+
+/// Red in the tree this test was written against: the card header was one `<span>`
+/// with the pad label and no way to change it, so nothing here exists. Green only
+/// when every card carries a pencil named for what it does, pressing it swaps the
+/// label for a labelled input in place, Enter and blur save, Escape cancels, and an
+/// empty value clears the custom name.
+///
+/// There is no browser in the suite, so the assertion is on the served script: the
+/// same marker strings the handlers are written with, plus the request the save
+/// sends. The behaviour they describe is pinned over a real socket by
+/// `tests/websocket.rs::a_renamed_device_keeps_its_name_when_it_comes_back` and
+/// `tests/admin.rs::a_rename_reaches_the_open_panel_and_a_later_snapshot`.
+#[tokio::test]
+async fn the_panel_renames_a_device_with_a_pencil_in_place() {
+    let reply = get("/admin").await;
+
+    assert_eq!(reply.status, StatusCode::OK);
+    let body = reply.text();
+
+    // The pencil: a button whose accessible name says what it changes, with a small
+    // inline svg that inherits `currentColor` and is hidden from assistive tech.
+    assert!(
+        body.contains("'Cambiar el nombre del dispositivo'"),
+        "the pencil needs the name a screen reader reads: {body}"
+    );
+    let pencil_at = body
+        .find("editName.innerHTML")
+        .expect("the card must draw the pencil");
+    let pencil_end = pencil_at + body[pencil_at..].find(';').expect("the statement ends");
+    let pencil = &body[pencil_at..pencil_end];
+    for marker in [
+        "width=\"14\"",
+        "height=\"14\"",
+        "stroke=\"currentColor\"",
+        "aria-hidden=\"true\"",
+        "focusable=\"false\"",
+    ] {
+        assert!(
+            pencil.contains(marker),
+            "the pencil svg must carry {marker}: {pencil}"
+        );
+    }
+
+    // The field, in place of the label, with its own label for assistive tech and the
+    // same cap the server enforces.
+    assert!(
+        body.contains("'Nombre del dispositivo'"),
+        "the input must be labelled: {body}"
+    );
+    assert!(
+        body.contains("entry.label.replaceWith(input)"),
+        "the field must replace the label in place, not open a dialog"
+    );
+    assert!(
+        body.contains("maxLength = 24"),
+        "the field must stop at the length the server accepts"
+    );
+    assert!(
+        body.contains("event.key === 'Enter'") && body.contains("event.key === 'Escape'"),
+        "Enter saves and Escape cancels"
+    );
+    assert!(
+        body.contains("input.addEventListener('blur'"),
+        "losing focus saves, like Enter"
+    );
+
+    // The save is the settings request the server already has, with `name` beside
+    // sound, vibration and layout, and the empty value it reads as "forget it".
+    assert!(
+        body.contains("JSON.stringify({ name: value })"),
+        "the rename must travel through the settings request"
+    );
+    assert!(
+        body.contains("/settings`"),
+        "the request goes to the per-client settings route"
+    );
+}

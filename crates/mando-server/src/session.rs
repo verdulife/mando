@@ -12,6 +12,70 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use tokio::sync::mpsc::UnboundedSender;
 
+/// What the server answers when a name has nowhere stable to live.
+///
+/// A client that has not sent `device_info` has no fingerprint, so the name cannot
+/// be written to the config file. It is still applied to the live session — the
+/// panel updates — and this sentence tells the owner that the next reload will
+/// lose it.
+pub const NAME_WITHOUT_DEVICE: &str =
+    "El nombre se aplica solo a esta sesión: el dispositivo aún no se ha identificado";
+
+/// Longest custom device name accepted from the panel, in characters.
+///
+/// Twenty-four is enough for a room or a person and short enough that the card
+/// header never has to wrap: the name is drawn in one line beside the pencil.
+pub const MAX_NAME_LEN: usize = 24;
+
+/// Why a name typed in the panel was refused.
+///
+/// Both arms have a Spanish message because the panel shows it verbatim: a name
+/// this server will not store is answered with a `400` and the reason, never
+/// silently truncated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NameError {
+    /// Longer than [`MAX_NAME_LEN`] characters once trimmed.
+    TooLong,
+    /// Carries a control character, which a browser has no use for.
+    ControlCharacters,
+}
+
+impl NameError {
+    /// The message the panel shows.
+    #[must_use]
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::TooLong => "El nombre no puede tener más de 24 caracteres",
+            Self::ControlCharacters => "El nombre contiene caracteres no válidos",
+        }
+    }
+}
+
+/// Cleans a device name coming from the panel.
+///
+/// The string comes from a browser, so it is not trusted: it is trimmed, control
+/// characters are refused instead of stored, and anything past [`MAX_NAME_LEN`]
+/// characters is a rejection rather than a silent cut — the owner typed a name and
+/// has to know which one was saved. An empty result means "forget the custom
+/// name": the panel clears the field to fall back to the automatic label.
+///
+/// # Errors
+///
+/// Returns [`NameError`] when the name is too long or carries a control character.
+pub fn clean_name(raw: &str) -> Result<Option<String>, NameError> {
+    if raw.chars().any(char::is_control) {
+        return Err(NameError::ControlCharacters);
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > MAX_NAME_LEN {
+        return Err(NameError::TooLong);
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
 /// What the browser reported about itself.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -44,6 +108,8 @@ pub struct ClientSummary {
     pub vibration_enabled: bool,
     /// Layout identifier this client is using.
     pub layout: String,
+    /// Custom name the panel stored for this device, when it has one.
+    pub name: Option<String>,
     /// Device details, once the browser has reported them.
     pub device_info: Option<DeviceInfo>,
 }
@@ -96,6 +162,7 @@ pub struct Session {
     sound_enabled: bool,
     vibration_enabled: bool,
     layout: String,
+    name: Option<String>,
     device_info: Option<DeviceInfo>,
     fingerprint: Option<String>,
     pad: Box<dyn VirtualPad>,
@@ -121,6 +188,7 @@ impl Session {
             sound_enabled: true,
             vibration_enabled: true,
             layout: layout.to_owned(),
+            name: None,
             device_info: None,
             fingerprint: None,
             pad,
@@ -142,6 +210,17 @@ impl Session {
     /// Replaces the layout identifier.
     pub fn set_layout(&mut self, layout: String) {
         self.layout = layout;
+    }
+
+    /// The custom name the panel gave this device, if any.
+    #[must_use]
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
+    /// Replaces the custom name, or forgets it when it is [`None`].
+    pub fn set_name(&mut self, name: Option<String>) {
+        self.name = name;
     }
 
     /// Fingerprint of the device this client reported, once it has.
@@ -304,11 +383,17 @@ impl Session {
 
     /// Short name the admin panel shows for this pad.
     ///
-    /// A browser that introduced itself is named the way its user recognises it;
-    /// one that has said nothing is named by the player id, so two pads on the
-    /// same panel are never two identical rows.
+    /// The custom name the owner typed wins, because that is the one they chose;
+    /// then what the browser reported, which is what its user recognises; then
+    /// `Mando N`, so two pads on the same panel are never two identical rows.
+    ///
+    /// The name is stored already trimmed and validated ([`clean_name`]), so an
+    /// empty one never reaches here and cannot blank the card.
     #[must_use]
     pub fn label(&self) -> String {
+        if let Some(name) = self.name.as_deref() {
+            return name.to_owned();
+        }
         let platform = self
             .device_info
             .as_ref()
@@ -338,6 +423,7 @@ impl Session {
             sound_enabled: self.sound_enabled,
             vibration_enabled: self.vibration_enabled,
             layout: self.layout.clone(),
+            name: self.name.clone(),
         }
     }
 
@@ -352,6 +438,7 @@ impl Session {
             sound_enabled: self.sound_enabled,
             vibration_enabled: self.vibration_enabled,
             layout: self.layout.clone(),
+            name: self.name.clone(),
             device_info: self.device_info.clone(),
         }
     }
@@ -988,6 +1075,71 @@ mod tests {
         assert_eq!(info.platform, "iPhone");
         assert_eq!(info.max_touch_points, Some(5));
         assert!(info.is_ios);
+    }
+
+    #[test]
+    fn a_name_is_trimmed_capped_and_emptied() {
+        // Red environment: store the string as the browser sent it and an empty
+        // value blanks the card, a 300-character one is written into the file, and
+        // a control character reaches JSON and the panel.
+        assert_eq!(clean_name("  Salón  "), Ok(Some("Salón".to_owned())));
+        assert_eq!(clean_name("   "), Ok(None));
+        assert_eq!(clean_name(""), Ok(None));
+
+        // The cap counts characters, not bytes: twenty-four accented vowels are
+        // twenty-four, however many bytes they take.
+        let longest = "á".repeat(MAX_NAME_LEN);
+        assert_eq!(clean_name(&longest), Ok(Some(longest.clone())));
+        assert_eq!(
+            clean_name(&"á".repeat(MAX_NAME_LEN + 1)),
+            Err(NameError::TooLong)
+        );
+        assert_eq!(
+            clean_name(&"x".repeat(MAX_NAME_LEN + 1)),
+            Err(NameError::TooLong)
+        );
+
+        for control in ["Sa\u{7}lón", "Salón\n", "\tSalón", "Sal\u{0}ón"] {
+            assert_eq!(clean_name(control), Err(NameError::ControlCharacters));
+        }
+        assert_eq!(
+            NameError::TooLong.message(),
+            "El nombre no puede tener más de 24 caracteres"
+        );
+        assert_eq!(
+            NameError::ControlCharacters.message(),
+            "El nombre contiene caracteres no válidos"
+        );
+    }
+
+    #[test]
+    fn the_label_prefers_the_custom_name_then_the_report_then_the_id() {
+        // Red environment: keep using the reported platform and a device its owner
+        // renamed keeps showing `iPhone`, which is the whole point of the rename.
+        let mut manager = manager_with_one_client();
+        let session = manager.get_mut(1).unwrap();
+        assert_eq!(session.label(), "Mando 1");
+
+        session.apply(ClientMessage::DeviceInfo {
+            user_agent: "Mozilla".to_owned(),
+            platform: "iPhone".to_owned(),
+            max_touch_points: Some(5),
+            is_ios: true,
+            layout: None,
+        });
+        assert_eq!(session.label(), "iPhone");
+
+        session.set_name(Some("Salón".to_owned()));
+        assert_eq!(session.label(), "Salón");
+        assert_eq!(session.name(), Some("Salón"));
+        assert_eq!(session.view().label, "Salón");
+        assert_eq!(session.view().name.as_deref(), Some("Salón"));
+        assert_eq!(session.summary().name.as_deref(), Some("Salón"));
+
+        // Forgetting it falls back to what the device reported, never to a blank.
+        session.set_name(None);
+        assert_eq!(session.label(), "iPhone");
+        assert_eq!(session.view().name, None);
     }
 
     #[test]

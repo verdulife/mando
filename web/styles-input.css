@@ -2,6 +2,22 @@
 @source "./**/*.html";
 @source "./components/**/*.js";
 
+/* Orbitron, for the wordmark only. It is geometric, wide and unmistakably
+   space-tech, and a poor choice for running text — which is exactly why nothing
+   else asks for it. The file is the latin subset at weight 600; `unicode-range`
+   keeps every other glyph on the system stack instead of pulling a fallback of
+   another family. */
+@font-face {
+  font-family: "Orbitron";
+  src: url("/fonts/orbitron-600.woff2") format("woff2");
+  font-weight: 600;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA,
+    U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+2074, U+20AC, U+2122, U+2191,
+    U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
 @theme {
   --color-bg: #0a0a0a;
   --color-panel: #151515;
@@ -12,10 +28,22 @@
   --color-brand: #edca48;
   --color-danger: #dc2626;
   --color-success: #22c55e;
-  --color-accent: #3b82f6;
+
+  /* The steel ramp of the helmet, sampled by eye from the reference photograph:
+     cool greys, mid-tones only, no blacks and nothing near white. The helmet mark
+     uses all three; a filled surface cannot, because a label sits on top. */
+  --color-accent-deep: #3f4a51;
+  --color-accent-mid: #6d7a84;
+  --color-accent-light: #8f9ba4;
+  /* Borders, focus rings and accent text keep a solid value: the mid tone.
+     Against the panel it measures 4.15:1, which is over the 3:1 a non-text
+     boundary needs. */
+  --color-accent: #6d7a84;
+
   --color-muted: #888888;
 
   --font-proto: "Proto Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --font-orbitron: "Orbitron", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
 }
 
 @layer base {
@@ -102,6 +130,16 @@
     overflow-y: auto;
     grid-template-rows: repeat(var(--rows, 2), minmax(20rem, 1fr));
     grid-auto-rows: minmax(20rem, 1fr);
+  }
+
+  /* Filled accent surfaces. One rule, so no filled surface can drift from the
+     rest: the panel's buttons ask for this class instead of repeating a gradient.
+     The light stop is #5d6972 and not `--color-accent-light`, because a white
+     label has to clear WCAG AA over the whole fill (white on #5d6972 is 5.63:1,
+     on the deep end 9.09:1); the ramp's own light tone measures 2.84:1 with white
+     and is therefore reserved for the helmet mark, which carries no text. */
+  .accent-fill {
+    background-image: linear-gradient(135deg, var(--color-accent-deep), #5d6972);
   }
 
   /* The pill's focus ring. A focusable span has none by default, and the panel

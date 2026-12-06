@@ -8,7 +8,17 @@
 //!
 //! [devices]
 //! "3f2a91c0d4e5b607" = "racing"
+//!
+//! [devices."8a1c55d0e29b7f34"]
+//! layout = "shooter"
+//! name = "Salón"
 //! ```
+//!
+//! A device that never got a custom name keeps the original short form, so an
+//! existing file loads unchanged and stays byte-identical until its owner renames
+//! it. A device that has a name grows into the table form: a name is added
+//! *beside* the layout instead of replacing it, which is why a rename can never
+//! lose the layout that device chose.
 //!
 //! A device is identified by the fingerprint of the three fields its browser
 //! reports ([`crate::session::fingerprint`]), never by the user agent itself:
@@ -46,9 +56,94 @@ pub struct Config {
     /// Layout for a device that has none remembered.
     #[serde(default = "default_layout_name")]
     default_layout: String,
-    /// Fingerprint of a device mapped to the layout its owner chose.
+    /// Fingerprint of a device mapped to what it chose and how it is called.
     #[serde(default)]
-    devices: BTreeMap<String, String>,
+    devices: BTreeMap<String, DeviceEntry>,
+}
+
+/// What the file remembers about one device.
+///
+/// Kept as an untagged enum so both spellings load: the short `"racing"` an older
+/// file wrote, and the table that appears once a device has a name. Serializing
+/// picks the short one whenever there is no name, so the file does not grow for
+/// devices that never got renamed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+enum DeviceEntry {
+    /// The layout alone, the spelling every file had before names existed.
+    Layout(String),
+    /// The layout and/or the custom name of this device.
+    Settings(DeviceSettings),
+}
+
+/// The table form of a device entry.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct DeviceSettings {
+    /// The layout this device chose, when it chose one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    layout: Option<String>,
+    /// The name its owner gave it in the panel, when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+}
+
+impl DeviceEntry {
+    /// The layout this device chose, if any.
+    fn layout(&self) -> Option<&str> {
+        match self {
+            Self::Layout(layout) => Some(layout),
+            Self::Settings(settings) => settings.layout.as_deref(),
+        }
+    }
+
+    /// The custom name of this device, if it has one.
+    fn name(&self) -> Option<&str> {
+        match self {
+            Self::Layout(_) => None,
+            Self::Settings(settings) => settings.name.as_deref(),
+        }
+    }
+
+    /// Replaces the layout, keeping the name.
+    fn set_layout(&mut self, layout: String) {
+        match self {
+            Self::Layout(current) => *current = layout,
+            Self::Settings(settings) => settings.layout = Some(layout),
+        }
+    }
+
+    /// Removes the layout, keeping the name.
+    fn clear_layout(&mut self) {
+        match self {
+            Self::Layout(layout) => layout.clear(),
+            Self::Settings(settings) => settings.layout = None,
+        }
+    }
+
+    /// Replaces the name, keeping the layout.
+    fn set_name(&mut self, name: Option<String>) {
+        let layout = self.layout().map(ToOwned::to_owned);
+        *self = Self::Settings(DeviceSettings { layout, name });
+    }
+
+    /// Collapses the entry into the shortest spelling it can have.
+    ///
+    /// [`None`] means the entry carries nothing and must not stay in the file.
+    fn normalized(self) -> Option<Self> {
+        let (layout, name) = match self {
+            Self::Layout(layout) => (Some(layout), None),
+            Self::Settings(settings) => (settings.layout, settings.name),
+        };
+        // An empty string is absence, never a value: an entry that carries nothing
+        // must leave the file instead of turning into `key = ""`.
+        let layout = layout.filter(|layout| !layout.is_empty());
+        let name = name.filter(|name| !name.is_empty());
+        match (layout, name) {
+            (Some(layout), None) => Some(Self::Layout(layout)),
+            (None, None) => None,
+            (layout, name) => Some(Self::Settings(DeviceSettings { layout, name })),
+        }
+    }
 }
 
 /// The layout name an absent `default_layout` key means.
@@ -93,7 +188,13 @@ impl Config {
     /// The layout remembered for `fingerprint`, if any.
     #[must_use]
     pub fn layout_for(&self, fingerprint: &str) -> Option<&str> {
-        self.devices.get(fingerprint).map(String::as_str)
+        self.devices.get(fingerprint).and_then(DeviceEntry::layout)
+    }
+
+    /// The custom name remembered for `fingerprint`, if any.
+    #[must_use]
+    pub fn name_for(&self, fingerprint: &str) -> Option<&str> {
+        self.devices.get(fingerprint).and_then(DeviceEntry::name)
     }
 
     /// How many devices the file remembers.
@@ -233,6 +334,12 @@ impl ConfigStore {
         self.config.layout_for(fingerprint)
     }
 
+    /// The custom name remembered for `fingerprint`, if any.
+    #[must_use]
+    pub fn name_for(&self, fingerprint: &str) -> Option<&str> {
+        self.config.name_for(fingerprint)
+    }
+
     /// Applies the catalogue rule to the default layout.
     ///
     /// A default the catalogue cannot serve would leave every phone asking for a
@@ -284,14 +391,46 @@ impl ConfigStore {
     /// Remembers `layout` for `fingerprint` and writes the file.
     ///
     /// A device that already has this layout is not written again, so nothing
-    /// touches the disk until the admin actually changes something.
+    /// touches the disk until the admin actually changes something. A custom name
+    /// the device already has is kept: the two settings live in the same entry,
+    /// and choosing a layout must never erase the name.
     pub fn remember_layout(&mut self, fingerprint: &str, layout: &str) -> io::Result<()> {
         if fingerprint.is_empty() || self.config.layout_for(fingerprint) == Some(layout) {
             return Ok(());
         }
-        self.config
+        let mut entry = self
+            .config
             .devices
-            .insert(fingerprint.to_owned(), layout.to_owned());
+            .remove(fingerprint)
+            .unwrap_or_else(|| DeviceEntry::Settings(DeviceSettings::default()));
+        entry.set_layout(layout.to_owned());
+        if let Some(entry) = entry.normalized() {
+            self.config.devices.insert(fingerprint.to_owned(), entry);
+        }
+        self.save()
+    }
+
+    /// Remembers `name` for `fingerprint`, or forgets it when it is [`None`], and
+    /// writes the file.
+    ///
+    /// An empty string is the same as [`None`]: a device with a blank name must
+    /// fall back to the automatic one instead of storing whitespace. The layout is
+    /// kept, which is the whole point of a name living beside it: renaming a phone
+    /// must not send it back to the default layout.
+    pub fn remember_name(&mut self, fingerprint: &str, name: Option<&str>) -> io::Result<()> {
+        let name = name.map(str::trim).filter(|name| !name.is_empty());
+        if fingerprint.is_empty() || self.config.name_for(fingerprint) == name {
+            return Ok(());
+        }
+        let mut entry = self
+            .config
+            .devices
+            .remove(fingerprint)
+            .unwrap_or_else(|| DeviceEntry::Settings(DeviceSettings::default()));
+        entry.set_name(name.map(ToOwned::to_owned));
+        if let Some(entry) = entry.normalized() {
+            self.config.devices.insert(fingerprint.to_owned(), entry);
+        }
         self.save()
     }
 
@@ -299,13 +438,19 @@ impl ConfigStore {
     ///
     /// Returns the layout that was dropped. The entry is gone from memory even
     /// when the write fails, so a stale value cannot make the server warn on every
-    /// connection of that device; the failure is returned to be logged.
+    /// connection of that device; the failure is returned to be logged. A custom
+    /// name this device has is kept: only the layout went stale.
     fn forget_layout(&mut self, fingerprint: &str) -> io::Result<Option<String>> {
-        let Some(layout) = self.config.devices.remove(fingerprint) else {
+        let Some(mut entry) = self.config.devices.remove(fingerprint) else {
             return Ok(None);
         };
+        let layout = entry.layout().map(ToOwned::to_owned);
+        entry.clear_layout();
+        if let Some(entry) = entry.normalized() {
+            self.config.devices.insert(fingerprint.to_owned(), entry);
+        }
         self.save()?;
-        Ok(Some(layout))
+        Ok(layout)
     }
 
     /// Writes the in-memory settings, when the environment named a file.
@@ -692,9 +837,149 @@ mod tests {
         let mut store = ConfigStore::load(Some(scratch.path.clone()));
 
         store.remember_layout("", "racing").expect("ignored");
+        store.remember_name("", Some("Salón")).expect("ignored");
 
         assert_eq!(store.layout_for(""), None);
+        assert_eq!(store.name_for(""), None);
         assert_eq!(store.config().device_count(), 0);
         assert!(!scratch.file().exists());
+    }
+
+    #[test]
+    fn the_short_form_a_file_had_before_names_still_loads() {
+        // Red environment: parse every `devices` value as a table and the file this
+        // server itself wrote before names existed stops loading: the device loses
+        // its layout and returns to the default on its next connection.
+        let scratch = Scratch::new();
+        scratch.write("default_layout = \"default\"\n\n[devices]\n6edbb434c3973303 = \"racing\"\n");
+
+        let store = ConfigStore::load(Some(scratch.path.clone()));
+
+        assert_eq!(store.layout_for("6edbb434c3973303"), Some("racing"));
+        assert_eq!(
+            store.name_for("6edbb434c3973303"),
+            None,
+            "a layout alone means no custom name"
+        );
+        assert_eq!(store.config().device_count(), 1);
+    }
+
+    #[test]
+    fn a_name_and_a_layout_round_trip_together() {
+        // Red environment: store one field per device and the second save drops the
+        // first, which is exactly the reconnect this task has to survive.
+        let scratch = Scratch::new();
+        let mut store = ConfigStore::load(Some(scratch.path.clone()));
+        store
+            .remember_layout("abc123", "racing")
+            .expect("the layout");
+        store
+            .remember_name("abc123", Some("Salón"))
+            .expect("the name");
+
+        let reloaded = ConfigStore::load(Some(scratch.path.clone()));
+        assert_eq!(reloaded.layout_for("abc123"), Some("racing"));
+        assert_eq!(reloaded.name_for("abc123"), Some("Salón"));
+
+        let contents = scratch.contents();
+        assert!(contents.contains(r#"layout = "racing""#), "{contents}");
+        assert!(contents.contains(r#"name = "Salón""#), "{contents}");
+    }
+
+    #[test]
+    fn adding_a_name_does_not_drop_the_layout() {
+        // Red environment: write the name in place of the entry, or forget the
+        // layout while building the table, and a rename sends the phone back to the
+        // default layout the admin had already changed.
+        let scratch = Scratch::new();
+        let mut store = ConfigStore::load(Some(scratch.path.clone()));
+        store.remember_layout("abc", "racing").expect("the layout");
+        store.remember_name("abc", Some("Salón")).expect("the name");
+
+        assert_eq!(store.layout_for("abc"), Some("racing"));
+        assert_eq!(store.name_for("abc"), Some("Salón"));
+
+        // And choosing a layout after the rename keeps the name: the two settings
+        // live beside each other, never one over the other.
+        store.remember_layout("abc", "shooter").expect("a layout");
+        assert_eq!(store.name_for("abc"), Some("Salón"));
+        let reloaded = ConfigStore::load(Some(scratch.path.clone()));
+        assert_eq!(reloaded.name_for("abc"), Some("Salón"));
+        assert_eq!(reloaded.layout_for("abc"), Some("shooter"));
+    }
+
+    #[test]
+    fn a_renamed_device_does_not_rewrite_the_entries_of_the_others() {
+        // Red environment: serialize every entry as a table and a rename stops the
+        // file being byte-identical for the devices that never got a name; red as
+        // well if the writer emits a table before a value and the file splits.
+        let scratch = Scratch::new();
+        scratch.write(
+            "default_layout = \"default\"\n\n[devices]\naaa111 = \"racing\"\nzzz999 = \"shooter\"\n",
+        );
+        let mut store = ConfigStore::load(Some(scratch.path.clone()));
+        store
+            .remember_name("mmm555", Some("Salón"))
+            .expect("the name");
+
+        let contents = scratch.contents();
+        assert!(contents.contains(r#"aaa111 = "racing""#), "{contents}");
+        assert!(contents.contains(r#"zzz999 = "shooter""#), "{contents}");
+        assert!(contents.contains("[devices."), "{contents}");
+        assert!(contents.contains(r#"name = "Salón""#), "{contents}");
+
+        let reloaded = ConfigStore::load(Some(scratch.path.clone()));
+        assert_eq!(reloaded.layout_for("aaa111"), Some("racing"));
+        assert_eq!(reloaded.layout_for("zzz999"), Some("shooter"));
+        assert_eq!(reloaded.name_for("mmm555"), Some("Salón"));
+        assert_eq!(reloaded.layout_for("mmm555"), None);
+    }
+
+    #[test]
+    fn clearing_the_name_leaves_the_layout_and_an_empty_entry_is_removed() {
+        // Red environment: keep an entry with no fields, or drop the whole entry on
+        // a clear, and the phone either loses its layout or leaves a blank table
+        // behind in a file a human has to read.
+        let scratch = Scratch::new();
+        let mut store = ConfigStore::load(Some(scratch.path.clone()));
+        store.remember_layout("abc", "racing").expect("the layout");
+        store.remember_name("abc", Some("Salón")).expect("the name");
+
+        store.remember_name("abc", None).expect("the clear");
+        assert_eq!(store.name_for("abc"), None);
+        assert_eq!(store.layout_for("abc"), Some("racing"));
+        assert!(
+            scratch.contents().contains(r#"abc = "racing""#),
+            "a nameless device goes back to the short form: {}",
+            scratch.contents()
+        );
+
+        // A device that only had a name leaves the file entirely when it is cleared,
+        // and a whitespace-only name never creates one.
+        store.remember_name("def", Some("Sala")).expect("the name");
+        assert_eq!(store.config().device_count(), 2);
+        store.remember_name("def", Some("   ")).expect("the clear");
+        assert_eq!(store.name_for("def"), None);
+        assert_eq!(store.config().device_count(), 1);
+    }
+
+    #[test]
+    fn a_corrupt_device_entry_does_not_take_the_server_down() {
+        // Red environment: propagate the parse error from `read` and one hand-edited
+        // entry keeps the whole server from starting, taking every other device's
+        // layout with it.
+        let scratch = Scratch::new();
+        scratch.write("default_layout = \"default\"\n\n[devices]\nabc = 42\n");
+
+        let mut store = ConfigStore::load(Some(scratch.path.clone()));
+        assert_eq!(store.default_layout(), DEFAULT_LAYOUT);
+        assert_eq!(store.layout_for("abc"), None);
+
+        // The file is recoverable by the next save instead of poison for ever.
+        store
+            .remember_name("abc", Some("Salón"))
+            .expect("a clean save");
+        let reloaded = ConfigStore::load(Some(scratch.path.clone()));
+        assert_eq!(reloaded.name_for("abc"), Some("Salón"));
     }
 }

@@ -862,3 +862,150 @@ async fn a_stale_claim_does_not_drop_the_remembered_layout() {
         "a bad claim must not rewrite the config"
     );
 }
+
+/// The custom name `/api/clients` reports for one client.
+async fn client_name(server: &Server, player_id: u8) -> Option<String> {
+    let clients = get_json(server, "/api/clients").await;
+    clients
+        .as_array()
+        .expect("an array of clients")
+        .iter()
+        .find(|client| client["playerId"] == player_id)
+        .unwrap_or_else(|| panic!("client {player_id} in {clients}"))["name"]
+        .as_str()
+        .map(ToOwned::to_owned)
+}
+
+#[tokio::test]
+async fn a_renamed_device_keeps_its_name_when_it_comes_back() {
+    // The observable point of this task: a name belongs to the device, not to the
+    // connection. Red environment: keep the name on the session only, or key the
+    // file entry on the player id, and the phone that reconnects as player 1 comes
+    // back as `iPhone` — the panel loses the name its owner gave it on every
+    // reload.
+    let server = start().await;
+
+    let mut first = connect(server.port).await;
+    let _ = next_json(&mut first).await;
+    first
+        .send(device_info(IPHONE, "iPhone", 5, "default"))
+        .await
+        .unwrap();
+    wait_for_device_info(&server, 1).await;
+    assert_eq!(
+        post_settings(&server, 1, r#"{"layout":"racing"}"#).await,
+        StatusCode::OK
+    );
+    assert_eq!(next_json(&mut first).await["layout"], "racing");
+
+    // The admin renames this phone. The whitespace is the browser's, not the name.
+    let (status, body) = post_settings_body(&server, 1, r#"{"name":"  Salón  "}"#).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["nameRemembered"], true);
+    assert_eq!(client_name(&server, 1).await.as_deref(), Some("Salón"));
+
+    // The name went beside the layout, never over it.
+    let contents = server.config_contents();
+    assert!(contents.contains(r#"name = "Salón""#), "{contents}");
+    assert!(contents.contains(r#"layout = "racing""#), "{contents}");
+
+    // The phone drops and comes back as player 1.
+    drop(first);
+    wait_until_empty(&server).await;
+    let mut again = connect(server.port).await;
+    assert_eq!(next_json(&mut again).await["playerId"], 1);
+    assert_eq!(client_name(&server, 1).await, None, "nothing is known yet");
+
+    again
+        .send(device_info(IPHONE, "iPhone", 5, "default"))
+        .await
+        .unwrap();
+    wait_for_device_info(&server, 1).await;
+
+    assert_eq!(
+        client_name(&server, 1).await.as_deref(),
+        Some("Salón"),
+        "the same device_info must bring the name back"
+    );
+    assert_eq!(
+        client_layout(&server, 1).await,
+        "racing",
+        "and the layout it chose is still the one it gets"
+    );
+
+    // An empty name is how the panel clears it: the device falls back to the
+    // automatic label and keeps its layout.
+    let (status, body) = post_settings_body(&server, 1, r#"{"name":""}"#).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["nameRemembered"], true);
+    assert_eq!(client_name(&server, 1).await, None);
+    let contents = server.config_contents();
+    assert!(!contents.contains("Salón"), "{contents}");
+    assert!(contents.contains(r#"= "racing""#), "{contents}");
+}
+
+#[tokio::test]
+async fn an_invalid_name_is_refused_and_stores_nothing() {
+    // Red environment: truncate the string instead of refusing it and the owner is
+    // shown a name the server never saved; accept a control character and it
+    // reaches the panel and the config file.
+    let server = start().await;
+    let mut ws = connect(server.port).await;
+    let _ = next_json(&mut ws).await;
+    ws.send(device_info(IPHONE, "iPhone", 5, "default"))
+        .await
+        .unwrap();
+    wait_for_device_info(&server, 1).await;
+
+    let too_long = "x".repeat(25);
+    let (status, body) =
+        post_settings_body(&server, 1, &format!(r#"{{"name":"{too_long}"}}"#)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body["error"],
+        "El nombre no puede tener más de 24 caracteres"
+    );
+    assert_eq!(client_name(&server, 1).await, None);
+    assert!(
+        !server.config_file().exists(),
+        "a refused name must not write the config"
+    );
+
+    let (status, body) = post_settings_body(&server, 1, r#"{"name":"Sa\u0007lón"}"#).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "El nombre contiene caracteres no válidos");
+    assert_eq!(client_name(&server, 1).await, None);
+
+    // The rejected patches applied nothing else either, and the good one still works.
+    let (status, body) = post_settings_body(&server, 1, r#"{"name":"Salón"}"#).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["nameRemembered"], true);
+    assert_eq!(client_name(&server, 1).await.as_deref(), Some("Salón"));
+}
+
+#[tokio::test]
+async fn a_name_without_a_fingerprint_lives_only_in_this_session() {
+    // Red environment: store it under an empty key, or answer a bare `success`, and
+    // the owner is told a name was kept that the next connection will not have.
+    let server = start().await;
+    let mut ws = connect(server.port).await;
+    let _ = next_json(&mut ws).await;
+
+    // The browser has not introduced itself, so there is nothing to key the name on.
+    let (status, body) = post_settings_body(&server, 1, r#"{"name":"Salón"}"#).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["nameRemembered"], false);
+    assert_eq!(
+        body["notice"],
+        "El nombre se aplica solo a esta sesión: el dispositivo aún no se ha identificado"
+    );
+    assert_eq!(
+        client_name(&server, 1).await.as_deref(),
+        Some("Salón"),
+        "the session is renamed even though the file cannot keep it"
+    );
+    assert!(
+        !server.config_file().exists(),
+        "a name with no fingerprint must not write the config"
+    );
+}
