@@ -160,7 +160,8 @@ html {
      it, but the default bar is still a bright strip on some engines, and this page
      is near-black. Naming the colours leaves nothing to the engine's theme. */
   #clients-list,
-  #layout-picker-grid {
+  #builder-layouts,
+  #builder-palette {
     scrollbar-width: thin;
     scrollbar-color: var(--color-panel-border) transparent;
   }
@@ -312,35 +313,306 @@ html {
     display: none;
   }
 
-  /* The layout picker is a native modal too, centred for the same reason as the
-     connect dialog: the reset above zeroes the margin the user agent centres it
-     with. */
-  .layout-dialog {
-    @apply m-auto;
-  }
-
-  .layout-dialog::backdrop {
-    background: rgb(0 0 0 / 0.7);
-  }
-
-  /* The miniature: the real layout rendered by the phone's grid engine at a fixed
-     stage size, with one transform scaling it down. The frame only clips and
-     gives the scaled drawing the room it occupies. */
-  .layout-mini {
-    position: relative;
-    display: block;
-    width: 100%;
-    aspect-ratio: 25 / 12;
+  /* The layout editor, read as five bands: the header, the saved layouts on the
+     left, the grid in the middle, the stage over the palette on the right, and the
+     footer. The three middle bands are one row of three columns — 13rem on each
+     side and the grid taking what is left — and only the two sidebars scroll, so
+     the grid never has to share its width with a scrollbar. */
+  /* The panel centred in the margin the overlay keeps around it: `margin: auto`
+     centres it without the clipping `align-items: center` produces, and the height
+     cap is the space that margin leaves, so it can never reach the window edge. */
+  .builder-dialog {
+    display: flex;
+    flex-direction: column;
+    width: min(96vw, 88rem);
+    max-height: 100%;
+    margin: auto;
     overflow: hidden;
+    border: 1px solid var(--color-panel-border);
+    border-radius: 0.75rem;
+    background: var(--color-panel);
+  }
+
+  .builder-body {
+    display: grid;
+    grid-template-columns: 13rem minmax(0, 1fr) 13rem;
+    flex: 1 1 auto;
+    min-height: 0;
+  }
+
+  .builder-side {
+    min-width: 0;
+    min-height: 0;
+  }
+
+  /* The list of saved layouts scrolls on its own: the catalogue is as long as the
+     user makes it, and neither the header nor the footer moves for it. */
+  .builder-side-left {
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+    padding: 0.75rem;
+    border-right: 1px solid var(--color-panel-border);
+    overflow-y: auto;
+    scrollbar-width: thin;
+    scrollbar-color: var(--color-panel-border) transparent;
+  }
+
+  .builder-side-title {
+    color: var(--color-muted);
+    font-size: 0.75rem;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+  }
+
+  /* Starting a new layout is an entry like the others, drawn dashed because there
+     is nothing behind it yet. */
+  .builder-new-layout {
+    flex-shrink: 0;
+    padding: 0.4rem 0.6rem;
+    border: 1px dashed var(--color-panel-border);
+    border-radius: 0.5rem;
+    background: transparent;
+    color: var(--color-text);
+    font-size: 0.8125rem;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .builder-new-layout:hover {
+    border-color: var(--color-accent);
+  }
+
+  .builder-layout-list {
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+  }
+
+  /* One saved layout: its name and, on the right, the two marks that say which one
+     the device is on and which one is being edited. The marks are words, so the
+     difference does not rest on colour; the border and the fill only underline it. */
+  .builder-layout-entry {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    width: 100%;
+    padding: 0.4rem 0.6rem;
+    border: 1px solid var(--color-panel-border);
+    border-radius: 0.5rem;
+    background: transparent;
+    color: var(--color-text);
+    font-size: 0.8125rem;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .builder-layout-entry:hover {
+    border-color: var(--color-accent);
+  }
+
+  .builder-layout-entry[aria-current='true'] {
+    border-color: var(--color-accent);
+  }
+
+  .builder-layout-entry[data-editing='true'] {
+    background: var(--color-panel-hover);
+  }
+
+  .builder-layout-marks {
+    display: flex;
+    flex-shrink: 0;
+    gap: 0.25rem;
+    font-size: 0.6875rem;
+  }
+
+  .builder-mark-using {
+    color: var(--color-accent);
+  }
+
+  .builder-mark-editing {
+    color: var(--color-text);
+    font-weight: 600;
+  }
+
+  .builder-layouts-empty {
+    color: var(--color-muted);
+    font-size: 0.75rem;
+  }
+
+  /* The grid's zone: the box that composes the layout, vertically centred in the
+     space the header and the footer leave. The box itself keeps its proportion; the
+     zone only pads and centres it. */
+  .builder-zone-grid {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    min-width: 0;
+    min-height: 0;
+    padding: 0.875rem 1.25rem;
+    overflow-y: auto;
+    scrollbar-width: thin;
+    scrollbar-color: var(--color-panel-border) transparent;
+  }
+
+  /* The composition frame: 16:9 whatever the column gives it, and centred in the
+     row by its own auto margins. The drawing inside is fitted by width, so the same
+     room is left above and below — the letterbox is symmetric on purpose. */
+  .builder-frame {
+    position: relative;
+    flex-shrink: 0;
+    aspect-ratio: 16 / 9;
+    margin: auto;
+    overflow: hidden;
+    border: 1px solid rgba(255, 255, 255, 0.06);
     border-radius: 0.5rem;
     background: #000;
   }
 
-  .layout-mini-stage {
-    position: absolute;
-    top: 0;
-    left: 0;
-    transform-origin: top left;
+  /* The right sidebar is the palette from top to bottom: the entries are the
+     controls, so nothing sits above them drawing a control a second time. */
+  .builder-side-right {
+    display: flex;
+    flex-direction: column;
+    border-left: 1px solid var(--color-panel-border);
+  }
+
+  .builder-palette {
+    flex: 1 1 auto;
+    min-height: 0;
+    padding: 0.75rem;
+    overflow-y: auto;
+    scrollbar-width: thin;
+    scrollbar-color: var(--color-panel-border) transparent;
+  }
+
+  .builder-palette-list {
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+  }
+
+  /* One palette row: the real control on the left, the code and the Spanish name
+     on the right. The drawing is built at its own size and scaled into the row, so
+     the component keeps the proportions it will have on the grid. */
+  .builder-palette-entry {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    padding: 0.2rem;
+    border: 1px solid transparent;
+    border-radius: 0.5rem;
+    cursor: grab;
+  }
+
+  .builder-palette-entry:hover {
+    border-color: var(--color-accent);
+    background: rgb(76 154 255 / 0.12);
+  }
+
+  .builder-palette-drawing {
+    flex-shrink: 0;
+    width: 72px;
+    height: 45px;
+    overflow: hidden;
+    border-radius: 0.375rem;
+    background: #000;
+  }
+
+  .builder-palette-canvas {
+    display: block;
+    width: 120px;
+    height: 75px;
+    transform: scale(0.6);
+    transform-origin: 0 0;
     pointer-events: none;
+  }
+
+  /* The row draws the component at its own size and lets the component keep the
+     display it gave itself: a button is centred by its own flex box, and only the
+     pad — which is inline by default — needs to be told to fill its stage. */
+  .builder-palette-canvas > * {
+    width: 120px;
+    height: 75px;
+  }
+
+  .builder-palette-canvas mando-pad {
+    display: block;
+  }
+
+  .builder-palette-text {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+
+  .builder-palette-code {
+    font-family: var(--font-proto);
+    font-size: 0.75rem;
+    font-weight: 600;
+    color: var(--color-text);
+  }
+
+  .builder-palette-name {
+    font-size: 0.6875rem;
+    line-height: 1.25;
+    color: var(--color-muted);
+  }
+
+  /* The row draws the component at full ink. The components themselves keep their
+     restraint — a button rests at 25 % because a pad that is not being pressed
+     should not shout on the phone — but a palette whose job is identifying a
+     control at a glance cannot ship watermarks, so the lift lives here, scoped to
+     the drawing inside the row and nowhere else. */
+  .builder-palette-drawing .mando-btn {
+    color: var(--color-text);
+  }
+
+  .builder-palette-drawing .face-btn-ref {
+    opacity: 1;
+  }
+
+  /* The delete control of a selection: small, on the corner of the ring, red
+     because it destroys something. It lives inside the drawing, so it scales with
+     it. */
+  .builder-delete {
+    position: absolute;
+    z-index: 7;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 18px;
+    height: 18px;
+    border: 1px solid var(--color-danger);
+    border-radius: 50%;
+    background: var(--color-panel);
+    color: var(--color-danger);
+    font-size: 10px;
+    line-height: 1;
+    cursor: pointer;
+  }
+
+  .builder-delete:hover {
+    background: var(--color-danger);
+    color: #fff;
+  }
+
+  /* The action that gives the layout to the device is the filled one, because it is
+     the one that changes something outside the editor. Disabled — no device, nothing
+     saved, or the device already on it — it keeps its shape and loses its weight. */
+  .builder-use {
+    padding: 0.375rem 0.875rem;
+    border: none;
+    border-radius: 0.375rem;
+    color: #fff;
+    font-size: 0.75rem;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .builder-use:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
   }
 }

@@ -1,23 +1,74 @@
-import { buildLayout } from './components/grid-engine.js'
+import { buildLayout, createComponent } from './components/grid-engine.js'
 import './components/mando-button.js'
 import './components/mando-joystick.js'
 import './components/mando-pad.js'
 
-export function openBuilder(existing) {
-  const already = document.getElementById('builder-overlay')
-  if (already) already.remove()
+// The close of the editor that is open, if any: opening a second one closes the
+// first so its document listeners never outlive it.
+let activeClose = null
+
+// The layout editor, read as five bands: the header with the name and the two file
+// actions, the list of saved layouts on the left, the grid in the middle, the stage
+// over the palette on the right, and the footer that cancels, saves, or gives the
+// layout to a device.
+//
+// `existing` is the layout it opens on — `{id, name, areas}`, the shape
+// `/api/layouts/:id` answers with — and `device` is the pad whose card opened it:
+// `{playerId, layout}`. The device decides two things and nothing else: which entry
+// the left sidebar marks as in use, and whether "Usar en este mando" can be
+// pressed. Without one, the editor edits the catalogue and saves.
+export function openBuilder(existing, device) {
+  // A second opening closes the first one completely: its listeners go with it.
+  if (activeClose) activeClose()
+  activeClose = null
 
   const model = existing
-    ? { ...existing, areas: [...existing.areas] }
+    ? { id: existing.id || '', name: existing.name || '', areas: [...existing.areas] }
     : emptyModel()
 
+  // What the footer's third action needs: the identity the settings route takes,
+  // and the layout that pad is on right now.
+  const host = device && device.playerId
+    ? { playerId: device.playerId, layout: device.layout || '' }
+    : null
+
+  // The overlay is the margin: 24px of it, so the dialog can never sit flush against
+  // the window edge nor cover the panel's own header. The dialog centres itself in
+  // what the padding leaves (`margin: auto`), which also keeps the top reachable
+  // when the window is shorter than the dialog.
+  const OUTER_MARGIN = 24
   const overlay = document.createElement('div')
   overlay.id = 'builder-overlay'
-  overlay.style.cssText = 'position:fixed;inset:0;z-index:1000;background:rgba(0,0,0,0.65);display:flex;align-items:center;justify-content:center'
+  overlay.setAttribute('role', 'dialog')
+  overlay.setAttribute('aria-modal', 'true')
+  overlay.setAttribute('aria-label', 'Editor de layouts')
+  overlay.style.cssText = `position:fixed;inset:0;z-index:1000;background:rgba(0,0,0,0.65);display:flex;padding:${OUTER_MARGIN}px;overflow:auto`
 
+  // The catalogue `/api/layouts` lists: `{id, name}`, nothing else. The body of one
+  // is read when it is chosen, from the same route the device loads.
+  let savedLayouts = []
   let selCode = null
   let selRect = null
   let dragFromRect = null
+  let nameInput = null
+  // The three bands that decide each other's height: the frame asks for what it
+  // needs and the middle row takes it, so the modal never grows to the catalogue.
+  let bodyEl = null
+  let headerEl = null
+  let footerEl = null
+  // One controller for the listeners that outlive the build. Closing the editor
+  // takes all of them with it, whether it closes by `✕`, by `Cancelar`, by saving
+  // or by giving the layout to the device.
+  const lifecycle = new AbortController()
+  const closing = () => {
+    lifecycle.abort()
+    overlay.remove()
+  }
+  activeClose = closing
+
+  // What the palette chips and the stage caption say: the short code is the
+  // identity, this is the name a person reads.
+  const TITLES = { PD: 'D-Pad', AY: 'ABXY', AB: 'A+B', ABX: 'ABX', BA: 'Botón A', BB: 'Botón B', BX: 'Botón X', BY: 'Botón Y', LT: 'Gatillo Izquierdo', LB: 'Hombro Izquierdo', RB: 'Hombro Derecho', RT: 'Gatillo Derecho', L3: 'Pulsar Joystick Izquierdo', R3: 'Pulsar Joystick Derecho', SE: 'SELECT', ST: 'START', LS: 'Joystick Izquierdo', RS: 'Joystick Derecho' }
 
   function emptyModel() {
     const row = '-- '.repeat(11) + '--'
@@ -105,20 +156,78 @@ export function openBuilder(existing) {
   let resizeStartRect = null
   let resizeValid = false
 
+  // The width the grid is drawn at before it is scaled to the column it sits in.
+  //
+  // 1060 is the preview width the editor this replaced drew: twelve columns across
+  // what a 1100px modal left after its own margins. The components are not fluid
+  // inside — the joystick's dot, the face letters, the d-pad bars and the
+  // SELECT/START icons are fixed pixels — so drawing twelve columns into whatever
+  // the centre column happens to be (922px between the two 13rem sidebars at
+  // 1440) changed the picture: the boxes shrank and their contents did not, and a
+  // stick read as a big empty rectangle with a dot in it. Drawing at this width and
+  // scaling the whole drawing keeps every proportion of the editor the user
+  // approved, at any window size.
+  const GRID_WIDTH = 1060
+  // The composition box is 16:9 whatever the column gives it, and the drawing — two
+  // squares wide by one tall, twelve columns by six rows — is fitted inside. Fitting
+  // by width leaves the same room above and below: that letterbox is symmetric on
+  // purpose, and it is why the modal no longer has to be as tall as the catalogue
+  // beside it.
+  const FRAME_RATIO = 16 / 9
+  const MIN_FRAME_WIDTH = 320
+  const MIN_FRAME_HEIGHT = 180
+
   function renderPreview() {
-    const container = document.getElementById('builder-preview')
-    if (!container) return
-    const w = container.offsetWidth
-    const h = w * 0.48
-    container.style.cssText = `width:100%;height:${h}px;position:relative`
-    container.innerHTML = ''
+    const frame = document.getElementById('builder-preview')
+    if (!frame) return
+    const zone = frame.parentElement
+    const zoneStyle = zone ? getComputedStyle(zone) : null
+    const padX = zoneStyle ? parseFloat(zoneStyle.paddingLeft) + parseFloat(zoneStyle.paddingRight) : 0
+    const padY = zoneStyle ? parseFloat(zoneStyle.paddingTop) + parseFloat(zoneStyle.paddingBottom) : 0
+
+    // 16:9 from the column it sits in, and narrowed — never squashed — when the
+    // window has less height to give than the box asks for. The proportion is the
+    // same at either size, so the drawing never stretches.
+    let width = Math.max(MIN_FRAME_WIDTH, Math.round((zone ? zone.clientWidth : GRID_WIDTH) - padX))
+    let height = Math.round(width / FRAME_RATIO)
+    const chrome = (headerEl ? headerEl.offsetHeight : 0) + (footerEl ? footerEl.offsetHeight : 0)
+    // What the window leaves once the margin above and below and the two ends of
+    // the dialog are taken: the row never asks for more, so the margin survives.
+    const room = window.innerHeight - 2 * OUTER_MARGIN - chrome - padY
+    if (height > room && room > MIN_FRAME_HEIGHT) {
+      height = room
+      width = Math.round(height * FRAME_RATIO)
+    }
+    frame.style.width = `${width}px`
+    frame.style.height = `${height}px`
+    frame.innerHTML = ''
+
+    const scale = Math.min(1, width / GRID_WIDTH)
+    const drawnHeight = Math.round(GRID_WIDTH * 0.48)
+    // The height the drawing occupies once scaled, rounded before the letterbox is
+    // split, so the room above and the room below come out the same. The box has a
+    // one-pixel border, so the split is measured against what the border leaves.
+    const outerHeight = frame.clientHeight
+    const drawnVisual = Math.round(drawnHeight * scale)
+    // Everything below lives in the drawing's own pixels; one transform fits it to
+    // the box, so the cells and the components keep their proportion, and the box's
+    // spare height is split evenly above and below.
+    const container = document.createElement('div')
+    container.id = 'builder-grid'
+    container.style.cssText = `position:absolute;left:0;top:${Math.floor((outerHeight - drawnVisual) / 2)}px;width:${GRID_WIDTH}px;height:${drawnHeight}px;transform:scale(${scale});transform-origin:top left`
+    frame.appendChild(container)
+
+    // The middle row takes the height the box asked for, so the modal hugs the grid
+    // instead of growing to the list beside it.
+    if (bodyEl) bodyEl.style.height = `${height + padY}px`
+
     const m = gridToMatrix(model.areas)
     const areas = matrixToAreas(m)
 
     // Layer 1: buildLayout component preview (real components, normal flow, no pointer events)
     const config = { id: model.id, name: model.name, areas }
     const layoutEl = buildLayout(config)
-    layoutEl.style.height = `${h}px`
+    layoutEl.style.height = `${drawnHeight}px`
     layoutEl.style.pointerEvents = 'none'
     container.appendChild(layoutEl)
 
@@ -182,7 +291,7 @@ export function openBuilder(existing) {
                 m[rr][cc] = src.code
             selRect = { r: nr, c: nc, w: src.w, h: src.h, code: src.code }
           } else {
-            // From toolbar: place / replace area (no duplicates)
+            // From the palette: place / replace area (no duplicates)
             if (codeExists(m, dropCode)) return
             const area = findAreaRect(m, targetR, targetC)
             if (area && area.code !== '--') {
@@ -205,6 +314,12 @@ export function openBuilder(existing) {
           selCode = area ? area.code : null
           renderPreview()
         })
+        // A double click on an area deletes it, without going through the palette:
+        // removing something is a property of the thing itself.
+        cell.addEventListener('dblclick', () => {
+          const area = findAreaRect(m, parseInt(cell.dataset.r), parseInt(cell.dataset.c))
+          if (area) clearRect(area)
+        })
 
         grid.appendChild(cell)
       }
@@ -217,8 +332,10 @@ export function openBuilder(existing) {
 
   function computeNewRect(e, container, dir, startRect, matrix) {
     const bbox = container.getBoundingClientRect()
-    const cellW = container.offsetWidth / 12
-    const cellH = container.offsetHeight / 6
+    // The box the reader sees: the canvas is scaled to the column, so a cell is as
+    // wide as the painted rectangle says and not as wide as the drawing is.
+    const cellW = bbox.width / 12
+    const cellH = bbox.height / 6
     const { r, c, w, h, code } = startRect
     const mx = e.clientX - bbox.left
     const my = e.clientY - bbox.top
@@ -321,6 +438,25 @@ export function openBuilder(existing) {
       })
       container.appendChild(handle)
     }
+
+    // The ring carries its own way out: the palette no longer offers one, so the
+    // control that deletes an area sits on the corner of the selection it deletes,
+    // inside the drawing so it scales with it.
+    const remove = document.createElement('button')
+    remove.type = 'button'
+    remove.id = 'builder-delete-area'
+    remove.className = 'builder-delete'
+    remove.title = 'Borrar esta área'
+    remove.setAttribute('aria-label', 'Borrar esta área')
+    remove.textContent = '🗑'
+    remove.style.top = `${Math.round(r * cellH - 9)}px`
+    remove.style.left = `${Math.round(Math.min((c + w) * cellW - 9, container.offsetWidth - 18))}px`
+    remove.addEventListener('pointerdown', e => e.stopPropagation())
+    remove.addEventListener('click', e => {
+      e.stopPropagation()
+      deleteSelection()
+    })
+    container.appendChild(remove)
   }
 
   function applyCode(code) {
@@ -340,45 +476,219 @@ export function openBuilder(existing) {
     renderPreview()
   }
 
-  function buildToolbar() {
-    const codes = ['PD', 'AY', 'AB', 'ABX', 'BA', 'BB', 'BX', 'BY', 'LT', 'LB', 'RB', 'RT', 'L3', 'R3', 'SE', 'ST', 'LS', 'RS']
-    const bar = document.createElement('div')
-    bar.style.cssText = 'display:flex;flex-wrap:wrap;gap:6px;padding:14px 20px;border-radius:8px'
-    const TITLES = { PD: 'D-Pad', AY: 'ABXY', AB: 'A+B', ABX: 'ABX', BA: 'Botón A', BB: 'Botón B', BX: 'Botón X', BY: 'Botón Y', LT: 'Gatillo Izquierdo', LB: 'Hombro Izquierdo', RB: 'Hombro Derecho', RT: 'Gatillo Derecho', L3: 'Pulsar Joystick Izquierdo', R3: 'Pulsar Joystick Derecho', SE: 'SELECT', ST: 'START', LS: 'Joystick Izquierdo', RS: 'Joystick Derecho' }
-    for (const code of codes) {
-      const btn = document.createElement('div')
-      btn.textContent = code
-      btn.title = TITLES[code] || code
-      btn.draggable = true
-      btn.style.cssText = 'padding:8px 14px;font-size:13px;font-weight:600;font-family:monospace;border-radius:6px;cursor:grab;background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.1);color:#ccc;user-select:none;transition:background .15s;display:flex;align-items:center;justify-content:center;line-height:1'
-      btn.addEventListener('mouseenter', () => { btn.style.background = 'rgba(76,154,255,0.2)'; btn.style.borderColor = '#4c9aff' })
-      btn.addEventListener('mouseleave', () => { btn.style.background = 'rgba(255,255,255,0.06)'; btn.style.borderColor = 'rgba(255,255,255,0.1)' })
-      btn.addEventListener('dragstart', e => { e.dataTransfer.setData('text/plain', code) })
-      btn.addEventListener('click', () => applyCode(code))
-      bar.appendChild(btn)
+  // Deleting is a property of the selection, not an entry in the palette: the three
+  // ways in — the control on the corner of the ring, a double click on the area and
+  // the Delete key — all land here, and all they do is empty those cells.
+  function clearRect(rect) {
+    if (!rect || !rect.code) return
+    const m = gridToMatrix(model.areas)
+    for (let r = rect.r; r < rect.r + rect.h; r++)
+      for (let c = rect.c; c < rect.c + rect.w; c++)
+        m[r][c] = '--'
+    model.areas = matrixToAreas(m)
+    selRect = null
+    selCode = null
+    renderPreview()
+  }
+
+  function deleteSelection() {
+    clearRect(selRect)
+  }
+
+  // The palette: one row per control, and the row draws the control itself with
+  // `createComponent` — the factory the grid uses for every area — so what you drag
+  // is already the thing that will land on the grid. The drawing is built at 120×75
+  // and scaled into the row by the sheet; the code and the short Spanish name stay
+  // beside it, because finding a control by name is why this column exists.
+  // Pointing at a row shows it on the stage; it changes nothing.
+  function paletteRow(code) {
+    const row = document.createElement('div')
+    row.className = 'builder-palette-entry'
+    row.draggable = true
+    row.title = TITLES[code] || code
+    row.setAttribute('data-palette-code', code)
+
+    const drawing = document.createElement('span')
+    drawing.className = 'builder-palette-drawing'
+    const canvas = document.createElement('span')
+    canvas.className = 'builder-palette-canvas'
+    const control = createComponent(code)
+    if (control) {
+      control.style.pointerEvents = 'none'
+      canvas.appendChild(control)
     }
-    const eraser = document.createElement('div')
-    eraser.textContent = '🗑️'
-    eraser.title = 'Borrar área'
-    eraser.style.cssText = 'padding:3px 8px;font-size:13px;border-radius:4px;cursor:pointer;background:rgba(255,77,77,0.12);border:1px solid rgba(255,77,77,0.25);color:#ff4d4d;user-select:none;transition:background .15s'
-    eraser.addEventListener('click', () => applyCode('--'))
-    bar.appendChild(eraser)
-    return bar
+    drawing.appendChild(canvas)
+
+    const text = document.createElement('span')
+    text.className = 'builder-palette-text'
+    const short = document.createElement('span')
+    short.className = 'builder-palette-code'
+    short.textContent = code
+    const name = document.createElement('span')
+    name.className = 'builder-palette-name'
+    name.textContent = TITLES[code] || code
+    text.append(short, name)
+    row.append(drawing, text)
+
+    row.addEventListener('dragstart', e => {
+      e.dataTransfer.effectAllowed = 'copy'
+      e.dataTransfer.setData('text/plain', code)
+      // The thing being carried is the drawing itself, not a generic chip.
+      e.dataTransfer.setDragImage(drawing, Math.round(drawing.offsetWidth / 2), Math.round(drawing.offsetHeight / 2))
+    })
+    row.addEventListener('click', () => applyCode(code))
+    return row
+  }
+
+  function buildPalette() {
+    const codes = ['PD', 'AY', 'AB', 'ABX', 'BA', 'BB', 'BX', 'BY', 'LT', 'LB', 'RB', 'RT', 'L3', 'R3', 'SE', 'ST', 'LS', 'RS']
+    const list = document.createElement('div')
+    list.className = 'builder-palette-list'
+    for (const code of codes) list.appendChild(paletteRow(code))
+    return list
+  }
+
+  // One saved layout. Two marks, said in words because colour alone would not say
+  // them: "En uso" is the layout the device is on, "Editando" the one the editor
+  // holds. They are not exclusive — editing the layout in use is the ordinary case,
+  // and that is exactly when "Usar en este mando" is disabled.
+  function layoutEntry(layout) {
+    const entry = document.createElement('button')
+    entry.type = 'button'
+    entry.className = 'builder-layout-entry'
+    entry.setAttribute('data-builder-layout', layout.id)
+    const name = document.createElement('span')
+    name.className = 'truncate'
+    name.textContent = layout.name
+    const marks = document.createElement('span')
+    marks.className = 'builder-layout-marks'
+    if (host && layout.id === host.layout) {
+      const using = document.createElement('span')
+      using.className = 'builder-mark-using'
+      using.textContent = 'En uso'
+      marks.appendChild(using)
+      entry.setAttribute('aria-current', 'true')
+    }
+    if (layout.id === model.id) {
+      const editing = document.createElement('span')
+      editing.className = 'builder-mark-editing'
+      editing.textContent = 'Editando'
+      marks.appendChild(editing)
+      entry.setAttribute('data-editing', 'true')
+    }
+    entry.append(name, marks)
+    entry.addEventListener('click', () => selectLayout(layout.id))
+    return entry
+  }
+
+  // The marks depend on what the editor holds, so the list is repainted whole after
+  // every change instead of being patched entry by entry.
+  function paintLayouts() {
+    const list = document.getElementById('builder-layouts')
+    if (!list) return
+    list.replaceChildren(...savedLayouts.map(layoutEntry))
+    if (savedLayouts.length === 0) {
+      const empty = document.createElement('p')
+      empty.className = 'builder-layouts-empty'
+      empty.textContent = 'No hay layouts guardados.'
+      list.appendChild(empty)
+    }
+    paintUseButton()
+  }
+
+  // The catalogue is read every time the editor opens, so a layout saved a moment
+  // ago is already offered. A catalogue that cannot be read leaves the sidebar
+  // empty and says so; it never takes the editor down with it.
+  async function loadSaved() {
+    try {
+      const res = await fetch('/api/layouts')
+      const list = await res.json()
+      savedLayouts = Array.isArray(list) ? list : []
+    } catch {
+      savedLayouts = []
+    }
+    paintLayouts()
+  }
+
+  // Choosing an entry loads it into the editor: the same three fields the save
+  // writes, from the same route the phone reads, so what is edited is what the
+  // device would render.
+  async function selectLayout(id) {
+    try {
+      const res = await fetch(`/api/layouts/${encodeURIComponent(id)}`)
+      if (!res.ok) throw new Error('layout')
+      const data = await res.json()
+      model.id = data.id || id
+      model.name = data.name || ''
+      model.areas = Array.isArray(data.areas) && data.areas.length === 6
+        ? [...data.areas]
+        : emptyModel().areas
+    } catch {
+      alert('No se pudo cargar el layout')
+      return
+    }
+    if (nameInput) nameInput.value = model.name
+    selCode = null
+    selRect = null
+    renderPreview()
+    paintLayouts()
+  }
+
+  // Starting a new one: an empty board with no id and no name, so the save path
+  // creates it through `POST /api/layouts` instead of rewriting something.
+  function startNew() {
+    const empty = emptyModel()
+    model.id = empty.id
+    model.name = empty.name
+    model.areas = empty.areas
+    if (nameInput) nameInput.value = ''
+    selCode = null
+    selRect = null
+    renderPreview()
+    paintLayouts()
+  }
+
+  // The footer's third action gives this layout to the device through the settings
+  // route the card's own controls use, so the change is live and the panel repaints
+  // the card from the stream. Disabled with nothing to give: no device, no saved id,
+  // or the device already on this very layout.
+  function paintUseButton() {
+    const button = document.getElementById('builder-use-device')
+    if (!button) return
+    button.disabled = !host || !model.id || model.id === host.layout
+  }
+
+  async function useOnDevice() {
+    if (!host || !model.id || model.id === host.layout) return
+    try {
+      const res = await fetch(`/api/clients/${host.playerId}/settings`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ layout: model.id })
+      })
+      const data = await res.json().catch(() => null)
+      if (!res.ok) {
+        alert((data && data.error) || 'No se pudo usar el layout')
+        return
+      }
+      closing()
+    } catch {
+      alert('No se pudo usar el layout')
+    }
   }
 
   function buildBody() {
     overlay.innerHTML = ''
     const modal = document.createElement('div')
-    modal.style.cssText = 'background:#151515;border:1px solid rgba(255,255,255,0.1);border-radius:12px;width:min(95vw,1100px);max-height:90vh;display:flex;flex-direction:column;overflow:hidden'
+    modal.className = 'builder-dialog'
 
-    // Header
+    // 1. The header: the name of the layout being edited, the two file actions and
+    // the way out. The name moved up here because everything under it is a zone.
     const header = document.createElement('div')
-    header.style.cssText = 'display:flex;align-items:center;justify-content:space-between;padding:12px 16px;border-bottom:1px solid rgba(255,255,255,0.06)'
-    const hTitle = document.createElement('span')
-    hTitle.textContent = existing ? 'Editar layout' : 'Crear layout'
-    hTitle.style.cssText = 'font-size:16px;font-weight:700;color:#eee'
+    header.style.cssText = 'display:flex;align-items:center;gap:8px;padding:10px 16px;border-bottom:1px solid rgba(255,255,255,0.06)'
+    headerEl = header
     const hBtns = document.createElement('div')
-    hBtns.style.cssText = 'display:flex;gap:6px'
+    hBtns.style.cssText = 'display:flex;align-items:center;gap:6px;flex-shrink:0'
     const btnImport = document.createElement('button')
     btnImport.textContent = 'Importar'
     btnImport.style.cssText = 'padding:4px 10px;font-size:11px;border-radius:6px;border:1px solid rgba(255,255,255,0.1);background:rgba(255,255,255,0.04);color:#bbb;cursor:pointer'
@@ -398,9 +708,10 @@ export function openBuilder(existing) {
           model.id = data.id || ''
           model.name = data.name || ''
           model.areas = data.areas
-          nameInput.value = model.name
+          if (nameInput) nameInput.value = model.name
           selCode = null; selRect = null
           renderPreview()
+          paintLayouts()
         }
       } catch { alert('JSON inválido') }
     })
@@ -417,47 +728,76 @@ export function openBuilder(existing) {
     const btnClose = document.createElement('button')
     btnClose.textContent = '✕'
     btnClose.style.cssText = 'font-size:16px;background:none;border:none;color:#888;cursor:pointer;padding:0 4px'
-    btnClose.addEventListener('click', () => overlay.remove())
+    btnClose.addEventListener('click', () => closing())
     hBtns.appendChild(btnImport)
     hBtns.appendChild(btnExport)
     hBtns.appendChild(btnClose)
-    header.appendChild(hTitle)
-    header.appendChild(hBtns)
-    modal.appendChild(header)
 
-    // Name input
-    const nameRow = document.createElement('div')
-    nameRow.style.cssText = 'padding:8px 16px;display:flex;align-items:center;gap:8px;border-bottom:1px solid rgba(255,255,255,0.06)'
     const nameLabel = document.createElement('label')
     nameLabel.textContent = 'Nombre:'
+    nameLabel.setAttribute('for', 'builder-name')
     nameLabel.style.cssText = 'font-size:12px;color:#888;white-space:nowrap'
-    const nameInput = document.createElement('input')
+    nameInput = document.createElement('input')
+    nameInput.id = 'builder-name'
     nameInput.value = model.name
     nameInput.placeholder = 'Mi Layout'
-    nameInput.style.cssText = 'flex:1;padding:5px 8px;font-size:13px;border-radius:6px;border:1px solid rgba(255,255,255,0.1);background:rgba(255,255,255,0.04);color:#eee;outline:none'
-    nameRow.appendChild(nameLabel)
-    nameRow.appendChild(nameInput)
-    modal.appendChild(nameRow)
+    nameInput.style.cssText = 'flex:1;min-width:0;padding:5px 8px;font-size:13px;border-radius:6px;border:1px solid rgba(255,255,255,0.1);background:rgba(255,255,255,0.04);color:#eee;outline:none'
+    header.append(nameLabel, nameInput, hBtns)
+    modal.appendChild(header)
 
-    // Toolbar
-    modal.appendChild(buildToolbar())
+    // 2–4. The three zones of the middle, in one row.
+    const body = document.createElement('div')
+    body.className = 'builder-body'
+    bodyEl = body
 
-    // Preview area
-    const previewWrap = document.createElement('div')
-    previewWrap.style.cssText = 'position:relative;margin:14px 20px;border-radius:8px;overflow:hidden;border:1px solid rgba(255,255,255,0.06);background:#000'
+    // 2. Left: every saved layout, and an entry to start an empty one.
+    const saved = document.createElement('aside')
+    saved.className = 'builder-side builder-side-left'
+    const savedTitle = document.createElement('p')
+    savedTitle.className = 'builder-side-title'
+    savedTitle.textContent = 'Layouts'
+    const newButton = document.createElement('button')
+    newButton.type = 'button'
+    newButton.id = 'builder-new-layout'
+    newButton.className = 'builder-new-layout'
+    newButton.textContent = '+ Nuevo layout'
+    newButton.addEventListener('click', startNew)
+    const savedList = document.createElement('div')
+    savedList.id = 'builder-layouts'
+    savedList.className = 'builder-layout-list'
+    saved.append(savedTitle, newButton, savedList)
+
+    // 3. Middle: the grid, in a box that keeps its 16:9 whatever the column gives
+    // it. The frame owns the height of this row; the drawing is fitted inside.
+    const centre = document.createElement('section')
+    centre.className = 'builder-zone-grid'
     const preview = document.createElement('div')
     preview.id = 'builder-preview'
-    preview.style.cssText = 'width:100%'
-    previewWrap.appendChild(preview)
-    modal.appendChild(previewWrap)
+    preview.className = 'builder-frame'
+    centre.appendChild(preview)
 
-    // Footer
+    // 4. Right: the palette, from top to bottom. There is no stage above it: the
+    // entries are the controls themselves, so drawing one again would be a second
+    // representation of what the row already is.
+    const right = document.createElement('aside')
+    right.className = 'builder-side builder-side-right'
+    const palette = document.createElement('div')
+    palette.id = 'builder-palette'
+    palette.className = 'builder-palette'
+    palette.appendChild(buildPalette())
+    right.append(palette)
+
+    body.append(saved, centre, right)
+    modal.appendChild(body)
+
+    // 5. The footer.
     const footer = document.createElement('div')
     footer.style.cssText = 'display:flex;justify-content:flex-end;gap:8px;padding:10px 16px;border-top:1px solid rgba(255,255,255,0.06)'
+    footerEl = footer
     const btnCancel = document.createElement('button')
     btnCancel.textContent = 'Cancelar'
     btnCancel.style.cssText = 'padding:6px 14px;font-size:12px;border-radius:6px;border:1px solid rgba(255,255,255,0.1);background:transparent;color:#bbb;cursor:pointer'
-    btnCancel.addEventListener('click', () => overlay.remove())
+    btnCancel.addEventListener('click', () => closing())
     const btnSave = document.createElement('button')
     btnSave.textContent = 'Guardar'
     btnSave.style.cssText = 'padding:6px 14px;font-size:12px;border-radius:6px;border:none;background:#4c9aff;color:#fff;cursor:pointer;font-weight:600'
@@ -470,194 +810,43 @@ export function openBuilder(existing) {
         body: JSON.stringify({ id, name, areas: model.areas })
       })
       if (res.ok) {
-        overlay.remove()
+        closing()
         if (typeof window._refreshLayouts === 'function') window._refreshLayouts()
       } else {
         const err = await res.json()
         alert('Error: ' + (err.error || 'desconocido'))
       }
     })
-    footer.appendChild(btnCancel)
-    footer.appendChild(btnSave)
+    const btnUse = document.createElement('button')
+    btnUse.type = 'button'
+    btnUse.id = 'builder-use-device'
+    btnUse.className = 'builder-use accent-fill'
+    btnUse.textContent = 'Usar en este mando'
+    btnUse.addEventListener('click', useOnDevice)
+    footer.append(btnCancel, btnSave, btnUse)
     modal.appendChild(footer)
 
     overlay.appendChild(modal)
     document.body.appendChild(overlay)
 
+    // The third way to delete: the Delete key removes the selected area. It belongs
+    // to the grid only while the grid has the key — the name field and the file
+    // actions keep theirs — and the listener dies with the editor (`lifecycle`).
+    document.addEventListener('keydown', (event) => {
+      if (event.key !== 'Delete') return
+      if (!document.getElementById('builder-overlay')) return
+      if (event.target instanceof HTMLInputElement) return
+      if (!selRect) return
+      event.preventDefault()
+      deleteSelection()
+    }, { signal: lifecycle.signal })
+
     renderPreview()
+    paintUseButton()
+    loadSaved()
   }
 
   buildBody()
 }
 
 window.openBuilder = openBuilder
-
-// ---------------------------------------------------------------------------
-// The layout picker
-//
-// Choosing a layout means seeing it: the select control the panel used to carry
-// could only name layouts, never show one. Every card here draws the real layout
-// with `buildLayout`, the engine the phone renders, and the whole drawing is
-// scaled down with one CSS transform. There is no second representation that
-// could drift from what the device will show.
-// ---------------------------------------------------------------------------
-
-// The size the miniature is drawn at before it is scaled, and the proportion the
-// builder already previews at: twelve columns by six rows, 0.48 as tall as wide.
-const MINIATURE_WIDTH = 288
-const MINIATURE_HEIGHT = Math.round(MINIATURE_WIDTH * 0.48)
-
-// The real layout, at miniature size. `buildLayout` writes `h-dvh`, so the height
-// has to be given here; the width comes with it so the grid fits the stage.
-function miniature(config) {
-  const frame = document.createElement('span')
-  frame.className = 'layout-mini'
-
-  const stage = document.createElement('span')
-  stage.className = 'layout-mini-stage'
-  stage.style.width = `${MINIATURE_WIDTH}px`
-  stage.style.height = `${MINIATURE_HEIGHT}px`
-
-  const drawn = buildLayout(config)
-  drawn.style.width = `${MINIATURE_WIDTH}px`
-  drawn.style.height = `${MINIATURE_HEIGHT}px`
-  drawn.style.pointerEvents = 'none'
-  drawn.setAttribute('aria-hidden', 'true')
-
-  stage.appendChild(drawn)
-  frame.appendChild(stage)
-  return frame
-}
-
-// One transform does the scaling: the drawing keeps its real proportions and its
-// real components, and the frame gets the height the scaled drawing occupies.
-function scaleMiniatures(root) {
-  for (const frame of root.querySelectorAll('.layout-mini')) {
-    const stage = frame.firstElementChild
-    if (!stage) continue
-    const width = frame.clientWidth
-    if (width === 0) continue
-    const scale = width / MINIATURE_WIDTH
-    stage.style.transform = `scale(${scale})`
-    frame.style.height = `${Math.round(MINIATURE_HEIGHT * scale)}px`
-  }
-}
-
-// One choice: the layout's name, the miniature under it, and a mark when this is
-// the layout the device is already using. The mark is a word and a border, not a
-// colour alone.
-function pickerCard(layout, current) {
-  const card = document.createElement('button')
-  card.type = 'button'
-  card.className = 'layout-choice flex flex-col gap-2 p-2 rounded-xl bg-bg border text-left transition-colors cursor-pointer'
-  card.classList.add(layout.id === current ? 'border-accent' : 'border-panel-border')
-  card.setAttribute('data-layout-id', layout.id)
-  if (layout.id === current) card.setAttribute('aria-current', 'true')
-
-  const heading = document.createElement('span')
-  heading.className = 'flex items-center justify-between gap-2 text-sm'
-  const name = document.createElement('span')
-  name.className = 'truncate'
-  name.textContent = layout.name
-  heading.appendChild(name)
-  if (layout.id === current) {
-    const mark = document.createElement('span')
-    mark.className = 'shrink-0 text-xs text-accent'
-    mark.textContent = 'En uso'
-    heading.appendChild(mark)
-  }
-
-  const placeholder = document.createElement('span')
-  placeholder.className = 'layout-mini text-xs text-muted'
-  placeholder.style.display = 'flex'
-  placeholder.style.alignItems = 'center'
-  placeholder.style.justifyContent = 'center'
-  placeholder.textContent = 'Cargando...'
-
-  card.append(heading, placeholder)
-  return card
-}
-
-// Fills the dialog the panel ships, one card per layout, and reports the choice
-// back through `onChoose`. `onBuild` is the secondary action: the editor is where
-// layouts are created, but choosing is why this dialog exists.
-export function openLayoutPicker({ layouts, current, onChoose, onBuild }) {
-  const dialog = document.getElementById('layout-dialog')
-  const grid = document.getElementById('layout-picker-grid')
-  const close = document.getElementById('layout-picker-close')
-  const builder = document.getElementById('layout-picker-builder')
-  if (!dialog || !grid || !close || !builder) return
-
-  const choices = Array.isArray(layouts) ? layouts : []
-  grid.replaceChildren(...choices.map((layout) => pickerCard(layout, current)))
-  if (choices.length === 0) {
-    const empty = document.createElement('p')
-    empty.className = 'text-muted text-sm'
-    empty.textContent = 'No hay layouts disponibles.'
-    grid.replaceChildren(empty)
-  }
-
-  const scale = () => scaleMiniatures(grid)
-  // A dialog that is already open throws on a second `showModal`.
-  if (dialog.open) dialog.close()
-  dialog.showModal()
-  scale()
-  window.addEventListener('resize', scale)
-
-  // Every listener of one opening goes away together: the callbacks close over the
-  // card that opened the dialog, and a stale closure must never answer for it.
-  const controller = new AbortController()
-  const { signal } = controller
-  const finish = () => {
-    controller.abort()
-    window.removeEventListener('resize', scale)
-    if (dialog.open) dialog.close()
-  }
-
-  dialog.addEventListener('close', () => {
-    controller.abort()
-    window.removeEventListener('resize', scale)
-  }, { signal })
-
-  // Escape closes the dialog itself; a click on the backdrop arrives at the
-  // `<dialog>` element, which is what tells it apart from a click on its content.
-  dialog.addEventListener('click', (event) => {
-    if (event.target === dialog) finish()
-  }, { signal })
-
-  close.addEventListener('click', finish, { signal })
-
-  grid.addEventListener('click', (event) => {
-    const card = event.target.closest('.layout-choice')
-    if (!card) return
-    const id = card.getAttribute('data-layout-id')
-    finish()
-    if (typeof onChoose === 'function') onChoose(id)
-  }, { signal })
-
-  builder.addEventListener('click', () => {
-    finish()
-    if (typeof onBuild === 'function') onBuild()
-  }, { signal })
-
-  // The miniatures are fetched after the dialog is on screen, one request per
-  // layout, so a layout saved a moment ago is already offered and nothing is
-  // cached across openings. A layout that cannot be read says so instead of
-  // leaving an empty frame.
-  void Promise.all([...grid.querySelectorAll('.layout-choice')].map(async (card) => {
-    const frame = card.querySelector('.layout-mini')
-    if (!frame) return
-    try {
-      const res = await fetch(`/api/layouts/${encodeURIComponent(card.getAttribute('data-layout-id'))}`)
-      if (!res.ok) throw new Error('layout')
-      frame.replaceWith(miniature(await res.json()))
-    } catch {
-      frame.className = 'layout-mini text-xs text-danger'
-      frame.textContent = 'No se pudo cargar la vista previa.'
-    }
-  })).then(() => {
-    if (dialog.open) scale()
-  })
-}
-
-window.openLayoutPicker = openLayoutPicker

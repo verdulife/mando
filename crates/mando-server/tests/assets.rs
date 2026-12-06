@@ -1237,13 +1237,15 @@ async fn admin_card_accessories_are_icons_that_draw_their_state() {
     }
 }
 
-/// Red in the tree this test was written against, where the layout control was a
-/// select and the card carried a pencil: there was no dialog, no miniature and no
-/// picker module. Green only when the control opens a native modal, the modal
-/// offers one card per layout drawn by the grid engine the phone uses, the layout
-/// in use is marked, and the pencil and the select are gone.
+/// Red in the tree this test was written against, where the layout control opened a
+/// miniature picker of its own: `openLayoutPicker` in `layout-builder.js`, a
+/// `#layout-picker-grid` of `data-layout-id` cards inside `#layout-dialog`, and a
+/// second entry to the editor hidden behind a button in that dialog. Green only
+/// when the card's control hands the device straight to the editor
+/// (`openLayoutEditor` → `window.openBuilder(…, device)`) and not one piece of the
+/// picker is left in either served file.
 #[tokio::test]
-async fn admin_card_opens_the_layout_picker_and_the_old_controls_are_gone() {
+async fn admin_layout_control_opens_the_editor_and_the_picker_is_gone() {
     let page = get("/admin").await;
     assert_eq!(page.status, StatusCode::OK);
     let body = page.text();
@@ -1269,52 +1271,53 @@ async fn admin_card_opens_the_layout_picker_and_the_old_controls_are_gone() {
         );
     }
 
-    // The layout control is a button that opens a native modal, and that modal has
-    // its own ways out plus the editor as its secondary action.
+    // The control is still a button that announces what it opens, and what it opens
+    // is the editor, carrying the pad it belongs to so the editor can mark that
+    // pad's layout and offer it back.
     must_carry(
         &body,
-        "the layout control must open a dialog",
+        "the card's layout control must open the editor",
         &[
-            "<dialog id=\"layout-dialog\"",
-            "id=\"layout-picker-grid\"",
-            "id=\"layout-picker-close\"",
-            "id=\"layout-picker-builder\"",
-            "window.openLayoutPicker",
+            "window.openBuilder",
             "'aria-haspopup', 'dialog'",
+            "async function openLayoutEditor(entry)",
+            "const device = { playerId: entry.playerId, layout: entry.layout }",
+            "window.openBuilder(await res.json(), device)",
+            "window.openBuilder(null, device)",
+            "() => openLayoutEditor(entry)",
         ],
     );
 
-    // The picker itself: the real grid engine, one card per layout, the one in use
-    // marked, a choice reported back, and the editor reachable from there.
-    let picker = get("/layout-builder.js").await;
-    assert_eq!(picker.status, StatusCode::OK);
+    // The picker is gone from the panel and from the module that used to draw it:
+    // its dialog, its grid of cards, the attribute the cards were found by and the
+    // miniature those cards existed to show.
+    let editor = get("/layout-builder.js").await;
+    assert_eq!(editor.status, StatusCode::OK);
     assert!(
-        picker.content_type_starts_with("text/javascript"),
-        "the panel loads the picker as a module: {}",
-        picker.content_type
+        editor.content_type_starts_with("text/javascript"),
+        "the panel loads the editor as a module: {}",
+        editor.content_type
     );
-    let picker = picker.text();
-    assert!(
-        picker.contains("import { buildLayout } from './components/grid-engine.js'"),
-        "the miniature must reuse the grid engine, not a second representation"
-    );
-    must_carry(
-        &picker,
-        "the picker must draw the real layout",
-        &[
-            "export function openLayoutPicker",
-            "window.openLayoutPicker = openLayoutPicker",
-            "showModal()",
-            "dialog.close()",
-            "buildLayout(config)",
-            "scaleMiniatures",
-            "setAttribute('data-layout-id', layout.id)",
-            "aria-current",
-            "style.transform = `scale(",
-            "onBuild",
-            ".layout-mini",
-        ],
-    );
+    let editor = editor.text();
+    for gone in [
+        "openLayoutPicker",
+        "layout-picker-grid",
+        "layout-picker-close",
+        "layout-picker-builder",
+        "layout-dialog",
+        "layout-choice",
+        "layout-mini",
+        "data-layout-id",
+    ] {
+        assert!(
+            !body.contains(gone),
+            "the miniature picker is gone: {gone} is still served by /admin"
+        );
+        assert!(
+            !editor.contains(gone),
+            "the miniature picker is gone: {gone} is still served by /layout-builder.js"
+        );
+    }
 
     // The live channel keeps its three messages and its one-way rule, and a change
     // the server could not write still says so on the card.
@@ -1333,7 +1336,8 @@ async fn admin_card_opens_the_layout_picker_and_the_old_controls_are_gone() {
         ],
     );
 
-    // The ids the panel and its tests query keep working.
+    // The ids the panel and its tests query keep working. The picker's own ids are
+    // deliberately not in this list: they went away with the picker.
     for id in [
         "id=\"clients-list\"",
         "id=\"clients-empty\"",
@@ -1343,6 +1347,416 @@ async fn admin_card_opens_the_layout_picker_and_the_old_controls_are_gone() {
     ] {
         assert!(body.contains(id), "the panel still needs {id}");
     }
+}
+
+/// Red in the tree this test was written against, where the editor was a header, a
+/// name row, the palette as a bar above the grid, and a footer: nothing listed the
+/// saved layouts, nothing drew the control being worked on, and the grid was the
+/// only band between the two ends. Green only when the editor builds five bands —
+/// header, saved layouts, grid, a stage over the palette, footer — and the sheet
+/// lays the three middle ones out as 13rem / free / 13rem, with only the two
+/// sidebars scrolling and the stage drawn by the same factory the grid uses.
+#[tokio::test]
+async fn the_editor_is_five_bands_and_three_zones_between_them() {
+    let editor = get("/layout-builder.js").await;
+    assert_eq!(editor.status, StatusCode::OK);
+    let editor = editor.text();
+
+    // The five bands, by the ids the module creates and the classes the sheet
+    // styles: one panel, the two ends, and the three zones in between. The right
+    // sidebar is the palette from top to bottom: there is no stage above it.
+    must_carry(
+        &editor,
+        "the editor must build five bands",
+        &[
+            "builder-dialog",
+            "builder-body",
+            "builder-side-left",
+            "builder-zone-grid",
+            "builder-side-right",
+            "'builder-layouts'",
+            "'builder-preview'",
+            "'builder-palette'",
+            "'builder-new-layout'",
+            "'builder-use-device'",
+            "'Cancelar'",
+            "'Guardar'",
+            "'Usar en este mando'",
+            "right.append(palette)",
+        ],
+    );
+
+    // The stage is gone: its box, its caption, the function that drew it and the
+    // hint it shipped with. What pointed at it is gone too — the palette rows are
+    // the controls, so nothing has to draw them a second time.
+    for gone in [
+        "builder-stage",
+        "builder-stage-label",
+        "builder-stage-hint",
+        "function renderStage",
+        "pointedCode",
+        "Selecciona un control para verlo aquí.",
+    ] {
+        assert!(
+            !editor.contains(gone),
+            "the right sidebar is the palette and nothing else: {gone} is still there"
+        );
+    }
+
+    // The zone grid and the two scrolling sidebars are the sheet's, not inline
+    // styling: one row of three columns, 13rem on each side.
+    let sheet = get("/styles.css").await;
+    assert_eq!(sheet.status, StatusCode::OK);
+    let css = sheet.text();
+    let body_rule = rule(&css, ".builder-body");
+    assert!(
+        body_rule.contains("grid-template-columns:13rem minmax(0,1fr) 13rem"),
+        "the middle of the editor is three columns, the sidebars 13rem each: {body_rule}"
+    );
+    assert!(
+        rule(&css, ".builder-side-left").contains("overflow-y:auto"),
+        "the list of saved layouts must scroll on its own"
+    );
+    assert!(
+        rule(&css, ".builder-palette").contains("overflow-y:auto"),
+        "the palette must scroll under the stage"
+    );
+    assert!(
+        !rule(&css, ".builder-body").contains("overflow"),
+        "the three zones do not scroll as a whole: each one takes its own"
+    );
+    for class in [
+        ".builder-dialog",
+        ".builder-zone-grid",
+        ".builder-side-right",
+    ] {
+        assert!(
+            css.contains(&format!("{class}{{")),
+            "the served sheet must carry the editor's zones: {class} is missing"
+        );
+    }
+    assert!(
+        !css.contains(".builder-stage"),
+        "the stage's rules are gone with it: .builder-stage is still served"
+    );
+}
+
+/// Red in the tree this test was written against, where every palette entry was a
+/// chip that said a code and nothing else: the control being dragged was an
+/// abstraction, and the drag image was the chip. Green only when each entry draws
+/// the control it is — the same `createComponent` the grid uses per area, at a
+/// size that fits a row, with the code and the Spanish name beside it and the real
+/// drawing as the drag image.
+#[tokio::test]
+async fn the_palette_draws_the_control_it_offers() {
+    let editor = get("/layout-builder.js").await;
+    assert_eq!(editor.status, StatusCode::OK);
+    let editor = editor.text();
+
+    must_carry(
+        &editor,
+        "a palette row must be the real control",
+        &[
+            "function paletteRow(code)",
+            "const control = createComponent(code)",
+            "row.setAttribute('data-palette-code', code)",
+            "builder-palette-entry",
+            "builder-palette-drawing",
+            "builder-palette-canvas",
+            "builder-palette-code",
+            "builder-palette-name",
+            "e.dataTransfer.setDragImage(drawing",
+        ],
+    );
+    // The name is beside the drawing, from the same table the tooltips use, so a
+    // control can still be found by name.
+    assert!(
+        editor.contains("name.textContent = TITLES[code] || code"),
+        "the row must keep the short Spanish name beside the drawing"
+    );
+    // The chip — a box whose only content was the code — is gone.
+    assert!(
+        !editor.contains("btn.textContent = code"),
+        "the palette no longer builds text chips: that is the abstraction replaced"
+    );
+
+    let sheet = get("/styles.css").await;
+    assert_eq!(sheet.status, StatusCode::OK);
+    let css = sheet.text();
+    let drawing = rule(&css, ".builder-palette-drawing");
+    assert!(
+        drawing.contains("width:72px") && drawing.contains("height:45px"),
+        "the drawing sits in a row-sized box: {drawing}"
+    );
+    let canvas = rule(&css, ".builder-palette-canvas");
+    assert!(
+        canvas.contains("width:120px") && canvas.contains("height:75px"),
+        "the real component is built at a readable size and then scaled: {canvas}"
+    );
+    assert!(
+        canvas.contains("transform-origin:0 0"),
+        "the row draws the component scaled from its top-left corner: {canvas}"
+    );
+}
+
+/// Red in the tree this test was written against, where the palette carried an
+/// eraser (`Borrar área`) and an area could not be deleted from itself. Green only
+/// when the eraser is gone and the three ways in — the control on the corner of the
+/// selection, a double-click on an area, and the Delete key while one is
+/// selected — reach the same code, which clears the area and nothing else.
+#[tokio::test]
+async fn deleting_belongs_to_the_selection_and_the_palette_has_no_eraser() {
+    let editor = get("/layout-builder.js").await;
+    assert_eq!(editor.status, StatusCode::OK);
+    let editor = editor.text();
+
+    must_carry(
+        &editor,
+        "the selection owns its delete control",
+        &[
+            "function clearRect(rect)",
+            "function deleteSelection()",
+            "'builder-delete-area'",
+            "'Borrar esta área'",
+            "cell.addEventListener('dblclick'",
+            "event.key !== 'Delete'",
+            "event.preventDefault()",
+        ],
+    );
+    // The Delete key must never steal the key from the name field.
+    assert!(
+        editor.contains("event.target instanceof HTMLInputElement"),
+        "the Delete key belongs to the grid only when the field does not have it"
+    );
+    // The eraser is gone from the palette, not moved somewhere else in it.
+    for gone in ["'Borrar área'", "eraser", "applyCode('--')"] {
+        assert!(
+            !editor.contains(gone),
+            "the palette no longer carries a way to erase: {gone} is still there"
+        );
+    }
+
+    let sheet = get("/styles.css").await;
+    assert_eq!(sheet.status, StatusCode::OK);
+    let css = sheet.text();
+    assert!(
+        css.contains(".builder-delete{"),
+        "the corner control needs its own rule: .builder-delete is missing"
+    );
+}
+
+/// Red in the tree this test was written against, where the composition box took
+/// the shape of its column (2:1 from twelve columns by six rows) and the modal
+/// grew to the height of the left sidebar, leaving a hole under the grid. Green
+/// only when the box keeps 16:9 whatever the column gives it, the drawing is fitted
+/// inside and centred vertically in it, and the middle row takes the height the box
+/// asks for instead of the height of the catalogue.
+#[tokio::test]
+async fn the_composition_frame_is_sixteen_by_nine_and_the_modal_hugs_it() {
+    let editor = get("/layout-builder.js").await;
+    assert_eq!(editor.status, StatusCode::OK);
+    let editor = editor.text();
+
+    must_carry(
+        &editor,
+        "the frame must keep its proportion and drive the height",
+        &[
+            "const FRAME_RATIO = 16 / 9",
+            "frame.style.width = `${width}px`",
+            "frame.style.height = `${height}px`",
+            "bodyEl.style.height = `${height + padY}px`",
+            "top:${Math.floor((outerHeight - drawnVisual) / 2)}px",
+        ],
+    );
+
+    let sheet = get("/styles.css").await;
+    assert_eq!(sheet.status, StatusCode::OK);
+    let css = sheet.text();
+    let frame = rule(&css, ".builder-frame");
+    assert!(
+        frame.contains("aspect-ratio:16/9"),
+        "the composition box is 16:9 even before the script measures it: {frame}"
+    );
+    assert!(
+        frame.contains("margin:auto"),
+        "the box is centred in the space between the header and the footer: {frame}"
+    );
+}
+
+/// Red in the tree this test was written against, where the overlay centred the
+/// dialog with `align-items: center` and no padding: a dialog as tall as the
+/// window sat flush against the top edge and covered the panel's own header. Green
+/// only when the overlay keeps a real margin around it, the dialog is centred by
+/// its own auto margins, and the height the script asks for leaves that margin
+/// twice over.
+#[tokio::test]
+async fn the_editor_floats_centred_with_a_margin_around_it() {
+    let editor = get("/layout-builder.js").await;
+    assert_eq!(editor.status, StatusCode::OK);
+    let editor = editor.text();
+
+    must_carry(
+        &editor,
+        "the overlay must keep its margin",
+        &[
+            "const OUTER_MARGIN = 24",
+            "padding:${OUTER_MARGIN}px",
+            "overflow:auto",
+            "window.innerHeight - 2 * OUTER_MARGIN",
+        ],
+    );
+
+    let sheet = get("/styles.css").await;
+    assert_eq!(sheet.status, StatusCode::OK);
+    let css = sheet.text();
+    let dialog = rule(&css, ".builder-dialog");
+    assert!(
+        dialog.contains("margin:auto"),
+        "the dialog centres itself in the margin instead of touching the edge: {dialog}"
+    );
+    assert!(
+        dialog.contains("max-height:100%"),
+        "the dialog never grows past the space the margin leaves: {dialog}"
+    );
+}
+
+/// Red in the tree this test was written against, where every palette row carried
+/// the component in its resting ink — a `mando-button` at 25 % opacity — so half
+/// the entries read as watermarks. Green only when the row's own presentation lifts
+/// that ink for the drawings inside `.builder-palette-drawing`, and only there: the
+/// grid keeps the component's restraint.
+#[tokio::test]
+async fn the_palette_draws_its_controls_at_full_ink() {
+    let sheet = get("/styles.css").await;
+    assert_eq!(sheet.status, StatusCode::OK);
+    let css = sheet.text();
+
+    let labels = rule(&css, ".builder-palette-drawing .mando-btn");
+    assert!(
+        labels.contains("color:var(--color-text)"),
+        "a button's label must read at full ink in the palette: {labels}"
+    );
+    let faces = rule(&css, ".builder-palette-drawing .face-btn-ref");
+    assert!(
+        faces.contains("opacity:1"),
+        "the face letters must read at full ink in the palette: {faces}"
+    );
+    // The grid is not the palette: nothing outside `.builder-palette-drawing` may
+    // be repainted, and the component's own resting ink stays what it is.
+    assert!(
+        css.contains("color:#e5e5e540"),
+        "the component keeps its own resting ink; only the palette row lifts it"
+    );
+}
+
+/// Finds one rule of the served sheet by its selector and returns it, selector
+/// included: the sheet is minified, so a rule is the text up to its closing brace.
+fn rule<'a>(css: &'a str, selector: &str) -> &'a str {
+    let at = css
+        .find(&format!("{selector}{{"))
+        .unwrap_or_else(|| panic!("the served sheet must carry {selector}"));
+    &css[at..at + css[at..].find('}').expect("the rule closes")]
+}
+
+/// Red in the tree this test was written against, where the grid filled whatever
+/// width the centre column had: at 1440px the drawing was 922×443 against the
+/// 1056×507 the editor used to have, and the components are not fluid inside —
+/// the joystick's dot, the face letters, the d-pad bars and the SELECT/START icons
+/// are fixed pixels — so the same code drew a different picture (a stick became a
+/// big empty box with a dot in it). Green only when the drawing is built at the
+/// width the editor always used and scaled as a whole to the column it sits in,
+/// with the pointer arithmetic following the painted box instead of the layout
+/// width.
+#[tokio::test]
+async fn the_grid_drawing_is_scaled_to_the_column_it_sits_in() {
+    let editor = get("/layout-builder.js").await;
+    assert_eq!(editor.status, StatusCode::OK);
+    let editor = editor.text();
+
+    must_carry(
+        &editor,
+        "the grid must keep the editor's own drawing size",
+        &[
+            "const GRID_WIDTH = 1060",
+            "const scale = Math.min(1, width / GRID_WIDTH)",
+            "transform:scale(${scale});transform-origin:top left",
+            "const drawnHeight = Math.round(GRID_WIDTH * 0.48)",
+            "container.id = 'builder-grid'",
+        ],
+    );
+    // A cell is as wide as the painted box says, not as wide as the unscaled
+    // drawing: otherwise a resize lands on the wrong column.
+    assert!(
+        editor.contains("const cellW = bbox.width / 12") && editor.contains("bbox.height / 6"),
+        "the resize must measure the painted grid, which is the scaled one"
+    );
+}
+
+/// Red in the tree this test was written against, where the editor knew nothing
+/// about the catalogue and nothing about a device: it opened on whatever layout it
+/// was handed, it could only save, and patching a device was the card's job. Green
+/// only when the editor reads `/api/layouts` into its left sidebar, says in words
+/// which layout the device uses and which one it is editing, starts an empty one,
+/// and gives the layout to the device through the settings route with its action
+/// disabled while the device is already on it.
+#[tokio::test]
+async fn the_editor_lists_the_catalogue_and_gives_one_layout_to_the_device() {
+    let editor = get("/layout-builder.js").await;
+    assert_eq!(editor.status, StatusCode::OK);
+    let editor = editor.text();
+
+    // The left sidebar: the catalogue read on every opening, one entry per layout,
+    // the device's layout and the edited one said in words.
+    must_carry(
+        &editor,
+        "the editor must list the saved layouts",
+        &[
+            "fetch('/api/layouts')",
+            "'En uso'",
+            "'Editando'",
+            "builder-layout-entry",
+            "data-builder-layout",
+            "aria-current",
+            "'+ Nuevo layout'",
+        ],
+    );
+    // Choosing an entry loads its body from the route the device itself loads.
+    assert!(
+        editor.contains("fetch(`/api/layouts/${encodeURIComponent(id)}`)"),
+        "a chosen layout must be read from /api/layouts/:id, the route the phone uses"
+    );
+
+    // Giving this layout to the device: the settings route the card already uses,
+    // disabled with nothing to give or when the device is already on it.
+    must_carry(
+        &editor,
+        "the footer must give the layout to the device",
+        &[
+            "fetch(`/api/clients/${host.playerId}/settings`",
+            "body: JSON.stringify({ layout: model.id })",
+            "button.disabled = !host || !model.id || model.id === host.layout",
+        ],
+    );
+
+    // Everything the editor already did keeps working unchanged: import, export,
+    // the drop of a palette chip, the code applied to the selected area, and the
+    // save that creates a layout and asks the panel to repaint.
+    must_carry(
+        &editor,
+        "the editor's own actions must survive the three zones",
+        &[
+            "'Importar'",
+            "'Exportar'",
+            "JSON.parse(text)",
+            "new Blob(",
+            "function applyCode(code)",
+            "e.dataTransfer.setData('text/plain', code)",
+            "model.areas = matrixToAreas(m)",
+            "method: 'POST'",
+            "body: JSON.stringify({ id, name, areas: model.areas })",
+            "window._refreshLayouts",
+        ],
+    );
 }
 
 /// Red in the tree this test was written against, where the squircle was painted

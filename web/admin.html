@@ -86,30 +86,9 @@
     </div>
   </dialog>
 
-  <!-- The layout picker: one card per available layout, each a miniature of the
-       real thing. Its list ships empty because `layout-builder.js` fills it every
-       time it opens, so a layout saved a moment ago is already offered. The editor
-       is the secondary action; choosing is the primary one. -->
-  <!-- The dialog itself stays `block` (the UA's [open] rule outranks a utility
-       class), so the inner column owns the height cap. Only the picker scrolls:
-       the title and the editor action stay put, which is what kept the footer
-       below the fold on a short window. -->
-  <dialog id="layout-dialog" class="layout-dialog bg-panel text-text border border-panel-border rounded-xl p-0 w-[min(94vw,52rem)] max-h-[90vh] overflow-hidden">
-    <div class="flex flex-col gap-4 p-5 max-h-[90vh] min-h-0">
-      <div class="flex items-start justify-between gap-4 shrink-0">
-        <div>
-          <h2 class="text-lg font-semibold">Elegir layout</h2>
-          <p class="text-muted text-sm mt-1">Cada tarjeta es la disposición real que verá el dispositivo.</p>
-        </div>
-        <button id="layout-picker-close" type="button" aria-label="Cerrar" title="Cerrar" class="w-8 h-8 shrink-0 flex items-center justify-center rounded-lg bg-panel-hover border border-panel-border text-muted text-lg leading-none hover:border-accent hover:text-text transition-colors cursor-pointer">×</button>
-      </div>
-      <div id="layout-picker-grid" class="grid grid-cols-2 sm:grid-cols-3 gap-3 overflow-y-auto min-h-0 -mr-2 pr-2"></div>
-      <div class="flex items-center justify-between gap-3 border-t border-panel-border pt-3 shrink-0">
-        <p class="text-muted text-xs">Los layouts se crean y se editan en el editor.</p>
-        <button id="layout-picker-builder" type="button" class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-panel-hover border border-panel-border text-sm hover:border-accent transition-colors cursor-pointer">Abrir el editor de layouts</button>
-      </div>
-    </div>
-  </dialog>
+  <!-- The layout editor is not a `<dialog>` in the markup: `layout-builder.js`
+       builds it, zones and all, when a card's layout control opens it. There is no
+       picker left to serve here. -->
 
   <script>
     let _layouts = []
@@ -399,32 +378,21 @@
       loadDeviceDetails();
     }
 
-    // The picker lives in `layout-builder.js`, the module that already imports the
-    // grid engine: its miniature is the real layout, drawn by the same engine the
-    // phone renders and scaled down by one CSS transform.
-    function chooseLayout(entry) {
-      if (typeof window.openLayoutPicker !== 'function') return;
-      window.openLayoutPicker({
-        layouts: _layouts,
-        current: entry.layout,
-        onChoose: (id) => {
-          if (id !== entry.layout) updateSetting(entry, 'layout', id);
-        },
-        onBuild: () => createLayoutFor(entry)
-      });
-    }
-
-    // `openBuilder` takes an existing layout — `{id, name, areas}` — so the device
-    // is the starting point when it already has one. `/api/layouts` only lists
-    // `{id, name}`, so the body comes from the same route the device loads.
-    async function createLayoutFor(entry) {
-      if (!entry.layout) { window.openBuilder(); return; }
+    // The card's layout control opens the editor, list and all: choosing a layout and
+    // writing one are the same visit now that the list lives in its left sidebar. It
+    // opens on the layout this device is using, so the list starts with that one
+    // marked as in use and "Usar en este mando" cannot be pressed until the choice
+    // moves away from it. `openBuilder` takes `{id, name, areas}` — the shape
+    // `/api/layouts/:id` answers with — and the pad it belongs to.
+    async function openLayoutEditor(entry) {
+      const device = { playerId: entry.playerId, layout: entry.layout };
+      if (!entry.layout) { window.openBuilder(null, device); return; }
       try {
         const res = await fetch(`/api/layouts/${encodeURIComponent(entry.layout)}`);
         if (!res.ok) throw new Error('layout');
-        window.openBuilder(await res.json());
+        window.openBuilder(await res.json(), device);
       } catch {
-        window.openBuilder();
+        window.openBuilder(null, device);
       }
     }
 
@@ -496,8 +464,9 @@
       entry.sound = accessoryButton(entry, 'soundEnabled', 'Sonido al pulsar los botones', 'Activar o desactivar el sonido al pulsar los botones', SOUND_ICON);
       entry.vibration = accessoryButton(entry, 'vibrationEnabled', 'Vibración al pulsar los botones', 'Activar o desactivar la vibración al pulsar los botones', VIBRATION_ICON);
 
-      // The layout control is a button, not a select control: choosing a layout means
-      // seeing it, and a list of names cannot show a disposition.
+      // The layout control is a button, not a select control: it opens the editor,
+      // which draws the layout the device will render and lists the catalogue beside
+      // it. `aria-haspopup` says what pressing it opens.
       const layoutButton = document.createElement('button');
       layoutButton.type = 'button';
       layoutButton.className = 'flex items-center gap-1.5 min-w-0 max-w-40 px-3 py-1.5 rounded-lg bg-panel border border-panel-border text-sm text-muted hover:border-accent hover:text-text transition-colors cursor-pointer';
@@ -508,7 +477,7 @@
       const layoutText = document.createElement('span');
       layoutText.className = 'truncate';
       layoutButton.append(layoutText);
-      layoutButton.addEventListener('click', () => chooseLayout(entry));
+      layoutButton.addEventListener('click', () => openLayoutEditor(entry));
       entry.layoutButton = layoutButton;
       entry.layoutText = layoutText;
 

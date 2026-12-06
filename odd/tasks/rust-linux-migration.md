@@ -66,6 +66,7 @@ compartidas, que es lo que hace válida esta afirmación.
 | T21 | Tarjeta de dispositivo rediseñada y selector de layouts como modal con miniaturas: el número en un squircle, el nombre como línea secundaria, el panel de información del dispositivo, sonido y vibración como iconos con el estado dibujado, y cada layout dibujado por el motor de rejilla real | S1 | inline | ✔ L47 |
 | T22 | Mandos numerados por posición: el número que se lee es 1..N (campo derivado `number`), `playerId` sigue siendo la identidad, el panel repinta tras un desconectado y el saludo conserva el número del momento | S1 | inline | ✔ L48 |
 | T23 | Vista previa del panel: un botón de cara emitido con el código del catálogo (`BA`, `BB`, `BX`, `BY`) vuelve a encender su elemento del dibujo, con un código por elemento y las referencias del pad plegadas al código canónico antes de pintar | S1 | inline | ✔ L49 |
+| T24 | Editor de layouts en cinco bandas y tres zonas: los layouts guardados a la izquierda, la rejilla en el centro, la paleta a la derecha con la vista del control encima, y un pie que da el layout al mando; el selector de miniaturas desaparece y el botón de la tarjeta abre el editor | S1 | inline | ✔ L51, L52, L53, L54 |
 
 ## Log
 
@@ -3485,3 +3486,353 @@ servidor, sino en el último eslabón: la vista previa del panel.
   avisos, 25 de WebSocket), con `fmt --all --check` y
   `clippy --workspace --all-targets -- -D warnings` limpios y sin ningún `#[allow]`
   nuevo. El árbol se deja sin commitear por indicación del encargo.
+
+**L51 (T24: el editor de layouts se lee en cinco bandas y tres zonas, 2026-12-06):**
+El editor era una sola columna: cabecera con el título, una fila para el nombre, la
+paleta como barra encima de la rejilla y el pie. El selector de miniaturas era otra
+superficie —`#layout-dialog`, una tarjeta por layout con `buildLayout` escalado— que
+sólo servía para elegir. Ahora hay una sola superficie, leída de arriba abajo:
+
+- **Las cinco bandas.** (1) Cabecera: el campo del nombre (con su `<label for>`), y
+  a la derecha `Importar`, `Exportar` y `✕`. El título («Editar layout» / «Crear
+  layout») desaparece: lo que se está editando lo dice la banda 2. (2) Barra lateral
+  izquierda de `13rem`, con el título `Layouts`, `+ Nuevo layout` y la lista del
+  catálogo; es la única que se desplaza con la lista. (3) Centro: la rejilla tal
+  cual estaba —selección, arrastre, tiradores, código sobre el área seleccionada—,
+  sólo que ahora el relleno lo pone la zona y no el modal. (4) Barra lateral derecha
+  de `13rem`: arriba la vista del control y su pie de texto, debajo la paleta, que
+  es lo que se desplaza. (5) Pie: `Cancelar`, `Guardar` y `Usar en este mando`.
+  Las tres zonas del medio son una fila de la hoja, no estilos en línea:
+  `.builder-body` es `grid-template-columns: 13rem minmax(0,1fr) 13rem`, y sólo
+  `.builder-side-left` y `.builder-palette` llevan `overflow-y: auto`.
+- **`En uso` y `Editando` no son lo mismo, y se dice con palabras.** La lista marca
+  con el texto `En uso` el layout que el mando está usando (`device.layout`, el que
+  la tarjeta pasó al abrir) y con `Editando` el que tiene el editor (`model.id`).
+  Las dos marcas pueden convivir: editar el layout que el mando ya usa es el caso
+  normal, y es exactamente cuando el pie tiene su acción deshabilitada. El borde de
+  acento y el fondo sólo subrayan lo que las palabras ya dicen, porque un color
+  solo no distingue nada.
+- **La vista dibuja el control señalado o el seleccionado.** `renderStage()` toma
+  `pointedCode || selCode || selRect.code` y lo dibuja con `createComponent(code)`,
+  la misma fábrica que `buildLayout` usa por área: no hay un segundo dibujo de un
+  botón que pueda separarse del que verá el móvil. Señalar una ficha de la paleta
+  la enseña sin tocar el layout; al salir el puntero vuelve la selección. Sin nada
+  señalado ni seleccionado la caja dice `Selecciona un control para verlo aquí.`,
+  y un código sin dibujo lo dice en vez de dejar el hueco negro. El pie de la caja
+  nombra el código (`BA · Botón A`), y la caja va `aria-hidden` para no anunciarlo
+  dos veces.
+- **El selector de miniaturas se va entero.** De `web/admin.html` salen
+  `#layout-dialog`, `#layout-picker-grid`, `#layout-picker-close` y
+  `#layout-picker-builder`, con su comentario. De `web/layout-builder.js` salen
+  `openLayoutPicker`, `pickerCard`, `miniature`, `scaleMiniatures`,
+  `MINIATURE_WIDTH`/`MINIATURE_HEIGHT` y `window.openLayoutPicker`. De la hoja
+  salen `.layout-dialog`, `.layout-mini` y `.layout-mini-stage`; la lista de
+  superficies con barra fina pasa a nombrar `#builder-layouts` y `#builder-palette`.
+  Las entradas de la barra lateral no usan `data-layout-id` a propósito: ese
+  atributo era la rejilla de tarjetas, y se lee `data-builder-layout`.
+- **El botón de la tarjeta lleva al editor, con el mando dentro.**
+  `openLayoutEditor(entry)` sustituye a `chooseLayout`/`createLayoutFor`: pide
+  `/api/layouts/:id` del layout del mando —la misma ruta que carga el teléfono— y
+  llama `window.openBuilder(body, { playerId, layout })`. Si el layout no se puede
+  leer, abre el editor vacío pero con el mando, para que la lista siga diciendo qué
+  layout está en uso. `openBuilder` gana ese segundo argumento y no cambia nada del
+  primero.
+- **Lo que el pie hace con el layout.** `Usar en este mando` hace `POST` a
+  `/api/clients/:playerId/settings` con `{layout: model.id}` —la ruta que ya usa
+  `updateSetting`— y cierra el modal sin repintar la tarjeta: la tarjeta se pinta
+  con la emisión en vivo, como cualquier otro ajuste. Está deshabilitada cuando no
+  hay mando, cuando el editor no tiene un id guardado o cuando el mando ya está en
+  ese mismo layout. Elegir en la barra lateral carga el layout con
+  `fetch('/api/layouts/:id')` y repinta las dos marcas; `+ Nuevo layout` deja el
+  tablero vacío, sin id y sin nombre, para que `Guardar` lo cree por
+  `POST /api/layouts`. Importar, exportar, arrastrar una ficha sobre un área y
+  aplicar un código al área seleccionada siguen como estaban, incluido
+  `window._refreshLayouts` después de guardar. El teléfono no cambia.
+- **Tests.** `admin_layout_control_opens_the_editor_and_the_picker_is_gone` es rojo
+  en el árbol anterior en el primer marcador (`async function openLayoutEditor(entry)`
+  no existía) y otra vez en la lista de lo que debe faltar: `openLayoutPicker`,
+  `layout-picker-grid`, `layout-picker-close`, `layout-picker-builder`,
+  `layout-dialog`, `layout-choice`, `layout-mini` y `data-layout-id`, en `/admin` y
+  en `/layout-builder.js`. `the_editor_is_five_bands_and_three_zones_between_them` es
+  rojo en el árbol anterior en `builder-dialog` (no había zonas) y, con las zonas ya
+  escritas, en cuanto `.builder-body` deje de ser `13rem minmax(0,1fr) 13rem`, en
+  cuanto una de las dos barras laterales deje de desplazarse sola o en cuanto la
+  fila de las tres zonas empiece a desplazarse como un todo. Nombra además el
+  `import` de `createComponent` y `renderStage`, para que la vista no se pueda
+  sustituir por un dibujo propio.
+  `the_editor_lists_the_catalogue_and_gives_one_layout_to_the_device` es rojo en el
+  árbol anterior en `fetch('/api/layouts')` (el editor no leía el catálogo) y
+  después si desaparecen las dos marcas, `data-builder-layout`, `+ Nuevo layout`, la
+  carga por `/api/layouts/:id`, el `POST` a la ruta de ajustes con `{layout: model.id}`
+  o la condición que deshabilita el botón; conserva además importar, exportar,
+  arrastrar, `applyCode`, el `POST /api/layouts` y `_refreshLayouts`. La lista de
+  controles retirados que dejó T21 (`editName`, `<select`…) se mantiene en el primer
+  test.
+- **CSS y caché.** `./web/build-css.sh` regeneró la hoja con el motor fijado y
+  `sha256=67ed8599a6c5c72f553276d2f36d5c0060e8dbde58831631e0bbdb3e406541a0`. Sólo
+  se escribe CSS nuevo para las cinco bandas y las entradas de la barra lateral; las
+  fichas, la rejilla y los tiradores conservan su estilo. `CACHE_NAME` sube de
+  `mando-v23` a `mando-v24`. `node --check` limpio en `web/layout-builder.js` y en
+  `web/sw.js`, y en el script en línea de `web/admin.html` extraído a un fichero
+  temporal para pasarlo por la misma comprobación.
+- **Verificación.** `cargo run -p xtask -- ci` verde con **289 tests** (25
+  `mando-app`, 5 de AppImage, 11 de instalador, 1 de sonda real, 24 `mando-core`,
+  24 `mando-input`, 9 de integración de `mando-input`, 92 unitarios de
+  `mando-server`, 12 de admin, 25 de estáticos y QR, 8 de descubrimiento, 3 de
+  `health`, 10 de layouts, 3 de logo, 2 de mando, 3 de rumble, 6 de status, 1 de
+  avisos, 25 de WebSocket), con `fmt --all --check` y
+  `clippy --workspace --all-targets -- -D warnings` limpios y sin ningún `#[allow]`
+  nuevo. El árbol se deja sin commitear por indicación del encargo.
+- **Lo que no se pudo comprobar.** No hay navegador en esta máquina ni en CI: el
+  reparto en pantalla (que las dos barras midan 13rem, que la paleta quepa en 13rem
+  sin desbordar, que la vista no aplaste la rejilla en una ventana estrecha), el
+  arrastre real de una ficha, el `pointerenter` que enseña el control en la vista y
+  el cierre del modal tras `Usar en este mando` están afirmados sobre el fichero
+  servido, no observados. El canal `/ws/admin` y la ruta de ajustes sí tienen test
+  propio; el pegamento entre el editor y la tarjeta, no.
+
+**L52 (T24, corrección: la rejilla vuelve a dibujarse como el editor de siempre,
+2026-12-06):** El encargo fue concreto: la rejilla no se parecía a la del editor
+anterior y había que mirarla, no leerla. Se miró con Chrome 159 headless
+(`--headless=new`, `--remote-debugging-port=9342`), sirviendo el árbol con
+`XDG_CONFIG_HOME` de usar y tirar, un teléfono falso por `/ws` que manda
+`device_info` con `layout: default`, y `/admin` conducido por CDP
+(`Runtime.evaluate` para pulsar, `Page.captureScreenshot` para mirar). El mismo
+navegador y la misma ventana enseñaron las dos versiones: la de `HEAD`, servida
+por intercepción (`Fetch.fulfillRequest` con el contenido de
+`git show HEAD:web/layout-builder.js`), y la de este árbol.
+
+- **Qué era la diferencia: tamaño, no dibujo.** El código de la rejilla es el
+  mismo —`renderPreview`, las celdas, los tiradores, `applyCode` y el arrastre no
+  cambiaron; el `diff` de la función sólo encuentra un comentario y la llamada a
+  `renderStage()`—, y las dos versiones dibujan los mismos componentes con los
+  mismos estilos calculados. Lo que cambia es el ancho: el editor de `HEAD` tenía
+  la rejilla en **1056×507** (modal de 1100), y el de las cinco bandas la tenía en
+  **922×443**, porque las dos barras laterales de 13rem se llevan 416 px del modal
+  y el modal está topado a 88rem. Comparadas las dos capturas de la rejilla
+  escaladas al mismo tamaño, la diferencia media por canal era **0,38/255** y sólo
+  el 0,1 % de los canales pasaba de 24: la misma imagen, más pequeña.
+- **Por qué eso se ve como otro dibujo.** Los componentes no son fluidos por
+  dentro: el punto del joystick son 8 px fijos, las letras de cara salen de
+  `clamp(20px, 5vw, 36px)`, las barras del D-pad son SVG de 50 px y los iconos de
+  SELECT/START de 30. Al estrecharse la rejilla, las cajas menguaban y su interior
+  no, así que el mismo código dejaba de guardar las proporciones del editor que el
+  usuario aprobó. Medido: a 1024 px de ventana la rejilla pasaba de 932 a 527 px,
+  un 43 % menos.
+- **Qué se cambió.** La rejilla se dibuja a **1060×508**, el tamaño que tenía (doce
+  columnas de 88,3 px), y se ajusta a la columna con **un** `transform: scale()`:
+  `GRID_WIDTH = 1060`, `scale = Math.min(1, frame.clientWidth / GRID_WIDTH)`, el
+  lienzo `#builder-grid` con `transform-origin: top left`, y `#builder-preview`
+  queda como marco con la altura ya escalada. Todo lo demás (componentes, celdas,
+  aro de selección, tiradores, overlay de redimensionado) vive dentro del lienzo,
+  así que se escala con él y los componentes escalan con su área. La aritmética del
+  puntero pasa a medir la caja pintada (`bbox.width / 12`, `bbox.height / 6`) en
+  `computeNewRect`; `positionOverlay` y `renderHandles` siguen en píxeles del
+  dibujo porque son hijos del lienzo transformado.
+- **Comprobado tras el cambio.** La diferencia de píxel contra la rejilla de
+  `HEAD` baja a **0,23/255** y **199** canales por encima de 24 (0,02 %); los
+  sticks miden 305 y 228 px pintados, que con `matrix(0.869811, …)` son 349 y 262
+  del dibujo, exactamente los de `HEAD`. Se condujo además un redimensionado real
+  sobre el tirador derecho: arrastrado dos columnas a la izquierda el stick
+  izquierdo pasa de 305 a 228 px (válido, aro azul); arrastrado hacia la columna
+  del `SE`, el aro se pone rojo y el modelo no cambia. El clic en una celda
+  atravesando la transformación selecciona el área correcta (clic en el centro del
+  stick izquierdo → el escenario dibuja `LS`).
+- **Las cuatro interacciones, conducidas y no leídas.** (1) Pulsar `Shooter` en la
+  barra lateral carga su cuerpo en la rejilla (`Nombre: Shooter`) y las marcas
+  quedan donde deben: `Xbox` conserva `En uso` y `Shooter` recibe `Editando`; al
+  abrir, el layout del mando lleva las dos marcas a la vez. (2) `+ Nuevo layout`
+  deja la rejilla sin componentes (`0` `mando-*`), el nombre vacío y `Usar en este
+  mando` deshabilitado, con la marca `En uso` intacta en el layout del mando.
+  (3) `Usar en este mando` está deshabilitado con el layout del mando cargado
+  (`default`) y habilitado al elegir `Racing`. (4) Señalar `LS` en la paleta pone
+  `LS · Joystick Izquierdo` en el pie del escenario y un `mando-joystick` dentro;
+  señalar `PD` pone un `mando-pad`; al salir el puntero el escenario vuelve a la
+  selección (vacío si no hay ninguna).
+- **La captura de 1440×900.** El editor abierto: cabecera con `Nombre: Xbox`,
+  `Importar`, `Exportar` y `✕`; barra lateral izquierda con `LAYOUTS`, `+ Nuevo
+  layout` y trece entradas, `Xbox` con `En uso` y `Editando`; la rejilla en el
+  centro con `LT`/`LB`/`RB`/`RT` arriba, los dos sticks, `SELECT`/`START` y `A`/`B`/
+  `X`/`Y` en sus colores, con las proporciones del editor de siempre; barra derecha
+  con el escenario vacío pidiendo un control y las dieciocho fichas más el
+  borrador; pie con `Cancelar`, `Guardar` y `Usar en este mando` deshabilitado.
+- **Lo que sigue viéndose mal, dicho tal cual.** (1) La columna central deja un
+  hueco muerto bajo la rejilla (unos 145 px a esta altura): el modal crece hasta la
+  lista del catálogo, que es más alta que la rejilla, y la zona de la rejilla no se
+  centra. (2) `+ Nuevo layout` deja el nombre con su marcador de posición
+  (`Mi Layout`), que se lee como si ya estuviera puesto aunque el valor esté vacío.
+  (3) El borrador de la paleta cae solo en su última fila. (4) Con un control en el
+  escenario se ven dos esquinas redondeadas concéntricas, la de la caja del
+  escenario y la del propio componente. Nada de eso toca a la rejilla y no se
+  arregló para no reestilizar lo que el encargo dio por bueno.
+- **Verificación.** `cargo run -p xtask -- ci` verde con **290 tests** (26 de
+  estáticos y QR: el nuevo
+  `the_grid_drawing_is_scaled_to_the_column_it_sits_in`, rojo antes del cambio en
+  `const GRID_WIDTH = 1060`), `fmt --all --check` y
+  `clippy --workspace --all-targets -- -D warnings` limpios, sin `#[allow]` nuevo.
+  `./web/build-css.sh` deja la hoja en el mismo `sha256`
+  (`67ed8599…541a0`): el cambio no añade ni quita clases. `CACHE_NAME` sube a
+  `mando-v25`. `node --check` limpio en `web/layout-builder.js` y `web/sw.js`, y en
+  el script en línea de `web/admin.html` extraído a un temporal. Servidor y
+  navegador de la prueba se matan por PID exacto.
+
+**L53 (T24: la paleta enseña el control de verdad, borrar es de la selección y la
+caja de composición es 16:9, 2026-12-06):** Tres correcciones pedidas tras verlo en
+el navegador. Se verificaron conduciendo Chrome 159 headless por CDP —
+`XDG_CONFIG_HOME` de usar y tirar, teléfono falso por `/ws` con `layout: default`,
+`/admin`, el botón de layout de la tarjeta — y con capturas a 1440×900, 1280×800 y
+1024×700.
+
+- **La paleta dibuja el control, no un código.** Cada fila se construye con
+  `createComponent(code)`, la misma fábrica que la rejilla usa por área: `PD` es un
+  `mando-pad` en modo `dpad`, `AY`/`AB`/`ABX` son `mando-pad` en `abxy`/`ab`/`abx`,
+  `BA`/`BB`/`BX`/`BY`/`LT`/`LB`/`RB`/`RT`/`L3`/`R3`/`SE`/`ST` son `mando-button` y
+  `LS`/`RS` son `mando-joystick`. El control se construye a 120×75 y la hoja lo
+  escala a 72×45 (`transform: scale(.6)`, `transform-origin: 0 0`) dentro de
+  `.builder-palette-drawing`, con el código y el nombre corto al lado
+  (`.builder-palette-code` / `.builder-palette-name`). La fila es `draggable` y
+  `setDragImage` recibe esa misma caja: la imagen que se arrastra es el dibujo real,
+  no un chip. Comprobado en el navegador: la llamada registrada recibe
+  `.builder-palette-drawing` y su hijo es el `mando-button` del código; el
+  `text/plain` que viaja es el código.
+- **El borrador sale de la paleta y borrar pasa a la selección.** El «chip» de
+  borrar ya no existe; en su lugar están las tres vías, todas sobre la misma
+  `clearRect(rect)`: el control rojo en la esquina del aro (`#builder-delete-area`,
+  dentro del lienzo, así que se escala con el dibujo), el doble clic sobre un área
+  con código y la tecla `Delete` con un área seleccionada. La tecla se ignora
+  cuando el foco está en un `input`, y su escucha muere con el editor: el modal usa
+  un `AbortController` (`lifecycle`) que se aborta al cerrar por `✕`, `Cancelar`,
+  guardar o «Usar en este mando», y abrir un segundo editor cierra el primero para
+  que no queden escuchas vivas.
+- **La caja de composición es 16:9 y manda la altura.** `#builder-preview` lleva
+  `.builder-frame` (`aspect-ratio: 16/9`, `margin: auto`) y el script le fija ancho
+  y alto: 16:9 desde la columna, y si la ventana da menos altura de la que pide, se
+  **estrecha** en vez de aplastarse. El dibujo (1060×509, dos cuadrados de ancho por
+  uno de alto) se ajusta por ancho dentro de la caja y se centra en ella: lo que
+  sobra es el letterbox, repartido a partes iguales. La fila del medio toma
+  exactamente `alto + padding` de la caja (`bodyEl.style.height`), así que el modal
+  se ajusta a la rejilla y no a la lista del catálogo.
+- **Medido en el navegador, tres ventanas.** Caja y proporción: **924×520**
+  (1,7769; |w − h·16/9| = **0,44 px**) a 1440×900; **771×434** (1,7765; **0,56 px**)
+  a 1280×800; **525×295** (1,7797; **0,56 px**) a 1024×700. Centrado: 14 px de hueco
+  arriba y 14 px abajo entre la caja y su fila en las tres ventanas (es el padding
+  de la zona, simétrico). Letterbox dentro de la caja: **38 / 38,3**, **32 / 31,8**
+  y **21 / 21,9** px. Altura: la fila mide 548 px a 1440 (= 520 de caja + 28 de
+  padding) y el modal 658,6 px, frente a los 725 de la entrega anterior: **el hueco
+  muerto de 145 px bajo la rejilla ya no existe**, el espacio que queda es el
+  padding y el letterbox.
+- **Lo que apareció al arrastrar.** Se arrastró `L3` (no está en el layout `default`)
+  sobre la celda del `SE`: el `text/plain` fue `L3`, la imagen de arrastre el
+  `mando-button` real, y en la rejilla el `SE` pasó a un `mando-button` con
+  `gridArea: L3`. El resto de las áreas no se movió.
+- **Las tres formas de borrar, conducidas una a una.** Con el layout `default`
+  abierto: el control de la esquina quitó `LT`; el doble clic (dos
+  `mousePressed`/`mouseReleased` con `clickCount` 1 y 2) quitó `RB`; la tecla
+  `Delete` con `RT` seleccionada quitó `RT`. En los tres casos la diferencia entre
+  los códigos de antes y los de después es exactamente ese código, y las demás
+  áreas conservan su `gridArea` y su caja.
+- **Tests nuevos y qué los pone rojos.**
+  `the_palette_draws_the_control_it_offers` es rojo en el árbol anterior en
+  `function paletteRow(code)` y en `const control = createComponent(code)` (la
+  paleta sólo escribía `btn.textContent = code`), y vuelve a serlo si la fila
+  pierde el nombre, la caja de 72×45 o el `setDragImage` con el dibujo.
+  `deleting_belongs_to_the_selection_and_the_palette_has_no_eraser` es rojo antes en
+  `function clearRect(rect)` y otra vez si vuelve el borrador (`'Borrar área'`,
+  `eraser`, `applyCode('--')`) o si desaparece alguna de las tres vías o la guarda
+  del `input`.
+  `the_composition_frame_is_sixteen_by_nine_and_the_modal_hugs_it` es rojo antes en
+  `const FRAME_RATIO = 16 / 9` y en `bodyEl.style.height`, y otra vez si la hoja
+  pierde `aspect-ratio:16/9` o el `margin:auto` de la caja.
+- **CSS y caché.** `./web/build-css.sh` regenera la hoja con las reglas nuevas
+  (`.builder-frame`, `.builder-palette-entry/-drawing/-canvas/-text/-code/-name`,
+  `.builder-delete`) y sale con
+  `sha256=7a19cf4fe98bdf60cb1ef80ac743676c4ef6f2e6c344e77d096e61806496c6b8`.
+  `CACHE_NAME` sube a `mando-v26`. `node --check` limpio en
+  `web/layout-builder.js` y `web/sw.js`.
+- **Verificación.** `cargo run -p xtask -- ci` verde con **293 tests** (29 de
+  estáticos y QR), `fmt --all --check` y
+  `clippy --workspace --all-targets -- -D warnings` limpios, sin `#[allow]` nuevo.
+  Servidor y navegador de la prueba se matan por PID exacto.
+- **Lo que sigue viéndose mal, dicho tal cual.** (1) Las filas de `mando-button` de
+  la paleta se leen muy apagadas: el botón en reposo del teléfono es tinta al 25 % y
+  así se queda en el sidebar; es el control real, pero de cerca parece vacío.
+  (2) El borde inferior de la paleta corta una fila a media altura (la columna
+  desplaza; las barras están ocultas por `--hide-scrollbars`). (3) El letterbox de
+  la caja es negro puro contra el `#151515` del modal, así que se lee como un paspartú
+  oscuro arriba y abajo, no como el fondo del dibujo. (4) El escenario de la barra
+  derecha sigue siendo una caja 3:2: un joystick real dentro se ve estirado respecto
+  a la rejilla. Nada de esto se toca sin un encargo.
+
+**L54 (T24, remate: fuera el escenario, el modal centrado con margen y la paleta en
+tinta llena, 2026-12-06):** Tres cosas que seguían sin ser lo pedido, vistas en una
+captura real de 1440×900 y corregidas mirando otra vez con Chrome 159 headless por
+CDP (`XDG_CONFIG_HOME` de usar y tirar, teléfono falso por `/ws`, `/admin`, el botón
+de layout de la tarjeta).
+
+- **El escenario ya no existe.** La barra derecha es la paleta de arriba abajo: se
+  fueron el `div#builder-stage`, su pie `#builder-stage-label`, la ayuda
+  `Selecciona un control para verlo aquí.`, la función `renderStage`, la variable
+  `pointedCode` y los `pointerenter`/`pointerleave` de las filas que la movían. Los
+  estados que la rejilla sí necesita (`selCode`, `selRect`, `dragFromRect`) se
+  quedan donde estaban. Comprobado en el DOM servido: `#builder-stage`,
+  `.builder-stage`, `.builder-stage-label` y `.builder-stage-hint` no existen (la
+  sonda devuelve `stageExists: false`), el primer hijo de `.builder-side-right` es
+  `#builder-palette`, la primera fila es `PD` y el texto de la ayuda no aparece en
+  ninguna parte de la barra (`hintAnywhere: false`).
+- **El modal flota centrado, con margen de verdad.** La capa pasa de
+  `align-items:center` sin relleno a `padding: 24px; overflow: auto`, y el panel se
+  centra con `margin:auto` y `max-height:100%`: nunca toca el borde y, si la ventana
+  es más baja que el panel, el borde superior sigue alcanzable porque la capa
+  desplaza. El alto que pide el script también respeta ese margen:
+  `room = innerHeight − 2·24 − cabecera − pie − padding`, así que la fila del medio
+  nunca pide más de lo que queda. Medido: **top 120,7 px** a 1440×900 (fondo
+  120,7), **113,7** a 1280×800 (fondo 113,7) y **135,2** a 1024×700 (fondo 135,2), y
+  la cabecera del panel (y 24, alto 34) queda **entera y visible** en las tres.
+- **La paleta se lee.** Los componentes conservan su tinta de reposo —un botón del
+  teléfono en reposo va al 25 %, y así debe seguir en la rejilla— pero la fila de la
+  paleta la levanta con dos reglas acotadas, sin tocar los componentes:
+  `.builder-palette-drawing .mando-btn { color: var(--color-text) }` y
+  `.builder-palette-drawing .face-btn-ref { opacity: 1 }`. Medido en el navegador:
+  las etiquetas de los `mando-button` pasan de `rgba(229,229,229,0.25)` a
+  `rgb(229,229,229)` y las letras de cara de `opacity 0,25` a `opacity 1`; en la
+  captura a 2× se leen `PD` (D-pad), `AY` (Y/X/A/B en color), `AB` (A+B), `ABX`
+  (B/X/A), `BA`, `BB`… ya sin marcas de agua. La hoja sigue llevando
+  `color:#e5e5e540` para `.mando-btn`, que es la prueba de que la rejilla no cambió.
+- **Lo que no se tocó sigue midiendo igual.** La caja de composición conserva
+  16:9: **924×520** (1,7769; error 0,44 px) a 1440×900, **771×434** (1,7765;
+  0,56 px) a 1280×800 y **518×291** (1,7801; 0,67 px) a 1024×700, con letterbox
+  simétrico (38/38,3, 32/31,8 y 21/21,3 px). Las tres formas de borrar se
+  condujeron otra vez sobre el layout `default`: el control de la esquina quitó
+  `LT`, el doble clic quitó `RB` y la tecla `Delete` quitó `RT`, dejando el resto
+  de los códigos intactos.
+- **Tests nuevos y qué los pone rojos.**
+  `the_editor_is_five_bands_and_three_zones_between_them` gana los marcadores de lo
+  que ya no está (`builder-stage`, `builder-stage-label`, `builder-stage-hint`,
+  `function renderStage`, `pointedCode`, la ayuda) y exige `right.append(palette)`:
+  rojo en cuanto vuelva a montarse una caja encima de la paleta.
+  `the_editor_floats_centred_with_a_margin_around_it` (nuevo) es rojo antes en
+  `const OUTER_MARGIN = 24` y otra vez si la capa pierde `padding`/`overflow:auto`,
+  si el panel pierde `margin:auto` o `max-height:100%`, o si la cuenta del alto deja
+  de restar el margen dos veces.
+  `the_palette_draws_its_controls_at_full_ink` (nuevo) es rojo antes en
+  `.builder-palette-drawing .mando-btn` y `.builder-palette-drawing .face-btn-ref`,
+  y también si la tinta de reposo del componente desaparece de la hoja (la regla no
+  puede haberse aplicado a la rejilla).
+- **CSS y caché.** `./web/build-css.sh` deja la hoja en
+  `sha256=699d53de3403265931a104380353852c0c916079d3f7ed8d6b4fce65d1adb758`.
+  `CACHE_NAME` sube a `mando-v27`. `node --check` limpio en
+  `web/layout-builder.js` y `web/sw.js`.
+- **Verificación.** `cargo run -p xtask -- ci` verde con **295 tests** (31 de
+  estáticos y QR), `fmt --all --check` y
+  `clippy --workspace --all-targets -- -D warnings` limpios, sin `#[allow]` nuevo.
+  Servidor y navegador de la prueba se matan por PID exacto.
+- **Lo que sigue viéndose mal, dicho tal cual.** (1) El letterbox de la caja sigue
+  siendo negro puro contra el `#151515` del modal, así que se lee como paspartú
+  oscuro arriba y abajo del dibujo. (2) La columna de la paleta corta una fila a
+  media altura en su borde inferior (desplaza, con las barras ocultas por
+  `--hide-scrollbars`). (3) Con menos altura de ventana el margen se mantiene pero la
+  cabecera del panel deja de verse: medido a 1440×500 (lo que da
+  `--window-size=1440,700` en headless) el panel mide 452, sus márgenes son 24/24 y
+  la caja se estrecha a 560×315 (1,7778; 16:9 intacto), con la cabecera detrás del
+  panel porque no hay sitio. En 700, 800 y 900 de alto sí se ve entera. (4) Las etiquetas de los `mando-button` se leen
+  en gris claro (la opacidad 0,9 del propio componente), no en blanco.
