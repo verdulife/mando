@@ -50,7 +50,7 @@ compartidas, que es lo que hace válida esta afirmación.
 | T5 | Estáticos embebidos (`rust-embed`) + panel admin + QR, sin bundler | S1 | inline | ✔ L11 |
 | T6 | Descubrimiento: IP + QR primario, `mando.local` vía Avahi por D-Bus, sin abrir 5353 | S4 | inline | ✔ L18 |
 | T7 | Backend `uinput`: identidad Xbox 360, actor por dispositivo, gatillos analógicos | S2 | inline | ✔ L20 |
-| T8 | Vibración: force-feedback del kernel → mensaje al móvil | S2 | inline | pendiente |
+| T8 | Vibración: force-feedback del kernel → mensaje al móvil | S2 | inline | ✔ L26 |
 | T9 | `mando doctor --fix-udev` completo (regla udev, módulo, prueba funcional con mando de prueba) | S3, S7 | inline | pendiente |
 | T10 | Layouts y persistencia por dispositivo (arregla el bug de layout global) | S1 | inline | pendiente |
 | T11 | Empaquetado: `install.sh`, AppImage, binario musl, `SHA256SUMS`, attestation, workflow de release | S3, S5, S6, S7 | inline | pendiente |
@@ -1092,4 +1092,249 @@ fuera de `TMPDIR`.
   integración de `mando-input`, 61 unitarios de `mando-server`, 8 de estáticos y
   QR, 8 de descubrimiento, 3 de `health`, 7 de layouts, 2 de mando, 6 de status,
   7 de WebSocket), con `cargo fmt --all --check` y
+  `cargo clippy --workspace --all-targets -- -D warnings` limpios.
+
+**L25 (T8: fase A del force-feedback + el camino completo hasta el móvil, 2026-12-05):**
+la vibración del juego **sí** puede llegar al móvil sin `unsafe` en nuestro código:
+`evdev` 0.13.2 hace los tres ioctls que hacían falta. La fase B (protocolo, costura
+en el mando, cableado del servidor, frontend y tests) está entregada; el lector
+real de `uinput` queda como paso siguiente porque necesita una decisión de
+dependencia que no es de este slice.
+
+- **Fase A — veredicto: sí, sin `unsafe`.** Las tres piezas, cada una con su API:
+
+  1. **Anunciar rumble utilizable.** `VirtualDeviceBuilder::with_ff(&AttributeSetRef<FFEffectCode>)`
+     (`evdev-0.13.2/src/uinput.rs`): «Set the force-feedback effects that can be
+     emitted by this device», que emite `UI_SET_EVBIT(EV_FF)` y un
+     `UI_SET_FFBIT` por efecto, **más** `with_ff_effects_max(u32)` («Set the
+     maximum number for a force-feedback effect for this device»), que se copia
+     a `uinput_setup.ff_effects_max` en `build()`. Con
+     `FFEffectCode::FF_RUMBLE` y 16 efectos el kernel publica
+     `capabilities/ff = 10000 0` y `capabilities/ev = 200003` (bit 21, `EV_FF`).
+     Comprobado en esta máquina: sin FF el mismo aparato da `capabilities/ff = 0`,
+     `capabilities/ev = 3` y `EVIOCSFF` responde `ENOSYS` (38) «Function not
+     implemented»; con FF, `EVIOCSFF` de un efecto `FF_RUMBLE` funciona y devuelve
+     `id = 0`.
+  2. **Subir y borrar efectos.** El kernel pide permiso escribiendo en el
+     descriptor de `uinput` un `input_event` con `type = EV_UINPUT (0x0101)`,
+     `code = UI_FF_UPLOAD (1)` y `value = request_id`; al borrar, `code =
+     UI_FF_ERASE (2)`. `evdev` envuelve los tres ioctls que lo contestan:
+     `VirtualDevice::process_ff_upload(UInputEvent)` hace
+     `unsafe { sys::ui_begin_ff_upload(...) }` y devuelve un `FFUploadEvent`
+     cuyo `Drop` hace `unsafe { sys::ui_end_ff_upload(...) }`; lo mismo
+     `process_ff_erase` con `ui_begin_ff_erase`/`ui_end_ff_erase`. La magnitud
+     del efecto está en `FFUploadEvent::effect() -> FFEffectData`, cuyo `kind` es
+     `FFEffectKind::Rumble { strong_magnitude: u16, weak_magnitude: u16 }`
+     (`src/ff.rs`). Medido en esta máquina con un efecto
+     `strong = 0xffff, weak = 0x8000`: el `UI_BEGIN_FF_UPLOAD` devolvió
+     exactamente esos dos valores y `type = 0x50` (`FF_RUMBLE`). Matiz de API:
+     `UInputEvent::from_event` es `pub(crate)`, pero el constructor público
+     `UInputEvent::new(UInputCode, i32)` basta, porque `process_ff_upload` sólo
+     lee `event.code()` y `event.value()`; el `(code, value)` sale de
+     `InputEvent::destructure() -> EventSummary::UInput(_, UInputCode, i32)`.
+  3. **Saber cuándo suena y con qué fuerza.** El kernel **sí** reenvía la
+     reproducción al descriptor de `uinput` como eventos normales, no hay que
+     adivinar nada: leer con `VirtualDevice::fetch_events()` (API pública) y
+     `destructure()` da `EventSummary::ForceFeedback(_, FFEffectCode, i32)`.
+     Medido en esta máquina escribiendo en el nodo `evdev` del aparato:
+     `type=0x0015 code=0 value=1` al reproducir, `code=0 value=0` al parar,
+     `code=96` (`FF_GAIN`) `value=16384` al cambiar la ganancia, y un último
+     `value=0` justo antes del `UI_FF_ERASE`. La fuerza que se manda al móvil es
+     `max(strong, weak) / 0xFFFF`, activada por el `value` de reproducción y
+     escalada por `FF_GAIN / 0xFFFF`: todo dentro de `0.0..=1.0`.
+  - **Lo que falta para cerrarlo en el mando real (no entregado aquí, a
+    propósito).** `fetch_events` bloquea y pide `&mut VirtualDevice`, el mismo
+    préstamo que `emit`; el actor actual sólo escribe. Hacen falta lecturas no
+    bloqueantes y hay dos caminos, los dos sin `unsafe` en nuestro código:
+    (a) declarar `nix` (o `rustix`) y poner `O_NONBLOCK` en el descriptor, con
+    `recv_timeout` + drenaje en el hilo actual, que conserva el actor bloqueante
+    del ADR 0002 y es el cambio más pequeño; o (b) activar la feature `tokio` de
+    `evdev` y usar `VirtualEventStream`, que ya pone `O_NONBLOCK` y da
+    `device_mut()` para escribir, a cambio de meter tokio en `mando-input` y de
+    cambiar el modelo de hilo del ADR. Ninguna de las dos es una decisión de este
+    slice, y por eso el mando real todavía **no** emite rumble: la costura está
+    lista y probada con un mando falso, pero no se finge vibración en ningún sitio.
+
+- **Fase B — protocolo.** `ServerMessage::Rumble { value: f32 }` en
+  `crates/mando-core/src/protocol.rs`, serializado por las reglas que ya tenía el
+  enum (`tag = "type"`, `rename_all = "snake_case"`,
+  `rename_all_fields = "camelCase"`), así que la forma exacta es
+  `{"type":"rumble","value":0.5}`. El valor se construye **sólo** con
+  `ServerMessage::rumble(value)`, que recorta a `0.0..=1.0` en `clamp_rumble`; un
+  valor no finito se convierte en `0.0` (no en el tope) porque significa que el
+  backend no supo leer la escala del kernel, y un móvil parado es mejor que uno
+  clavado a tope. El recorte vive en un solo sitio: ni el mando ni la sesión
+  vuelven a escalar nada.
+- **Fase B — costura en el mando.** `mando_input::RumbleSink`
+  (`Arc<dyn Fn(f32) + Send + Sync>`, `Clone`, `Debug` manual que imprime
+  `wired: true/false`, `RumbleSink::silent()` y `Default` sin callback) y
+  `VirtualPad::attach_rumble(&mut self, RumbleSink)`, cuyo **default no hace
+  nada** (`NullPad` no cambia de forma). Es un callback, no un sondeo: un mando
+  que no tiene nada que contar no cuesta nada. Un mando falso guarda el sink que
+  recibe y llama a `report` cuando quiere, que es exactamente lo que hacen los
+  tests nuevos.
+- **Fase B — cableado del servidor.** `SessionManager::assign` crea el mando y
+  acto seguido le pasa un sink que escribe `ServerMessage::rumble(value)` en el
+  canal de salida de **ese** cliente (`outbound.clone()`). El mensaje sale por el
+  mismo brazo del `select!` que ya reenviaba `settings`, así que en
+  `crates/mando-server/src/lib.rs` sólo cambió el nombre de la variable
+  (`settings_rx` → `messages`, porque el canal ya no lleva sólo ajustes). «Sólo
+  mientras el cliente está conectado» no es una comprobación que se pueda
+  olvidar: el canal se crea por conexión y se cierra con ella, de modo que un
+  mando que informe después de desconectar escribe en un canal cerrado y el
+  mensaje se descarta, sin llegar nunca al socket de otro cliente.
+  `vibration_enabled` **no** se filtra en el servidor: manda el frontend, que es
+  el único que sabe si el móvil puede vibrar, y así no hay dos fuentes de verdad.
+- **Fase B — frontend.** Sólo en `web/components/mando-gamepad.js`: una rama
+  `else if (data.type === 'rumble')` en `onmessage` y un método `onRumble(value)`
+  que sale sin hacer nada si `this._vibrationEnabled` es falso o no hay
+  `navigator.vibrate`, normaliza a `0..1` y llama a `navigator.vibrate` con
+  `Math.round(20 + level * 180)` ms (`0.5` → 110 ms, `1.0` → 200 ms); un `0`
+  para la vibración en curso (`navigator.vibrate(0)`). Nada más de ese archivo
+  cambió. No hay runner de JS en `web/`, así que la verificación fue
+  `node --check` sobre la sintaxis de módulo: no se inventó un test que no se
+  puede ejecutar.
+- **Tests nuevos (8; cada uno con el entorno que lo pone rojo, en su comentario).**
+  - `rumble_uses_the_documented_shape` (core): rojo renombrando el campo o el
+    tag; RED observado por mutación, `Rumble { level }` →
+    `left: "{\"type\":\"rumble\",\"level\":0.5}"`, restaurado el archivo vuelve a
+    verde.
+  - `a_rumble_outside_the_domain_is_clamped` (core): RED observado con
+    `ServerMessage::rumble` sin recortar, `left: {"value":9.0}` frente a
+    `{"value":1.0}`. Cubre `9.0`, `-3.0`, `0.0`, `1.0`, `NaN`, `±∞`.
+  - `a_wired_sink_reports_every_request_in_order` y
+    `a_silent_sink_accepts_reports_and_defaults_to_silent` (input): RED observado
+    con `RumbleSink::report` en `todo!()` (`not yet implemented: RED: the sink
+    keeps the value and never calls its callback`).
+  - `a_pads_rumble_reaches_only_its_own_client` (unitario de sesión): RED
+    observado sin cableado en `assign`, revienta en `the session must wire a
+    rumble sink`; comprueba además que el otro cliente no oye nada y que un `7.0`
+    del mando llega como `Rumble { value: 1.0 }`.
+  - `a_fake_pads_rumble_reaches_the_connected_client`,
+    `an_out_of_domain_rumble_is_clamped_on_the_wire` y
+    `a_pad_rumble_after_disconnect_reaches_no_socket`
+    (`crates/mando-server/tests/rumble.rs`, socket real): los tres en rojo con el
+    mismo `the session must wire a rumble sink`. El tercero conecta dos clientes,
+    tira el primero, espera a que la sesión se libere y hace que el mando del
+    desconectado informe `0.9`: el que sigue conectado debe recibir después sólo
+    su propio `0.1`, así que un `0.9` filtrado sería el primer mensaje de su
+    socket. Un mando falso que sobrevive a su sesión es a propósito: un hilo de
+    backend puede informar una vez más cuando ya no hay cliente.
+  - Ningún test existente se debilitó ni se borró: `rumble` sigue siendo un
+    `type` **desconocido** en la dirección cliente → servidor
+    (`is_known_kind("rumble")` sigue en `false`, y el test de paridad que manda
+    `{"type":"rumble","value":1}` al servidor sigue pasando).
+- **Verificación:** `cargo run -p xtask -- ci` verde con **167 tests** (23
+  `mando-app`, 20 `mando-core` —2 nuevos—, 13 `mando-input` —2 nuevos—, 5 de
+  integración de `mando-input`, 62 unitarios de `mando-server` —1 nuevo—, 8 de
+  estáticos y QR, 8 de descubrimiento, 3 de `health`, 7 de layouts, 2 de mando,
+  3 de rumble —nuevos—, 6 de status, 7 de WebSocket), con
+  `cargo fmt --all --check` y `cargo clippy --workspace --all-targets -- -D warnings`
+  limpios. Los 159 tests de L24 siguen pasando.
+
+**L26 (T8 completo: fuerza real del kernel hasta el móvil, 2026-12-05):** cierra
+la deuda que L25 dejó abierta. El actor del mando ya lee su propio descriptor, así
+que la vibración que un juego pide por el kernel sale por el socket de su cliente.
+Sin `async` dentro de `mando-input`, sin `unsafe` y sin tocar `NullPad`.
+
+- **Dependencia nueva: `nix` 0.29, feature `fs`.** `cargo add --dry-run -p
+  mando-input nix` resuelve hoy **0.32.0**, pero ahí `fcntl` no está entre sus
+  features; en **0.29** el módulo `fcntl` compila siempre y lo que sí está detrás
+  de una feature es lo que usamos (`FcntlArg` y `OFlag` viven bajo `fs`). Se fija
+  0.29 para casar con la que ya arrastra `evdev`, y así `Cargo.lock` sólo gana una
+  arista (`nix` pasa a ser dependencia de `mando-input`), ningún paquete nuevo: es
+  la misma compilación que ya estaba en el grafo. Declarada en
+  `[workspace.dependencies]` y referida con `.workspace = true` sólo para Linux.
+  `fcntl(F_GETFL)` + `fcntl(F_SETFL(O_NONBLOCK))` son funciones seguras, así que
+  el `unsafe_code = "forbid"` del workspace sigue intacto.
+- **Mecanismo, en el actor que ya existía** (`crates/mando-input/src/uinput.rs`):
+  1. **Anuncio.** `create_device` añade `.with_ff(&effects)?` con `FF_RUMBLE` y
+     `FF_GAIN` y `.with_ff_effects_max(FF_EFFECTS_MAX)` con 16 efectos. Medido por
+     el lado cliente con `Device::supported_ff()`: el nodo `evdev` declara
+     `FF_RUMBLE`, así que un juego ve rumble utilizable.
+  2. **Subida y borrado.** El descriptor se pone una sola vez en `O_NONBLOCK`, y
+     el bucle drena sus eventos sin bloquear: `UI_FF_UPLOAD` se contesta con
+     `process_ff_upload` (el `Drop` del `FFUploadEvent` envía `UI_END_FF_UPLOAD`,
+     que es lo que desbloquea el `EVIOCSFF` del cliente) y `UI_FF_ERASE` con
+     `process_ff_erase`. Del `FFEffectData` sólo se guarda lo que se puede
+     renderizar: `FFEffectKind::Rumble { strong_magnitude, weak_magnitude }` →
+     `max(strong, weak)` por `effect_id`. Un efecto de otro tipo olvida ese id.
+  3. **Reproducción.** Cada `EV_FF` pasa por `RumbleDecoder::playback(code, value)`:
+     `code == FF_GAIN` ajusta la ganancia global a la escala **del kernel**
+     (`0..=0xFFFF`, con un valor fuera de esa escala encajado ahí) y no informa
+     nada; para un efecto conocido, `value != 0` informa
+     `max(strong, weak)/0xFFFF * gain/0xFFFF` y `value == 0` informa `0.0`; un id
+     desconocido no informa nada. El resultado no puede salirse de `0.0..=1.0` por
+     construcción, y el **único** recorte al dominio del navegador sigue siendo
+     `ServerMessage::rumble` (L25); el valor va al `RumbleSink` que la sesión ya
+     cableaba en `assign`.
+- **Forma del bucle y coste en despertares.** Tres pasos por vuelta: (1) drenar
+  comandos con `try_recv` —primero, para que el sink esté puesto antes de que se
+  pueda informar de nada—, (2) drenar el dispositivo con `fetch_events`, que en
+  modo no bloqueante devuelve `EAGAIN` cuando no hay nada, y (3) un
+  `recv_timeout(DEVICE_POLL_INTERVAL)` de **4 ms**. Ese plazo sólo limita lo que
+  tarda en notarse la vibración (un cuarto de fotograma a 60 Hz): una pulsación o
+  un eje despiertan el hilo al instante porque el canal los entrega. Coste medido
+  en esta máquina con un mando inactivo: **245 despertares voluntarios por segundo**
+  (teórico 250 = 1/4 ms) y **0,0070 s de CPU en 2 s = 0,35 % de un núcleo** por
+  mando parado. Está escrito junto a la constante y en ADR 0002, con la frase que
+  faltaba: el descriptor en modo no bloqueante y esos 250 despertares por segundo
+  por mando inactivo.
+- **Nada cambia para `NullPad` ni para una máquina sin `/dev/uinput`:** `NullPad`
+  sigue ignorando `attach_rumble` (default del trait) y un equipo sin nodo falla
+  al crear el dispositivo exactamente igual que antes, con el mismo aviso y el
+  mismo `NullFactory` de respaldo. Las capacidades de FF sólo se declaran dentro
+  de `create_device`, que es justo lo que no llega a ejecutarse sin nodo.
+- **Prueba de extremo a extremo con el kernel de verdad**
+  (`crates/mando-input/tests/uinput.rs`, misma disciplina que las demás: falla con
+  la instrucción de la regla udev en vez de saltarse): se crea el mando con
+  `UinputPad::open`, se le engancha un `RumbleSink` a un canal, se abre **su**
+  nodo `event` como cliente `Device`, se sube un `FF_RUMBLE` y se reproduce con la
+  API de `evdev` (`upload_ff_effect` + `FFEffect::play/stop`). Evidencia observada:
+  - `supported_ff()` del cliente contiene `FF_RUMBLE`.
+  - efecto de `0x8000` y `play(1)` → el sink recibe **0.5000076** (aserción con
+    tolerancia 0,01);
+  - `stop()` → **0.0** exacto;
+  - efecto de `0xFFFF` y `play(1)` → **1.0** exacto, nunca por encima;
+  - `stop()` → **0.0** exacto.
+  - Que el `EVIOCSFF` devuelva ya prueba que alguien contesta el `UI_FF_UPLOAD`:
+    sin respuesta esa llamada se queda bloqueada.
+- **Cadena completa en vivo**, con el servidor real y un cliente WebSocket real
+  (`./target/debug/mando serve --port 7397`, cliente en Python sobre socket con
+  handshake WebSocket propio, el juego simulado desde `ctypes`/`fcntl` sobre el
+  nodo `event` del mando que crea el servidor):
+  - `hello` → `playerId 1`; el mando aparece en `/dev/input/event28`.
+  - `EVIOCSFF` de un `FF_RUMBLE` con `strong = weak = 0x8000` → aceptado con
+    `id 0` (si el actor no contestara, ese ioctl no volvería).
+  - `EV_FF` de reproducción → el servidor manda al móvil
+    `{"type": "rumble", "value": 0.5000076}`.
+  - `EV_FF` de parada → `{"type": "rumble", "value": 0.0}`.
+  - al cerrar el socket: `pads left after the client left: []`, ningún mando
+    fantasma. (El primer intento usó un `target/debug/mando` viejo de L20, sin
+    `with_ff`, y `EVIOCSFF` devolvió `ENOSYS` errno 38: eso es exactamente lo que
+    se ve sin el anuncio, y confirma el rojo que cita el test.)
+- **Tests nuevos (5; cada uno declara en su comentario qué lo pone rojo).**
+  - `playing_a_rumble_effect_reports_the_uploaded_magnitude` — RED observado
+    mutando `uploaded` para guardar `u16::MAX` en vez de la magnitud:
+    `0 passed; 1 failed`.
+  - `stopping_a_rumble_effect_reports_silence` — RED observado quitando el caso
+    `value == 0`: `left: Some(1.0)` en vez de `Some(0.0)`.
+  - `the_gain_scales_playback_and_is_not_a_request_of_its_own` — RED observado
+    quitando el factor de ganancia: `0 passed; 1 failed`; comprueba además que
+    `FF_GAIN` no informa por sí mismo, que un `0x10_0000` no puede pasar de `1.0`
+    y que el valor decodificado nunca sale del dominio.
+  - `an_unknown_or_erased_effect_reports_nothing` — RED observado dejando `erased`
+    sin efecto: `left: Some(1.0)`.
+  - `a_game_that_uploads_and_plays_a_rumble_effect_reaches_the_sink` (kernel) — RED
+    observado de dos formas: quitando `with_ff`/`with_ff_effects_max`, revienta en
+    `the pad must advertise force feedback to its clients` (y un `EVIOCSFF` de un
+    cliente daría `ENOSYS`, errno 38, comprobado en la fase A); quitando el brazo
+    `EventSummary::ForceFeedback` del actor, el sink se queda mudo y falla en
+    `the pad must report the force feedback the kernel told it to render: Timeout`.
+  - Los 167 tests de L25 siguen pasando; ninguno se debilitó ni se borró.
+- **Verificación:** `cargo run -p xtask -- ci` verde con **172 tests** (23
+  `mando-app`, 20 `mando-core`, 17 `mando-input` —4 nuevos—, 6 de integración de
+  `mando-input` —1 nuevo—, 62 unitarios de `mando-server`, 8 de estáticos y QR, 8
+  de descubrimiento, 3 de `health`, 7 de layouts, 2 de mando, 3 de rumble, 6 de
+  status, 7 de WebSocket), con `cargo fmt --all --check` y
   `cargo clippy --workspace --all-targets -- -D warnings` limpios.

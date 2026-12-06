@@ -8,13 +8,17 @@
 
 #![cfg(target_os = "linux")]
 
-use evdev::{AbsoluteAxisCode, Device, KeyCode};
+use evdev::{
+    AbsoluteAxisCode, Device, FFEffectCode, FFEffectData, FFEffectKind, FFReplay, FFTrigger,
+    KeyCode,
+};
 use mando_core::{PadAxis, PadButton};
-use mando_input::VirtualPad;
 use mando_input::uinput::{
     NAME, PRODUCT, STICK_MAX, STICK_MIN, TRIGGER_MAX, TRIGGER_MIN, UinputPad, VENDOR,
 };
+use mando_input::{RumbleSink, VirtualPad};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -366,4 +370,94 @@ fn each_pad_is_its_own_device() {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// The effect a game uploads when it wants the pad to rumble.
+fn rumble_effect(magnitude: u16) -> FFEffectData {
+    FFEffectData {
+        direction: 0,
+        trigger: FFTrigger::default(),
+        replay: FFReplay::default(),
+        kind: FFEffectKind::Rumble {
+            strong_magnitude: magnitude,
+            weak_magnitude: magnitude,
+        },
+    }
+}
+
+/// The next strength the pad reported to its sink.
+fn next_rumble(values: &mpsc::Receiver<f32>) -> f32 {
+    values
+        .recv_timeout(TIMEOUT)
+        .expect("the pad must report the force feedback the kernel told it to render")
+}
+
+/// Red environment: drop `with_ff`/`with_ff_effects_max` from the builder and the
+/// pad stops advertising FF, so this test fails at the capability check (and a
+/// client's `EVIOCSFF` would answer `ENOSYS`, errno 38); stop answering
+/// `UI_FF_UPLOAD` in the actor and `upload_ff_effect` blocks until the kernel
+/// gives up; stop decoding `EV_FF` and the sink stays silent, so the first wait
+/// times out. The magnitudes are the ones the client uploaded, so a decoder that
+/// ignores them reports the wrong strength.
+#[test]
+fn a_game_that_uploads_and_plays_a_rumble_effect_reaches_the_sink() {
+    let _guard = exclusive();
+    require_uinput();
+
+    let (reported, values) = mpsc::channel::<f32>();
+    let mut pad = UinputPad::open().expect("the kernel accepts a new virtual pad");
+    pad.attach_rumble(RumbleSink::new(move |value| {
+        // The actor reports from its own thread; a closed channel only means the
+        // test already finished, which is not an error for the pad.
+        let _dropped = reported.send(value);
+    }));
+    let directory = wait_for_identity();
+    let mut client = open_event_node(&directory);
+
+    let supported = client
+        .supported_ff()
+        .expect("the pad must advertise force feedback to its clients");
+    assert!(
+        supported.contains(FFEffectCode::FF_RUMBLE),
+        "a client must see usable rumble, saw {supported:?}"
+    );
+
+    // Half strength, as a game would upload it: the magnitude the client chose
+    // is the magnitude the phone must feel.
+    let mut half = client
+        .upload_ff_effect(rumble_effect(0x8000))
+        .expect("the kernel accepts the effect once the pad answers the upload");
+    half.play(1).expect("the effect plays");
+    let value = next_rumble(&values);
+    assert!(
+        (value - 0.5).abs() < 0.01,
+        "a half-strength effect must reach the sink as ~0.5, got {value}"
+    );
+
+    half.stop().expect("the effect stops");
+    assert_eq!(
+        next_rumble(&values),
+        0.0,
+        "stopping the effect must silence the phone"
+    );
+
+    // Full strength is exactly the top of the domain, and never above it.
+    let mut full = client
+        .upload_ff_effect(rumble_effect(u16::MAX))
+        .expect("the kernel accepts a full effect");
+    full.play(1).expect("the effect plays");
+    assert_eq!(
+        next_rumble(&values),
+        1.0,
+        "full strength is exactly 1.0, never above"
+    );
+
+    full.stop().expect("the effect stops");
+    assert_eq!(next_rumble(&values), 0.0);
+
+    drop(full);
+    drop(half);
+    drop(client);
+    drop(pad);
+    wait_until_gone(&directory);
 }

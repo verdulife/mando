@@ -515,7 +515,9 @@ async fn websocket_upgrade(
 
 async fn handle_socket(socket: WebSocket, shared: Shared, remote_address: String) {
     let (mut sender, mut receiver) = socket.split();
-    let (outbound, mut settings_rx) = mpsc::unbounded_channel::<ServerMessage>();
+    // Everything the server sends this client: settings pushed by the admin
+    // panel and the rumble its own pad reports.
+    let (outbound, mut messages) = mpsc::unbounded_channel::<ServerMessage>();
 
     let assigned = {
         let mut state = lock(&shared);
@@ -547,7 +549,7 @@ async fn handle_socket(socket: WebSocket, shared: Shared, remote_address: String
                 Some(Ok(Message::Close(_)) | Err(_)) | None => break,
                 Some(Ok(_)) => {}
             },
-            outgoing = settings_rx.recv() => {
+            outgoing = messages.recv() => {
                 if let Some(message) = outgoing {
                     if sender.send(Message::Text(message.to_json().into())).await.is_err() {
                         break;

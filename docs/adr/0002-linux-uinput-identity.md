@@ -45,3 +45,18 @@ VID/PID, muestre un mando Xbox 360 y no un "dispositivo desconocido".
   que hoy no existe.
 - Permisos: requiere la regla udev del ADR 0004. Sin ella, `mando doctor`
   falla de forma explícita y explica qué falta.
+
+## Lectura del descriptor
+
+El force-feedback va en dirección contraria a la escritura: el efecto que sube un
+juego, su borrado y los eventos de reproducción y parada llegan **como eventos al
+propio descriptor de `uinput`**, y hay que contestarles (`UI_BEGIN_FF_UPLOAD` /
+`UI_END_FF_UPLOAD`) para que el `EVIOCSFF` del cliente no se quede bloqueado. Por
+eso el actor abre el descriptor en modo **no bloqueante** (`O_NONBLOCK` con
+`nix`, sin `unsafe`) y alterna tres pasos: drena los comandos del cliente, drena
+lo que el kernel tenga para el mando y espera en el canal de comandos con un
+plazo de 4 ms. Esos 4 ms son el coste del diseño: **250 despertares por segundo
+por mando inactivo**, cada uno un plazo de condición agotado más un `read` que
+devuelve `EAGAIN`. Los comandos del cliente no pagan ese plazo (despiertan el
+hilo al llegar); sólo la vibración puede notarse hasta 4 ms tarde, que es un
+cuarto de fotograma a 60 Hz.

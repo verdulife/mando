@@ -15,6 +15,10 @@ tracing.workspace = true
 # Only Linux creates pads: the kernel interface is `/dev/uinput` (ADR 0002).
 [target.'cfg(target_os = "linux")'.dependencies]
 evdev.workspace = true
+# `fcntl` for `O_NONBLOCK` on the device descriptor, so one thread can read the
+# kernel's force-feedback requests without parking the writes (`fs` is the nix
+# feature that carries `FcntlArg`/`OFlag`; evdev already enables it).
+nix.workspace = true
 
 [lints]
 workspace = true

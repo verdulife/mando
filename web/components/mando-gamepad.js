@@ -113,6 +113,8 @@ class MandoGamepad extends HTMLElement {
         const data = JSON.parse(event.data)
         if (data.type === 'hello' || data.type === 'settings') {
           this.updateSettings(data)
+        } else if (data.type === 'rumble') {
+          this.onRumble(data.value)
         }
       } catch {}
     }
@@ -148,6 +150,16 @@ class MandoGamepad extends HTMLElement {
     if (this._vibrationEnabled && navigator.vibrate) {
       navigator.vibrate(8)
     }
+  }
+
+  // Rumble asked for by a game through the virtual pad: strength 0..1.
+  onRumble(value) {
+    if (!this._vibrationEnabled || !navigator.vibrate) return
+    const level = typeof value === 'number' && Number.isFinite(value)
+      ? Math.min(Math.max(value, 0), 1)
+      : 0
+    // 0 stops the current pattern; anything above it buzzes for 20..200 ms.
+    navigator.vibrate(level > 0 ? Math.round(20 + level * 180) : 0)
   }
 
   // ===== Audio =====

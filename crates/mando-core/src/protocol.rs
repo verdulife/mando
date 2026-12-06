@@ -98,6 +98,12 @@ pub enum ServerMessage {
         vibration_enabled: bool,
         layout: String,
     },
+    /// Sent when the system asks this client's virtual pad to rumble.
+    ///
+    /// `value` is the strength in `0.0..=1.0`. Build it with
+    /// [`ServerMessage::rumble`], which keeps that invariant; the browser reads
+    /// it to drive `navigator.vibrate`.
+    Rumble { value: f32 },
 }
 
 impl ServerMessage {
@@ -109,6 +115,32 @@ impl ServerMessage {
     #[must_use]
     pub fn to_json(&self) -> String {
         serde_json::to_string(self).expect("ServerMessage is always serializable")
+    }
+
+    /// Builds a rumble request, clamped to `0.0..=1.0`.
+    ///
+    /// Clamping lives here, in the only place the wire message is built, so no
+    /// pad backend can put an out-of-domain strength on the wire. A reading the
+    /// pad could not measure (not finite) becomes `0.0`: a corrupt magnitude
+    /// must leave the phone still, never pinned to full strength.
+    #[must_use]
+    pub fn rumble(value: f32) -> Self {
+        Self::Rumble {
+            value: clamp_rumble(value),
+        }
+    }
+}
+
+/// Fits a strength reading into the domain the browser understands.
+///
+/// A value that is not a finite number cannot be clamped into a range, and it
+/// means the backend failed to read the kernel's scale: it becomes `0.0` rather
+/// than the nearest rail, so a broken reading leaves the phone still.
+fn clamp_rumble(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        0.0
     }
 }
 
@@ -256,6 +288,35 @@ mod tests {
             json,
             r#"{"type":"hello","playerId":1,"soundEnabled":true,"vibrationEnabled":true,"layout":"default","message":"Conectado como Mando 1"}"#
         );
+    }
+
+    #[test]
+    fn rumble_uses_the_documented_shape() {
+        // Red environment: rename the magnitude field (or the `type` tag) and
+        // `web/components/mando-gamepad.js`, which reads `data.value`, stops
+        // vibrating: the payload it receives no longer matches this line.
+        assert_eq!(
+            ServerMessage::rumble(0.5).to_json(),
+            r#"{"type":"rumble","value":0.5}"#
+        );
+    }
+
+    #[test]
+    fn a_rumble_outside_the_domain_is_clamped() {
+        // Red environment: remove the clamp from `ServerMessage::rumble` and an
+        // out-of-domain magnitude from the kernel reaches the browser as is,
+        // where `navigator.vibrate` would be called with it.
+        for (requested, expected) in [
+            (9.0, r#"{"type":"rumble","value":1.0}"#),
+            (-3.0, r#"{"type":"rumble","value":0.0}"#),
+            (0.0, r#"{"type":"rumble","value":0.0}"#),
+            (1.0, r#"{"type":"rumble","value":1.0}"#),
+            (f32::NAN, r#"{"type":"rumble","value":0.0}"#),
+            (f32::INFINITY, r#"{"type":"rumble","value":0.0}"#),
+            (f32::NEG_INFINITY, r#"{"type":"rumble","value":0.0}"#),
+        ] {
+            assert_eq!(ServerMessage::rumble(requested).to_json(), expected);
+        }
     }
 
     #[test]

@@ -5,6 +5,7 @@
 //! later backend can be added without touching the server.
 
 use mando_core::{PadAxis, PadButton};
+use std::fmt;
 use std::sync::Arc;
 
 #[cfg(target_os = "linux")]
@@ -23,6 +24,59 @@ pub enum PadError {
 
 /// Result alias for backend operations.
 pub type PadResult<T> = Result<T, PadError>;
+
+/// Where a pad reports the force feedback the system asked it to render.
+///
+/// A pad learns the request from the platform — on Linux the kernel hands a
+/// `uinput` device the effect a game uploaded and the `EV_FF` events that start
+/// and stop it — and reports it as one strength in `0.0..=1.0`. The session
+/// layer only sees that number, so it never learns where it came from and a
+/// backend can be added without touching it.
+///
+/// The sink is passed to the pad through [`VirtualPad::attach_rumble`], which is
+/// why a fake pad can emit a request in a test: it keeps the sink it was given
+/// and calls [`RumbleSink::report`] whenever it likes. There is deliberately no
+/// polling method on the trait: a pad that has nothing to report costs nothing.
+#[derive(Clone, Default)]
+pub struct RumbleSink {
+    callback: Option<Arc<dyn Fn(f32) + Send + Sync>>,
+}
+
+impl fmt::Debug for RumbleSink {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RumbleSink")
+            .field("wired", &self.callback.is_some())
+            .finish()
+    }
+}
+
+impl RumbleSink {
+    /// Wires the callback that receives every report.
+    pub fn new(callback: impl Fn(f32) + Send + Sync + 'static) -> Self {
+        Self {
+            callback: Some(Arc::new(callback)),
+        }
+    }
+
+    /// A sink nothing listens to, for a pad with no client behind it.
+    #[must_use]
+    pub const fn silent() -> Self {
+        Self { callback: None }
+    }
+
+    /// Reports one request, exactly as the pad learned it.
+    ///
+    /// The value is passed through untouched: the `0.0..=1.0` domain is
+    /// enforced once, where the wire message is built
+    /// (`mando_core::ServerMessage::rumble`), so a pad cannot invent a second
+    /// scale and the clamp cannot be forgotten here.
+    pub fn report(&self, value: f32) {
+        if let Some(callback) = &self.callback {
+            callback(value);
+        }
+    }
+}
 
 /// A virtual gamepad owned by exactly one client.
 ///
@@ -49,6 +103,14 @@ pub trait VirtualPad: Send {
     ///
     /// Returns [`PadError`] when the underlying device cannot accept the events.
     fn reset(&mut self) -> PadResult<()>;
+
+    /// Wires the sink this pad reports force feedback to.
+    ///
+    /// The session calls this once, right after the factory creates the pad, so
+    /// the sink belongs to that client's connection. The default does nothing:
+    /// a backend that cannot feel the kernel asking for rumble simply never
+    /// reports it, which is what [`NullPad`] needs.
+    fn attach_rumble(&mut self, _sink: RumbleSink) {}
 }
 
 /// A backend that accepts every event and emits nothing.
@@ -154,6 +216,42 @@ impl VirtualPad for RecordingPad {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    #[test]
+    fn a_wired_sink_reports_every_request_in_order() {
+        // Red environment: make `RumbleSink::report` drop the value (or skip the
+        // callback) and nothing reaches this list, so a pad can never tell the
+        // server that the system asked for rumble.
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = RumbleSink::new({
+            let seen = Arc::clone(&seen);
+            move |value| seen.lock().unwrap().push(value)
+        });
+
+        sink.report(0.25);
+        sink.report(0.0);
+        sink.report(1.0);
+
+        assert_eq!(seen.lock().unwrap().as_slice(), [0.25, 0.0, 1.0]);
+        assert!(format!("{sink:?}").contains("wired: true"));
+    }
+
+    #[test]
+    fn a_silent_sink_accepts_reports_and_defaults_to_silent() {
+        // Red environment: make a sink without a callback panic (or require one)
+        // and `NullPad`, which is wired to a silent sink by default, becomes a
+        // pad that cannot be attached to a client at all.
+        let silent = RumbleSink::silent();
+        silent.report(0.5);
+        RumbleSink::default().report(0.5);
+        assert!(format!("{silent:?}").contains("wired: false"));
+
+        // The trait's default is a no-op: a pad that cannot rumble ignores it.
+        let mut pad = NullPad;
+        pad.attach_rumble(RumbleSink::new(|_| unreachable!("NullPad must not report")));
+        assert!(pad.set_button(PadButton::A, true).is_ok());
+    }
 
     #[test]
     fn recording_pad_records_button_events_in_order() {

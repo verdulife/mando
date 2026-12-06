@@ -5,7 +5,7 @@
 //! of it is unit-testable without a network.
 
 use mando_core::{ClientMessage, PadInput, ServerMessage, axis_input, button_input};
-use mando_input::{NullFactory, NullPad, PadFactory, VirtualPad};
+use mando_input::{NullFactory, NullPad, PadFactory, RumbleSink, VirtualPad};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -304,6 +304,13 @@ impl SessionManager {
     /// reason to refuse the client: it connects with a [`NullPad`], so the panel
     /// still sees it, and the failure is logged once for that client.
     ///
+    /// The pad is also wired to this client's outbound channel, which is how a
+    /// backend reports force feedback: one [`ServerMessage::Rumble`] per request
+    /// reaches the socket the caller passed. The channel lives exactly as long as
+    /// the connection, so a pad that reports after the client is gone writes into
+    /// a closed channel and the request is dropped instead of reaching anyone
+    /// else's socket.
+    ///
     /// Returns `None` when every identifier is taken.
     pub fn assign(
         &mut self,
@@ -312,13 +319,19 @@ impl SessionManager {
         outbound: UnboundedSender<ServerMessage>,
     ) -> Option<u8> {
         let player_id = self.take_player_id()?;
-        let pad = match self.pads.create() {
+        let mut pad = match self.pads.create() {
             Ok(pad) => pad,
             Err(error) => {
                 tracing::warn!(player_id, %error, "sin mando virtual para este cliente");
                 Box::new(NullPad)
             }
         };
+        let socket = outbound.clone();
+        pad.attach_rumble(RumbleSink::new(move |value| {
+            // A closed socket is not an error here: the client is gone and the
+            // session that owned the pad is already being released.
+            let _dropped = socket.send(ServerMessage::rumble(value));
+        }));
         let session = Session::with_pad(player_id, remote_address, layout, pad);
         self.entries.insert(player_id, Entry { session, outbound });
         Some(player_id)
@@ -449,6 +462,57 @@ mod tests {
     impl PadFactory for UnavailableFactory {
         fn create(&self) -> PadResult<Box<dyn VirtualPad>> {
             Err(PadError::Unavailable("sin /dev/uinput".to_owned()))
+        }
+    }
+
+    /// A pad that keeps the sink its session attached, so a test can play the
+    /// part of the kernel and ask for rumble.
+    #[derive(Debug, Default, Clone)]
+    struct RumbleablePad {
+        sink: Arc<StdMutex<Option<RumbleSink>>>,
+    }
+
+    impl RumbleablePad {
+        /// Reports one request, as the kernel would.
+        fn report(&self, value: f32) {
+            self.sink
+                .lock()
+                .unwrap()
+                .as_ref()
+                .expect("the session must wire a rumble sink")
+                .report(value);
+        }
+    }
+
+    impl VirtualPad for RumbleablePad {
+        fn set_button(&mut self, _button: PadButton, _pressed: bool) -> PadResult<()> {
+            Ok(())
+        }
+
+        fn set_axis(&mut self, _axis: PadAxis, _value: f32) -> PadResult<()> {
+            Ok(())
+        }
+
+        fn reset(&mut self) -> PadResult<()> {
+            Ok(())
+        }
+
+        fn attach_rumble(&mut self, sink: RumbleSink) {
+            *self.sink.lock().unwrap() = Some(sink);
+        }
+    }
+
+    /// A factory whose pads report their own rumble requests.
+    #[derive(Debug, Default, Clone)]
+    struct RumbleableFactory {
+        pads: Arc<StdMutex<Vec<RumbleablePad>>>,
+    }
+
+    impl PadFactory for RumbleableFactory {
+        fn create(&self) -> PadResult<Box<dyn VirtualPad>> {
+            let pad = RumbleablePad::default();
+            self.pads.lock().unwrap().push(pad.clone());
+            Ok(Box::new(pad))
         }
     }
 
@@ -715,6 +779,37 @@ mod tests {
                 kind: "rumble".to_owned()
             }),
             Vec::new()
+        );
+    }
+
+    #[test]
+    fn a_pads_rumble_reaches_only_its_own_client() {
+        // Red environment: stop calling `attach_rumble` in `assign` and the pad
+        // has no sink (`the session must wire a rumble sink`), or wire every pad
+        // to the same channel and the second client hears the first one's game.
+        let factory = RumbleableFactory::default();
+        let mut manager = SessionManager::with_factory(Arc::new(factory.clone()));
+        let (first, mut first_rx) = mpsc::unbounded_channel();
+        let (second, mut second_rx) = mpsc::unbounded_channel();
+        manager.assign("default", "a".to_owned(), first);
+        manager.assign("default", "b".to_owned(), second);
+
+        let pads = factory.pads.lock().unwrap();
+        pads[0].report(0.25);
+        assert_eq!(
+            first_rx.try_recv().unwrap(),
+            ServerMessage::Rumble { value: 0.25 }
+        );
+        assert!(
+            second_rx.try_recv().is_err(),
+            "the other client's socket must stay silent"
+        );
+
+        // The clamp is the wire message's, so a pad cannot put 7.0 on it.
+        pads[1].report(7.0);
+        assert_eq!(
+            second_rx.try_recv().unwrap(),
+            ServerMessage::Rumble { value: 1.0 }
         );
     }
 
