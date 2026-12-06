@@ -194,11 +194,10 @@ pub struct Health {
     pub protocol: u32,
 }
 
-/// Body of `/api/status`, which the admin panel reads.
-///
-/// Every field here is used by `web/admin.html`: the panel takes the local IP
-/// and the port to build the primary URL, and shows the pad backend and the
-/// number of active controllers.
+/// Body of `/api/status`. Every field stays published even though the panel now
+/// reads only the address and the port, and only when the connect dialog opens:
+/// the pad backend and the controller count are still part of the contract other
+/// consumers may rely on.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Status {

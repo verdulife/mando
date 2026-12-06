@@ -1,15 +1,15 @@
 // Service worker de la webapp.
 //
 // Regla que no se puede romper: las rutas `/api/` van siempre a la red y nunca
-// entran en la caché. El panel de administración sondea `/api/clients` y
-// `/api/status` cada dos segundos, así que una respuesta cacheada lo deja
-// congelado mostrando datos viejos, que es justo lo que pasaba con la revisión
-// anterior de este archivo.
+// entran en la caché. El panel de administración pide `/api/status` cada vez que
+// abre el diálogo de conectar un dispositivo, así que una respuesta cacheada le
+// daría una dirección vieja, que es justo lo que pasaba con la revisión anterior
+// de este archivo.
 //
 // `CACHE_NAME` es la palanca de versión: al subirla, `activate` borra las cachés
 // anteriores y los clientes recogen el frontend nuevo. Súbela siempre que cambien
 // `index.html`, `styles.css` o los componentes.
-const CACHE_NAME = 'mando-v6';
+const CACHE_NAME = 'mando-v7';
 const PRECACHE_ASSETS = [
   '/',
   '/index.html',

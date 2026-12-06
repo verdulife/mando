@@ -56,6 +56,7 @@ compartidas, que es lo que hace válida esta afirmación.
 | T11 | Empaquetado: `install.sh`, AppImage, binario musl, `SHA256SUMS`, attestation, workflow de release | S3, S5, S6, S7 | inline | pendiente |
 | T12 | Actualizar `AGENTS.md`/`ARCHITECTURE.md` para la variante Rust | S1 | inline | pendiente |
 | T13 | Vista previa en vivo en el panel admin: canal de solo lectura `/ws/admin` (snapshot, actualizaciones por cambio, `gone`, coalescencia de ejes a 30 Hz) y las cuatro direcciones del D-pad que el mando virtual no declaraba | S1 | inline | pendiente |
+| T14 | Panel de administración con los dispositivos como protagonistas: el estado en línea en la cabecera, la conexión tras un botón `+` con modal y el creador de layouts dentro de cada tarjeta | S1 | inline | pendiente |
 
 ## Log
 
@@ -2428,3 +2429,92 @@ convenciones que nadie traducía.
   WebSocket), con `fmt` y `clippy --workspace --all-targets -D warnings` limpios.
   Los dos tests nuevos sobre los 250 de L37 son el unitario de la convención y el de
   kernel. `web/` no se ha tocado.
+
+**L39 (T14: el panel de administración pone los dispositivos en el centro, 2026-12-06):**
+la petición fue de estructura, no de aplicación nueva: «los dispositivos conectados
+sean los protagonistas, con el mando mucho más grande», «el estado del servidor
+tiene que mostrar solo si está en línea en la esquina superior derecha», «conectar
+un dispositivo tiene que estar oculto tras un botón + modal» y «crear layout tiene
+que ir junto con el dispositivo». Se conserva cada conducta que ya funcionaba: el
+canal `/ws/admin`, el parcheo por dispositivo y el refresco del catálogo.
+
+- **Estructura resultante de `/admin`.** Una cabecera con el nombre del producto a
+  la izquierda y, a la derecha, solo dos cosas: la píldora de estado y un `+`. Un
+  `<main>` con una rejilla de tarjetas de dispositivo — una columna en pantalla
+  estrecha, dos desde `xl` — y el estado vacío debajo. El contenedor pasó de
+  `max-w-5xl` a `max-w-7xl` justo para que dos tarjetas quepan con el mando grande.
+  Desaparecen del flujo la tarjeta «Estado del servidor» (IP, puerto, ViGEmBus,
+  mandos activos) y la tarjeta «Conectar un dispositivo». También se va el pie que
+  anunciaba una consulta cada diez segundos, porque ya no existe.
+- **La píldora solo sabe una cosa.** `setServerState(online)` escribe «En línea» o
+  «Sin conexión» y pinta el punto con `bg-success`/`bg-danger`. El dato sale del
+  canal de administración: `open` del WebSocket significa en línea, `close`
+  significa sin conexión, y el reintento de dos segundos que ya existía vuelve a
+  ponerla en verde. No hay ninguna otra fuente: si el servidor responde pero el
+  socket no, la píldora dice la verdad de este panel. `status-server` sigue siendo
+  el id del texto; `status-chip` y `status-dot` son nuevos.
+- **El modal.** `<dialog id="connect-dialog">` nativo, con `showModal()`, que trae
+  gratis la trampa de foco y el cierre con Escape. El contenido se pide **al abrir**:
+  `refreshConnectInfo()` limpia la QR y la lista, consulta `/api/status` y pinta
+  dirección recomendada y, si hay Avahi, la alternativa mDNS; si la consulta falla,
+  el hueco dice «No se pudo consultar el servidor.» en vez de quedarse con el texto
+  anterior. El foco se pone explícitamente en el botón de cerrar después de
+  `showModal()`, para no depender de cuál sea el primer elemento enfocables. El
+  fondo cierra porque un clic en el `::backdrop` llega al propio elemento `<dialog>`
+  y se distingue con `event.target === dialog`; el botón × llama a `dialog.close()`.
+  Con esto `/api/status` queda con un único lector y el `setInterval` de diez
+  segundos desaparece.
+- **Crear layout viaja con el dispositivo.** El botón `+ Crear layout` sale de la
+  cabecera y entra en la fila de controles de cada tarjeta, junto al selector. El
+  destino es el mismo `window.openBuilder()` de siempre. `openBuilder(existing)`
+  acepta `{id, name, areas}` y copia `areas`; `/api/layouts` solo lista
+  `{id, name}`, así que la tarjeta pide el cuerpo a `/api/layouts/{id}` — la misma
+  ruta que carga el móvil — y se lo pasa, de modo que el layout nuevo arranca desde
+  el que ese mando está usando. Si el `fetch` falla o el dispositivo no tiene
+  layout, se abre vacío: el editor nunca deja de abrirse. El guardado sigue
+  llamando a `window._refreshLayouts`, que repuebla el selector de **todas** las
+  tarjetas.
+- **Tamaño del mando.** `<mando-preview class="w-full max-w-[560px] mx-auto">`
+  dentro de una tarjeta `flex-col items-center`: unos 560 px de ancho en pantalla
+  ancha, centrado, con el nombre del dispositivo encima en `text-lg font-semibold`.
+  Los controles (sonido, vibración, selector, crear layout) quedan en una fila
+  compacta debajo del dibujo. El componente no cambia: sigue pintando trazos claros
+  y no lleva tarjeta propia.
+- **Ids que el JavaScript consulta, conservados:** `clients-list`, `clients-empty`,
+  `qr-code`, `url-list`, `status-server`. Renombrados en los dos sitios: la lista de
+  dispositivos sigue siendo `clients-list` (ahora una rejilla), el estado vacío
+  invita a pulsar `+` («Ningún dispositivo conectado. Pulsa + para conectar uno.»)
+  y el contador de mandos ya no se escribe en ninguna parte porque la cabecera dejó
+  de mostrarlo. El snapshot repinta todos los mandos, `pad` repinta solo el suyo y
+  `gone` retira la tarjeta, igual que antes.
+- **CSS y caché.** `./web/build-css.sh` regenerado; `web/styles.css` es el mismo
+  artefacto con las utilidades nuevas (`bg-success`, `bg-danger`, `bg-muted`,
+  `xl:grid-cols-2`, `max-w-[560px]`, `w-[min(92vw,30rem)]`) y con el modal centrado
+  por `.connect-dialog { margin: auto }` más `::backdrop`, que el reset del tema
+  dejaba sin centrar al poner todos los márgenes a cero. `CACHE_NAME` sube a
+  `mando-v7`, porque los estáticos se sirven caché primero.
+- **Test nuevo.** `crates/mando-server/tests/assets.rs`,
+  `admin_serves_the_device_first_panel`: exige el control `+` con su `aria-label`, el
+  `<dialog id="connect-dialog">` con su botón de cerrar, la píldora con punto y
+  palabra, los cuatro ids que el script consulta, la **ausencia** de `status-ip`,
+  `status-port`, `status-vigem` y `status-controllers`, y la ausencia de
+  `setInterval`. Entorno rojo observado: con `web/admin.html` en la versión anterior
+  el test falla en la primera aserción («the header must carry the + control that
+  opens the connect modal») y, si se le dejara seguir, volvería a fallar en la lista
+  de campos prohibidos, que es donde vivía el estado detallado. Las dos aserciones
+  que ya cubrían `/admin` (`admin_serves_the_admin_panel` y la del `styles.css`
+  compilado) quedan intactas.
+- **Verificación.** `cargo run -p xtask -- ci` verde con **253 tests** (25
+  `mando-app`, 5 de AppImage, 11 de instalador, 1 de sonda real, 24 `mando-core`,
+  24 `mando-input`, 9 de integración de `mando-input`, 83 unitarios de
+  `mando-server`, 8 de admin, **11 de estáticos y QR** — diez más el nuevo —, 8 de
+  descubrimiento, 3 de `health`, 10 de layouts, 2 de mando, 3 de rumble, 6 de status,
+  1 de avisos, 19 de WebSocket), con `fmt --all --check` y `clippy --workspace
+  --all-targets -- -D warnings` limpios. El único aviso de la compilación es el
+  `unused field authors` del manifiesto del workspace, que ya estaba.
+- **Deuda que deja este slice.** El comentario de `/api/status` en
+  `crates/mando-server/src/lib.rs` sigue diciendo que el panel «shows the pad backend
+  and the number of active controllers». Ya no los muestra; el cuerpo de la respuesta
+  no cambia y ningún test lo afirma, pero la frase es falsa y `src/lib.rs` no estaba
+  en las superficies de este cambio. Nada de la API se ha tocado: `/api/status`
+  mantiene todos sus campos.

@@ -70,6 +70,75 @@ async fn admin_serves_the_admin_panel() {
     assert!(reply.content_type_starts_with("text/html"));
 }
 
+/// Red in the tree this test was written against, where `/admin` was a grid of
+/// four cards: a status card listing the IP, the port, the pad backend and the
+/// pad count, a separate card to connect a device, and no modal at all. It is red
+/// there on the first assertion — there is no `<dialog>` — and it is red again on
+/// the list of fields the header is no longer allowed to show, because the status
+/// card carried them. Green only when the panel is device-first: one `+` control
+/// that opens the connect modal, and a chip that says nothing but whether the
+/// server answers.
+#[tokio::test]
+async fn admin_serves_the_device_first_panel() {
+    let reply = get("/admin").await;
+
+    assert_eq!(reply.status, StatusCode::OK);
+    let body = reply.text();
+
+    // The `+` control and the modal it opens.
+    assert!(
+        body.contains("id=\"connect-button\"")
+            && body.contains("aria-label=\"Conectar un dispositivo\""),
+        "the header must carry the + control that opens the connect modal"
+    );
+    assert!(
+        body.contains("<dialog id=\"connect-dialog\"") && body.contains("id=\"connect-close\""),
+        "connecting a device must live behind a native modal with its own close button"
+    );
+
+    // The chip: a dot and one word, with nothing else in it.
+    let chip_start = body
+        .find("id=\"status-chip\"")
+        .expect("the header must carry the status chip");
+    let chip = &body[chip_start..chip_start + 400.min(body.len() - chip_start)];
+    assert!(
+        chip.contains("id=\"status-dot\""),
+        "the chip must draw a dot"
+    );
+    assert!(
+        chip.contains("id=\"status-server\""),
+        "the chip must carry the online/offline word"
+    );
+    for forbidden in [
+        "status-ip",
+        "status-port",
+        "status-vigem",
+        "status-controllers",
+    ] {
+        assert!(
+            !body.contains(forbidden),
+            "the header must never show the address, the port, the pad backend or the pad count: {forbidden} is still there"
+        );
+    }
+
+    // The ids the script queries must survive the restructure.
+    for id in [
+        "id=\"clients-list\"",
+        "id=\"clients-empty\"",
+        "id=\"qr-code\"",
+        "id=\"url-list\"",
+    ] {
+        assert!(body.contains(id), "the panel needs {id}");
+    }
+
+    // The QR and the URLs are fetched when the modal opens, so no timer stands in
+    // for them any more.
+    assert!(
+        !body.contains("setInterval"),
+        "the ten-second status poll must be gone: the push channel reports the state"
+    );
+}
+
 #[tokio::test]
 async fn stylesheet_is_served_as_css() {
     let reply = get("/styles.css").await;

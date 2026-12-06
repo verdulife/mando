@@ -73,4 +73,15 @@
   mando-pad {
     opacity: 0.9;
   }
+
+  /* The connect flow is a native modal `<dialog>`. The reset above zeroes every
+     margin, and a modal dialog is centred by the margin the user agent sheet
+     gives it, so it comes back here. */
+  .connect-dialog {
+    @apply m-auto;
+  }
+
+  .connect-dialog::backdrop {
+    background: rgb(0 0 0 / 0.7);
+  }
 }
