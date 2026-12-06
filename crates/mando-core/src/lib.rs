@@ -6,7 +6,10 @@
 pub mod pad;
 pub mod protocol;
 
-pub use pad::{PadAxis, PadButton, PadInput, axis_input, button_input};
+pub use pad::{
+    DPAD_HORIZONTAL, DPAD_VERTICAL, DpadEdges, PadAxis, PadButton, PadInput, axis_input,
+    button_input, dpad_edges, is_dpad_axis,
+};
 pub use protocol::{
     ClientMessage, PROTOCOL_VERSION, ProtocolError, ServerMessage, parse_client_message,
 };

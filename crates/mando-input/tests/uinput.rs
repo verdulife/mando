@@ -172,6 +172,120 @@ fn wait_for_axis(device: &Device, axis: AbsoluteAxisCode, value: i32) -> bool {
     }
 }
 
+/// Red environment: a machine without a writable `/dev/uinput` (see
+/// [`require_uinput`]). Red also when the pad does not declare `BTN_DPAD_*` —
+/// `supported_keys` does not contain it — or when `button_code` sends a D-pad
+/// direction to another key, which is what happened before the fix: the four
+/// directions were accepted by the browser and silently dropped, so a user
+/// pressing the D-pad got no input at all.
+#[test]
+fn every_dpad_direction_reaches_the_kernel_as_its_own_btndpad_key() {
+    let _guard = exclusive();
+    require_uinput();
+
+    let mut pad = UinputPad::open().expect("a pad");
+    let directory = wait_for_identity();
+    let device = open_event_node(&directory);
+
+    let declared = device
+        .supported_keys()
+        .expect("the pad declares the keys it can report");
+    for (button, key) in [
+        (PadButton::Up, KeyCode::BTN_DPAD_UP),
+        (PadButton::Down, KeyCode::BTN_DPAD_DOWN),
+        (PadButton::Left, KeyCode::BTN_DPAD_LEFT),
+        (PadButton::Right, KeyCode::BTN_DPAD_RIGHT),
+    ] {
+        assert!(
+            declared.contains(key),
+            "{key:?} must be declared, the kernel refuses a key it was not told about"
+        );
+        pad.set_button(button, true).expect("the press is sent");
+        assert!(
+            wait_for_key_state(&device, key, true),
+            "{button:?} must arrive as {key:?} in the kernel"
+        );
+        pad.set_button(button, false).expect("the release is sent");
+        assert!(
+            wait_for_key_state(&device, key, false),
+            "releasing {button:?} must release {key:?}"
+        );
+    }
+
+    drop(pad);
+    wait_until_gone(&directory);
+}
+
+/// Red environment: a machine without a writable `/dev/uinput` (see
+/// [`require_uinput`]). Red also when the two D-pad axes resolve to the wrong pair
+/// or the wrong state: a reading of `-1.0` that presses down without releasing up
+/// leaves both directions held, and a neutral reading that only releases one of
+/// them leaves the other stuck after the user lets go.
+#[test]
+fn the_edges_a_dpad_axis_resolves_to_reach_the_kernel() {
+    // What the session does with one absolute D-pad reading: every edge of the
+    // pair goes to the device, in order, in the same report.
+    fn apply(pad: &mut UinputPad, name: &str, value: f32) {
+        for (button, pressed) in mando_core::dpad_edges(name, value).expect("a D-pad axis") {
+            pad.set_button(button, pressed).expect("the edge is sent");
+        }
+    }
+
+    let _guard = exclusive();
+    require_uinput();
+
+    let mut pad = UinputPad::open().expect("a pad");
+    let directory = wait_for_identity();
+    let device = open_event_node(&directory);
+
+    apply(&mut pad, "dpadVert", 1.0);
+    assert!(
+        wait_for_key_state(&device, KeyCode::BTN_DPAD_UP, true),
+        "up must reach the kernel"
+    );
+    assert!(
+        wait_for_key_state(&device, KeyCode::BTN_DPAD_DOWN, false),
+        "and down must not be held at the same time"
+    );
+
+    apply(&mut pad, "dpadVert", -1.0);
+    assert!(
+        wait_for_key_state(&device, KeyCode::BTN_DPAD_DOWN, true),
+        "the opposite reading presses down"
+    );
+    assert!(
+        wait_for_key_state(&device, KeyCode::BTN_DPAD_UP, false),
+        "and releases up in the same reading"
+    );
+
+    apply(&mut pad, "dpadHorz", -1.0);
+    assert!(
+        wait_for_key_state(&device, KeyCode::BTN_DPAD_LEFT, true),
+        "left must reach the kernel"
+    );
+    assert!(
+        wait_for_key_state(&device, KeyCode::BTN_DPAD_RIGHT, false),
+        "and right must not be held at the same time"
+    );
+
+    apply(&mut pad, "dpadVert", 0.0);
+    apply(&mut pad, "dpadHorz", 0.0);
+    for key in [
+        KeyCode::BTN_DPAD_UP,
+        KeyCode::BTN_DPAD_DOWN,
+        KeyCode::BTN_DPAD_LEFT,
+        KeyCode::BTN_DPAD_RIGHT,
+    ] {
+        assert!(
+            wait_for_key_state(&device, key, false),
+            "a neutral reading must release {key:?}"
+        );
+    }
+
+    drop(pad);
+    wait_until_gone(&directory);
+}
+
 /// Red when the identity drifts from ADR 0002: SDL's built-in mapping is keyed
 /// on this exact name, vendor and product, so a real steam session would show
 /// `unknown device` instead of an Xbox 360 pad.

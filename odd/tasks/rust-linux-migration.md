@@ -55,6 +55,7 @@ compartidas, que es lo que hace válida esta afirmación.
 | T10 | Layouts y persistencia por dispositivo (arregla el bug de layout global) | S1 | inline | pendiente |
 | T11 | Empaquetado: `install.sh`, AppImage, binario musl, `SHA256SUMS`, attestation, workflow de release | S3, S5, S6, S7 | inline | pendiente |
 | T12 | Actualizar `AGENTS.md`/`ARCHITECTURE.md` para la variante Rust | S1 | inline | pendiente |
+| T13 | Vista previa en vivo en el panel admin: canal de solo lectura `/ws/admin` (snapshot, actualizaciones por cambio, `gone`, coalescencia de ejes a 30 Hz) y las cuatro direcciones del D-pad que el mando virtual no declaraba | S1 | inline | pendiente |
 
 ## Log
 
@@ -2000,3 +2001,223 @@ no se ha revertido nada.
 - **Verificación:** `cargo run -p xtask -- ci` verde con **231 tests**, `fmt` y
 `clippy --workspace --all-targets -D warnings` limpios, después de reescribir
 `AGENTS.md`. Sin cambios de código.
+
+**L34 (T13: vista previa en vivo del panel y el D-pad que el mando virtual no tenía, 2026-12-06):**
+la primera rebanada del frontend que no es paridad con la app Bun: el panel deja de
+preguntar y pasa a escuchar, y por el camino se cierra un defecto real que dejaba
+un D-pad entero sin efecto.
+
+- **El defecto del D-pad.** `web/components/mando-pad.js` despacha `UP`, `DOWN`,
+  `LEFT` y `RIGHT` en modo `dpad`, y `mando_core::pad::button_input` no los conocía:
+  la pulsación se apuntaba en la sesión y no llegaba nunca al mando, así que el
+  panel la contaba y el juego no la veía. El dispositivo tampoco declaraba
+  `BTN_DPAD_*`, o sea que ni siquiera se podía arreglar en el backend. Cerrado en
+  los dos lados del cruce: `PadButton` gana `Up`, `Down`, `Left` y `Right` (nombres
+  x360 `UP`/`DOWN`/`LEFT`/`RIGHT`) y `button_input` los mapea; `mando-input`
+  declara `BTN_DPAD_UP`/`DOWN`/`LEFT`/`RIGHT` (`KEY_CODES` pasa de 12 a 16,
+  `ALL_BUTTONS` de 10 a 14, y `button_code` tiene sus cuatro brazos). Los alias
+  `BA`/`BB`/`BX`/`BY` y todo el mapeo anterior quedan intactos.
+- **Evidencia de kernel del D-pad.** `crates/mando-input/tests/uinput.rs` crea el
+  mando real, abre su nodo `event`, comprueba que `supported_keys` contiene las
+  cuatro teclas `BTN_DPAD_*` y que cada dirección llega como su propia tecla y se
+  libera (`every_dpad_direction_reaches_the_kernel_as_its_own_btndpad_key`).
+  Entorno rojo declarado en el propio test: máquina sin `/dev/uinput` escribible
+  (falla con el arreglo exacto), y —con lo demás hecho— mandar una dirección a otra
+  tecla o no declarar la tecla: el kernel no reporta lo que se le pidió, así que la
+  espera de `wait_for_key_state` se agota. El rojo observado al escribir el test fue
+  de tipo: `error[E0599]: no variant ... named 'Up'` para las cuatro variantes.
+- **Hallazgo fuera de alcance, registrado:** en modo `dpad` el componente despacha
+  además eventos `axis` con los nombres `dpadVert`/`dpadHorz`, que `axis_input`
+  tampoco conoce. Esta tarea mapea solo los cuatro códigos de botón que pedía la
+  spec; la vía del eje sigue sin traducir y pertenece a un slice posterior (el
+  frontend copiado no se toca aquí).
+- **El canal del panel: `GET /ws/admin`, de solo lectura.** Tres formas exactas,
+  serializadas desde `crates/mando-server/src/admin.rs`:
+
+  ```json
+  {"type":"pads","pads":[{"playerId":1,"label":"iPhone","buttons":["BA","LB"],"axes":{"leftX":0.42,"leftY":0.0,"rightX":0.0,"rightY":0.0,"leftTrigger":0.0,"rightTrigger":0.0},"soundEnabled":true,"vibrationEnabled":true,"layout":"default"}]}
+  {"type":"pad","playerId":1,"label":"iPhone","buttons":["BA"],"axes":{"leftX":0.42,"leftY":0.0,"rightX":0.0,"rightY":0.0,"leftTrigger":0.0,"rightTrigger":0.0},"soundEnabled":true,"vibrationEnabled":true,"layout":"default"}
+  {"type":"gone","playerId":1}
+  ```
+
+  El snapshot es el primer mensaje y solo ese lleva el envoltorio; `pad` es el
+  mismo objeto sin envoltorio, no el objeto abreviado del enunciado, porque así el
+  `label` puede aparecer cuando llega `device_info` y un cambio de ajustes puede
+  volver al panel sin que tenga que preguntar. `label` sale de `device_info`
+  (`platform`, o `iOS` si el navegador solo dijo eso) y, mientras el móvil no se
+  presente, de `Mando N`.
+- **De dónde sale el dato.** `Session::view()` lo construye desde lo que la sesión
+  ya guarda —`buttons` y `axes`—, nunca desde el cable, y `AxesView::from_names`
+  reutiliza `mando_core::axis_input`, así que el filtro de nombres desconocidos y
+  el recorte al dominio son exactamente los del mando.
+- **Solo lectura, de verdad.** Ningún frame del panel se aplica: `serve` los
+  descarta y el socket no se cierra por uno. `a_frame_from_the_admin_socket_changes_nothing`
+  manda `button_down`, `axis`, `device_info` y «not json» por el socket del panel y
+  comprueba que `/api/clients` sigue con un único cliente, `buttonsCount` 0,
+  `axesCount` 0 y `layout` por defecto, y que después una pulsación real del móvil
+  llega a ese mismo suscriptor (o sea, el socket sigue vivo).
+- **Coalescencia y camino de entrada.** Un `broadcast` de 256 eventos: publicar es
+  una escritura en un anillo fijo, nunca una espera, y se hace siempre *después* de
+  soltar el candado del estado, así que el móvil no paga por un panel. Cada
+  suscriptor recibe todos los eventos y decide cuándo escribe: un botón, un ajuste
+  o la llegada de un mando se envían en el acto; el movimiento de eje se marca
+  sucio y se envía como mucho cada 34 ms (por debajo de 30 Hz, no justo en el
+  límite), comparando contra lo último enviado a ese panel, así que un stick quieto
+  no genera tráfico y una pulsación mantenida tampoco. Medido: **300 eventos de eje
+  seguidos → 3 mensajes de panel en una ventana de 304 ms**, y uno de esos tres es
+  la aparición del mando, o sea dos actualizaciones de eje para 301 eventos. Un
+  suscriptor que se atrasa más que el anillo no pierde el hilo: se le resincroniza
+  con las mismas tres formas (`gone` para las tarjetas que ya no existen y `pad`
+  para lo que cambió), sin inventar un cuarto mensaje.
+- **Los seis tests del canal, sobre sockets reales** (`crates/mando-server/tests/admin.rs`):
+  el snapshot en la conexión con un mando por cada conectado y su `label`;
+  la pulsación que produce un `pad` nombrando `BA` y su liberación; `gone` al
+  desconectar; la ráfaga de ejes con techo calculado desde el tiempo medido
+  (`seen <= 30·s + 2` y `seen·5 < 300`) y el último valor conservado; el frame del
+  panel que no cambia nada; y la pulsación de 40 ms que llega con sus dos bordes.
+  Entornos rojos, en el comentario de cada uno: `/ws/admin` inexistente (404 en la
+  conexión, que es el rojo observado al escribir los seis: 0 de 6), un snapshot que
+  no es el primer mensaje o que omite mandos, una pulsación visible solo al
+  siguiente sondeo, una tarjeta que sobrevive a su mando, un panel que aplica lo
+  que recibe o que se cierra al recibirlo, y un canal que funde los dos bordes de
+  una pulsación corta en un solo envío (el sondeo de dos segundos que esto
+  sustituye es el caso extremo de ese error).
+- **Vista previa: `web/components/mando-preview.js` + `web/admin.html`.** El
+  componente pide `/preview/gamepad.svg`, lo inyecta en su **shadow root** y pinta
+  por id: `BA→BBottom`, `BB→BRight`, `BX→BLeft`, `BY→BTop`, `LB→L1`, `RB→R1`,
+  `LT→L2`, `RT→R2`, `SE→LMeta`, `ST→RMeta`, las cuatro direcciones a
+  `DUp`/`DRight`/`DDown`/`DLeft` y `L3`/`R3` a `LStickOutline`/`RStickOutline`. Los
+  ids y las máscaras `url(#…)` del dibujo quedan en el ámbito de cada shadow root,
+  así que dos mandos en pantalla no se pisan: cada instancia tiene sus propios
+  `BTop` y `path-8-inside-1`, y por eso el SVG no hay que tocarlo. Los sticks
+  trasladan `LeftStick`+`LStickDot` y `RightStick`+`RStickDot` hasta 18 unidades de
+  usuario (con el signo de `leftY` invertido: el navegador lo manda positivo hacia
+  arriba y el eje y del dibujo crece hacia abajo), los gatillos muestran la presión
+  como relleno proporcional, y no hay ni un número, ni una fecha, ni un texto de
+  encendido/apagado: solo el dibujo. El SVG va sobre una tarjeta clara dentro del
+  propio shadow (`#f8fafc`), porque el dibujo tiene trazo oscuro. El archivo
+  `web/preview/gamepad.svg` no se ha modificado.
+- **El panel deja de preguntar por los clientes.** `setInterval(refresh, 2000)`
+  sigue consultando `/api/status` para las cinco filas del servidor y el QR, pero
+  la lista de dispositivos se dibuja solo con lo que llega por `/ws/admin`: una
+  tarjeta por mando, con su `label`, su vista previa y los tres controles de
+  siempre (sonido, vibración y layout, que siguen escribiendo en
+  `/api/clients/:id/settings`), repintadas sin reconstruir el DOM para que un stick
+  a 30 Hz no destruya el control que el usuario está tocando. Una desconexión deja
+  «Sin conexión con el servidor. Reintentando...» y reintenta cada 2 s.
+  `/api/clients` queda como estaba, para compatibilidad y para los tests que ya lo
+  usan.
+- **Consecuencia aceptada:** el mensaje del canal no lleva `isIOS` (la forma la fija
+  la spec), así que el panel ya no desactiva la casilla de vibración en iOS como
+  hacía al leer `/api/clients`. Se registra aquí en vez de ampliar la forma por
+  detrás.
+- **Hoja de estilos.** `web/styles.css` está regenerado con `./web/build-css.sh`
+  después de tocar clases en `web/admin.html` y de añadir el componente; el motor
+  resolvió desde `.css-engine/` en 4.3.5. Digest final: `e0d5c2a5a97f6278261f5b3c6672b24f48a8ee057d6d9abccdb268bc69deb946`.
+- **Comprobación diferencial del camino del móvil.** El cambio toca código
+  compartido (`handle_client_text` se parte en `apply_client_message` + publicación),
+  así que se comparó el mismo guion contra el árbol base y contra el nuevo, en dos
+  servidores a la vez: `hello`, pulsación y liberación de `BA`, eje `leftX`, D-pad
+  `UP`, `device_info`, un mensaje desconocido y un frame que no es JSON, más
+  `/api/clients` y `/api/status`. Salida idéntica salvo el puerto efímero del
+  cliente en `remoteAddress`, que cambia en cada conexión. Los 19 tests de
+  `tests/websocket.rs` escritos antes de este slice pasan sin tocarlos.
+- **Verificación.** `cargo run -p xtask -- ci` verde con **240 tests** (25
+  `mando-app`, 5 de AppImage, 11 de instalador, 1 de sonda real, 21 `mando-core`,
+  23 `mando-input`, 7 de integración de `mando-input`, 80 unitarios de
+  `mando-server`, 6 de admin, 9 de estáticos y QR, 8 de descubrimiento, 3 de
+  `health`, 10 de layouts, 2 de mando, 3 de rumble, 6 de status, 1 de avisos, 19 de
+  WebSocket), con `fmt` y `clippy --workspace --all-targets -D warnings` limpios.
+  Los nueve tests nuevos sobre los 231 de L33 son: uno de mapeo puro del D-pad, el
+  de kernel del D-pad, los seis de `/ws/admin` y el de estáticos que sirve la
+  imagen y el componente de la vista previa.
+
+**L35 (T13.1: el D-pad que llega como dos ejes, 2026-12-06):** cerrado el hueco que
+L34 dejó declarado. L34 mapeó los códigos `UP`/`DOWN`/`LEFT`/`RIGHT` y declaró
+`BTN_DPAD_*`, pero el componente que se envía no manda ninguno de esos códigos: en
+modo `dpad` despacha `axis` con `dpadVert`/`dpadHorz` y un valor absoluto. El
+preview enseñaba un D-pad que no se movía porque el servidor no traducía esa vía;
+ahora la traduce.
+
+- **El mapeo, en `mando_core::pad`.** `dpad_edges(name, value)` devuelve los dos
+  bordes que implica una lectura absoluta, porque un solo evento puede soltar una
+  dirección y pulsar la contraria:
+
+  | lectura | bordes |
+  |---|---|
+  | `dpadVert: 1` | pulsa `UP`, suelta `DOWN` |
+  | `dpadVert: -1` | pulsa `DOWN`, suelta `UP` |
+  | `dpadVert: 0` | suelta `UP` y `DOWN` |
+  | `dpadHorz: 1` | pulsa `RIGHT`, suelta `LEFT` |
+  | `dpadHorz: -1` | pulsa `LEFT`, suelta `RIGHT` |
+  | `dpadHorz: 0` | suelta `RIGHT` y `LEFT` |
+
+  Decide el **signo**, no la igualdad: un móvil a tope de recorrido manda `0.9999`,
+  y eso pulsa. Una lectura que no es un número finito es neutra, nunca una
+  dirección. Cualquier otro nombre devuelve `None`, así que el camino de los ejes
+  analógicos queda exactamente como estaba. `is_dpad_axis(name)` nombra la misma
+  lista para quien solo necesita distinguir una lectura de D-pad de un movimiento
+  analógico, y `DPAD_VERTICAL`/`DPAD_HORIZONTAL` guardan las dos cadenas una sola
+  vez.
+- **Dónde se enrutan los bordes.** `Session::set_axis` los manda por
+  `press_button`, que es el mismo camino que un botón: la dirección entra en
+  `buttons` (de ahí la lee el panel, y por eso el preview enciende
+  `DUp`/`DDown`/`DLeft`/`DRight`) y el evento de liberación sale hacia el mando.
+  Usa `as_x360_name()` para recuperar el código de layout, que para las cuatro
+  direcciones es el mismo que usa el navegador. Consecuencia buscada: `release_all`
+  ya sabe soltarlas al desconectar, porque están en `buttons`, y no hace falta una
+  segunda lista de direcciones retenidas. Efecto secundario aceptado: una lectura
+  de D-pad ya no se guarda en el mapa `axes`, así que en `/api/clients` sube
+  `buttonsCount` y no `axesCount`; es lo que de verdad ocurre en el mando.
+- **Una lectura de D-pad no es movimiento.** `PadEvent::for_message` clasifica el
+  mensaje: `dpadVert`/`dpadHorz` son cambio discreto y se envían en el acto, no en
+  la ventana de 34 ms. Si se coalescieran como un eje, una pulsación más corta que
+  la ventana se fundiría en la nada — el mismo defecto que L34 cerró para los
+  botones, reabierto por la puerta del eje. Entorno rojo de su test unitario:
+  clasificar `dpadVert`/`dpadHorz` como `Axes`.
+- **Evidencia de kernel.** `crates/mando-input/tests/uinput.rs`,
+  `the_edges_a_dpad_axis_resolves_to_reach_the_kernel`: abre un mando real, aplica
+  los bordes que devuelve `dpad_edges` y comprueba en el nodo `event` que `1.0`
+  deja `BTN_DPAD_UP` pulsado y `BTN_DPAD_DOWN` libre, que `-1.0` pulsa abajo y
+  suelta arriba en la misma lectura, que `dpadHorz: -1` pulsa izquierda sin
+  derecha, y que un `0` deja las cuatro libres. Entorno rojo: máquina sin
+  `/dev/uinput` escribible (falla con el arreglo exacto) y, con el dispositivo
+  delante, un par de bordes equivocado — pulsar abajo sin soltar arriba deja las
+  dos direcciones pulsadas a la vez y la espera de `BTN_DPAD_UP == false` se agota.
+- **Evidencia sobre socket real.**
+  `a_dpad_axis_from_a_phone_reaches_both_the_panel_and_the_pad` (en
+  `crates/mando-server/tests/admin.rs`) conecta un móvil y un panel: el móvil manda
+  `{"type":"axis","axis":"dpadVert","value":1}`, `-1` y `0`, y el panel recibe
+  `buttons: ["UP"]`, luego `["DOWN"]` y luego `[]`; además, una pulsación de 10 ms
+  (más corta que la ventana de coalescencia) llega con sus dos bordes. El mismo
+  test comprueba el backend del servidor, que ahora es un `PadFactory` que graba:
+  recibe `Up:true, Down:false, Down:true, Up:false, Up:false, Down:false,
+  Up:true, Down:false, Up:false, Down:false`, en ese orden. Entorno rojo:
+  `set_axis` guardando `dpadVert` como eje desconocido (el rojo observado: la espera
+  de `UP` se agota a los 5 s y no llega ningún `pad`), o unos bordes que llegan al
+  panel pero no al mando (la lista del grabador no coincide).
+- **Los otros tests nuevos y sus entornos rojos.** En `mando_core`:
+  `dpad_axes_become_the_two_edges_they_imply` (rojo sin el mapeo: las seis filas de
+  la tabla), `a_dpad_reading_is_resolved_by_its_sign` (rojo si se compara contra
+  `1.0`/`-1.0` exactos: `0.9999` dejaría de pulsar) y `no_other_axis_name_is_a_dpad`
+  (rojo si la rama se lleva por delante `leftX` y compañía). En `mando-server`:
+  `a_dpad_axis_becomes_the_direction_it_points_at` (rojo si `set_axis` no enruta por
+  el camino de botón: `buttons` vacío y el mando sin recibir nada) y
+  `a_direction_held_by_a_dpad_axis_is_released_on_disconnect` (rojo si los bordes no
+  pasan por `buttons`: `release_all` no tiene nada que soltar y la dirección se
+  queda pulsada tras la desconexión). En `admin.rs`:
+  `a_dpad_reading_is_a_discrete_change_and_a_stick_is_motion` (rojo si una lectura
+  de D-pad se clasifica como `Axes`).
+- **Matiz de diseño:** una lectura neutra emite las dos liberaciones siempre, esté
+  la dirección retenida o no. Es una escritura redundante en el kernel a cambio de
+  que el estado del dispositivo no pueda quedarse desincronizado del navegador.
+- **Verificación.** `cargo run -p xtask -- ci` verde con **248 tests** (25
+  `mando-app`, 5 de AppImage, 11 de instalador, 1 de sonda real, 24 `mando-core`,
+  23 `mando-input`, 8 de integración de `mando-input`, 83 unitarios de
+  `mando-server`, 7 de admin, 9 de estáticos y QR, 8 de descubrimiento, 3 de
+  `health`, 10 de layouts, 2 de mando, 3 de rumble, 6 de status, 1 de avisos, 19 de
+  WebSocket), con `fmt` y `clippy --workspace --all-targets -D warnings` limpios.
+  Los ocho tests nuevos sobre los 240 de L34 son: tres en `mando-core`, dos en
+  `mando-server` (sesión), uno en `mando-server/src/admin.rs`, el de kernel del
+  D-pad y el del socket del panel. `web/` no se ha tocado: el preview ya se
+  iluminaba con `UP`/`DOWN`/`LEFT`/`RIGHT`, y ahora esos códigos llegan.

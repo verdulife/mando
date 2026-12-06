@@ -167,3 +167,35 @@ async fn qr_encodes_the_requested_url() {
         "the requested URL must change the encoded code"
     );
 }
+
+/// Red when `web/preview/` or the preview component stops being embedded or
+/// served: the panel fetches these two exact paths to draw every pad, and a `404`
+/// leaves the cards blank. Red in the base tree, where `web/preview/` and
+/// `web/components/mando-preview.js` do not exist yet and both extensions are
+/// already allowed, so the only thing that changed is the files themselves.
+#[tokio::test]
+async fn the_panel_can_fetch_the_artwork_and_the_component_of_the_preview() {
+    let artwork = get("/preview/gamepad.svg").await;
+
+    assert_eq!(artwork.status, StatusCode::OK);
+    assert_eq!(artwork.content_type, "image/svg+xml");
+    let body = artwork.text();
+    assert!(
+        body.trim_start().starts_with("<svg"),
+        "the browser injects this inline, so it must start at the element"
+    );
+    assert!(
+        body.contains("id=\"BBottom\"") && body.contains("id=\"LeftStick\""),
+        "the preview paints the artwork by these ids"
+    );
+
+    let component = get("/components/mando-preview.js").await;
+    assert_eq!(component.status, StatusCode::OK);
+    assert!(component.content_type_starts_with("text/javascript"));
+    assert!(
+        component
+            .text()
+            .contains("customElements.define('mando-preview'"),
+        "the panel asks for the element this file defines"
+    );
+}

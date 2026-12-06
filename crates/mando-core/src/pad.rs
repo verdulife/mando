@@ -17,6 +17,10 @@ pub enum PadButton {
     Start,
     LeftThumb,
     RightThumb,
+    Up,
+    Down,
+    Left,
+    Right,
 }
 
 impl PadButton {
@@ -34,6 +38,12 @@ impl PadButton {
             Self::Start => "START",
             Self::LeftThumb => "LEFT_THUMB",
             Self::RightThumb => "RIGHT_THUMB",
+            // The D-pad is a hat on ViGEm and four `BTN_DPAD_*` keys on Linux;
+            // both call the direction by its name.
+            Self::Up => "UP",
+            Self::Down => "DOWN",
+            Self::Left => "LEFT",
+            Self::Right => "RIGHT",
         }
     }
 }
@@ -95,6 +105,12 @@ pub fn button_input(code: &str, pressed: bool) -> Option<PadInput> {
         "ST" => PadButton::Start,
         "L3" => PadButton::LeftThumb,
         "R3" => PadButton::RightThumb,
+        // The D-pad is four buttons, not a hat: `mando-pad` sends one code per
+        // direction in `dpad` mode, and each one owns its `BTN_DPAD_*` key.
+        "UP" => PadButton::Up,
+        "DOWN" => PadButton::Down,
+        "LEFT" => PadButton::Left,
+        "RIGHT" => PadButton::Right,
         // Triggers are buttons in the layout but analog axes on the pad.
         "LT" => {
             return Some(PadInput::Axis {
@@ -134,6 +150,56 @@ pub fn axis_input(name: &str, value: f32) -> Option<PadInput> {
         value.clamp(-1.0, 1.0)
     };
     Some(PadInput::Axis { axis, value })
+}
+
+/// Name the shipped `dpad` mode uses for the vertical half of the D-pad.
+pub const DPAD_VERTICAL: &str = "dpadVert";
+
+/// Name the shipped `dpad` mode uses for the horizontal half of the D-pad.
+pub const DPAD_HORIZONTAL: &str = "dpadHorz";
+
+/// The two button edges one D-pad axis reading implies.
+pub type DpadEdges = [(PadButton, bool); 2];
+
+/// Whether this axis name is one half of the D-pad.
+///
+/// A caller that only needs to tell a D-pad reading from an analog one — the
+/// server, to decide whether a change is discrete — asks here instead of matching
+/// the names a second time.
+#[must_use]
+pub fn is_dpad_axis(name: &str) -> bool {
+    name == DPAD_VERTICAL || name == DPAD_HORIZONTAL
+}
+
+/// Resolves a D-pad axis reading into the button edges it implies.
+///
+/// The shipped `dpad` mode sends two absolute axes — `dpadVert` and `dpadHorz` —
+/// rather than four buttons, so `1.0` is not "up pressed": it is "up pressed and
+/// down released". Both edges are returned because the release must reach the pad
+/// in the same report as the press; otherwise a direction would stay held while
+/// its opposite is.
+///
+/// The sign decides, not equality: a phone at full travel sends `0.9999`, and a
+/// reading that is not a finite number is neutral instead of a direction. Any
+/// other name is not a D-pad axis and returns [`None`], which leaves the analog
+/// axis path exactly as it was.
+#[must_use]
+pub fn dpad_edges(name: &str, value: f32) -> Option<DpadEdges> {
+    let (positive, negative) = if name == DPAD_VERTICAL {
+        (PadButton::Up, PadButton::Down)
+    } else if name == DPAD_HORIZONTAL {
+        (PadButton::Right, PadButton::Left)
+    } else {
+        return None;
+    };
+    Some(if value > 0.0 {
+        [(positive, true), (negative, false)]
+    } else if value < 0.0 {
+        [(negative, true), (positive, false)]
+    } else {
+        // Zero, and anything the pad could not read: nothing is held.
+        [(positive, false), (negative, false)]
+    })
 }
 
 #[cfg(test)]
@@ -202,6 +268,109 @@ mod tests {
                 value: 1.0
             })
         );
+    }
+
+    #[test]
+    fn dpad_codes_map_to_the_four_directions() {
+        // Red when the D-pad codes are not mapped at all: `mando-pad` sends
+        // `UP`/`DOWN`/`LEFT`/`RIGHT` in `dpad` mode, and an unmapped code is
+        // recorded in the session but never reaches the pad.
+        for (code, expected) in [
+            ("UP", PadButton::Up),
+            ("DOWN", PadButton::Down),
+            ("LEFT", PadButton::Left),
+            ("RIGHT", PadButton::Right),
+        ] {
+            assert_eq!(
+                button_input(code, true),
+                Some(PadInput::Button {
+                    button: expected,
+                    pressed: true
+                }),
+                "{code} must reach the pad as {expected:?}"
+            );
+            assert_eq!(
+                button_input(code, false),
+                Some(PadInput::Button {
+                    button: expected,
+                    pressed: false
+                }),
+                "releasing {code} must release {expected:?}"
+            );
+            assert_eq!(expected.as_x360_name(), code);
+        }
+    }
+
+    #[test]
+    fn dpad_axes_become_the_two_edges_they_imply() {
+        // Red when the two D-pad axes are unknown: the shipped `dpad` mode sends
+        // `dpadVert`/`dpadHorz`, so an unmapped name leaves the pad untouched and
+        // the preview showing nothing while the user presses the D-pad.
+        assert_eq!(
+            dpad_edges("dpadVert", 1.0),
+            Some([(PadButton::Up, true), (PadButton::Down, false)])
+        );
+        assert_eq!(
+            dpad_edges("dpadVert", -1.0),
+            Some([(PadButton::Down, true), (PadButton::Up, false)])
+        );
+        // One reading is absolute, so it can release a direction and press its
+        // opposite in the same event.
+        assert_eq!(
+            dpad_edges("dpadVert", 0.0),
+            Some([(PadButton::Up, false), (PadButton::Down, false)])
+        );
+        assert_eq!(
+            dpad_edges("dpadHorz", 1.0),
+            Some([(PadButton::Right, true), (PadButton::Left, false)])
+        );
+        assert_eq!(
+            dpad_edges("dpadHorz", -1.0),
+            Some([(PadButton::Left, true), (PadButton::Right, false)])
+        );
+        assert_eq!(
+            dpad_edges("dpadHorz", 0.0),
+            Some([(PadButton::Right, false), (PadButton::Left, false)])
+        );
+    }
+
+    #[test]
+    fn a_dpad_reading_is_resolved_by_its_sign() {
+        // Red when the function compares against exactly `1.0`/`-1.0`: a phone
+        // sends `0.9999`, and a direction that is almost full travel must still
+        // press its button instead of releasing both.
+        assert_eq!(
+            dpad_edges("dpadVert", 0.9999),
+            Some([(PadButton::Up, true), (PadButton::Down, false)])
+        );
+        assert_eq!(
+            dpad_edges("dpadHorz", -0.2),
+            Some([(PadButton::Left, true), (PadButton::Right, false)])
+        );
+        // A reading the pad could not measure is neutral, never a direction.
+        assert_eq!(
+            dpad_edges("dpadVert", f32::NAN),
+            Some([(PadButton::Up, false), (PadButton::Down, false)])
+        );
+    }
+
+    #[test]
+    fn no_other_axis_name_is_a_dpad() {
+        // Red when the D-pad branch claims names it does not own: the analog
+        // sticks must keep reaching `axis_input` and never a button.
+        for name in [
+            "leftX",
+            "leftY",
+            "rightX",
+            "rightY",
+            "leftTrigger",
+            "rightTrigger",
+            "tilt",
+            "",
+        ] {
+            assert_eq!(dpad_edges(name, 1.0), None, "{name} is not a D-pad axis");
+            assert_eq!(dpad_edges(name, 0.0), None, "{name} is not a D-pad axis");
+        }
     }
 
     #[test]

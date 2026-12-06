@@ -4,7 +4,8 @@
 //! backend should emit. It holds no sockets beyond an outbound channel, so all
 //! of it is unit-testable without a network.
 
-use mando_core::{ClientMessage, PadInput, ServerMessage, axis_input, button_input};
+use crate::admin::{AxesView, PadView};
+use mando_core::{ClientMessage, PadInput, ServerMessage, axis_input, button_input, dpad_edges};
 use mando_input::{NullFactory, NullPad, PadFactory, RumbleSink, VirtualPad};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -249,6 +250,22 @@ impl Session {
         // to the axis domain immediately, so narrowing to f32 loses no range.
         #[allow(clippy::cast_possible_truncation)]
         let value = value as f32;
+
+        // A D-pad direction arrives as an absolute axis, and each reading is a
+        // pair of edges. They take the button path on purpose: the direction lands
+        // in `buttons`, which is where the panel lights it from, and `release_all`
+        // then lets it go when the phone disconnects. Storing the reading as an
+        // axis instead would leave both without anything to see.
+        if let Some(edges) = dpad_edges(name, value) {
+            let mut events = Vec::with_capacity(edges.len());
+            for (button, pressed) in edges {
+                // For the four directions the pad's name is the layout code the
+                // browser uses (`UP`, `DOWN`, `LEFT`, `RIGHT`).
+                events.extend(self.press_button(Some(button.as_x360_name()), pressed));
+            }
+            return events;
+        }
+
         self.axes.insert(name.to_owned(), value);
         axis_input(name, value).map_or_else(Vec::new, |input| vec![input])
     }
@@ -282,6 +299,45 @@ impl Session {
             if let Err(error) = result {
                 tracing::warn!(player_id = self.player_id, %error, "no se pudo emitir al mando virtual");
             }
+        }
+    }
+
+    /// Short name the admin panel shows for this pad.
+    ///
+    /// A browser that introduced itself is named the way its user recognises it;
+    /// one that has said nothing is named by the player id, so two pads on the
+    /// same panel are never two identical rows.
+    #[must_use]
+    pub fn label(&self) -> String {
+        let platform = self
+            .device_info
+            .as_ref()
+            .map(|info| info.platform.trim())
+            .unwrap_or_default();
+        if !platform.is_empty() {
+            return platform.to_owned();
+        }
+        if self.device_info.as_ref().is_some_and(|info| info.is_ios) {
+            return "iOS".to_owned();
+        }
+        format!("Mando {}", self.player_id)
+    }
+
+    /// Everything `/ws/admin` reports about this pad.
+    ///
+    /// Built from the state the session already keeps, never from the wire: what
+    /// the panel shows is what the pad was told, which is the only reading that
+    /// cannot disagree with the controller in the kernel.
+    #[must_use]
+    pub fn view(&self) -> PadView {
+        PadView {
+            player_id: self.player_id,
+            label: self.label(),
+            buttons: self.buttons.iter().cloned().collect(),
+            axes: AxesView::from_names(&self.axes),
+            sound_enabled: self.sound_enabled,
+            vibration_enabled: self.vibration_enabled,
+            layout: self.layout.clone(),
         }
     }
 
@@ -443,6 +499,15 @@ impl SessionManager {
             .collect()
     }
 
+    /// Every client as the admin panel shows it, ordered by player id.
+    #[must_use]
+    pub fn views(&self) -> Vec<PadView> {
+        self.entries
+            .values()
+            .map(|entry| entry.session.view())
+            .collect()
+    }
+
     /// How many clients are connected.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -594,6 +659,22 @@ mod tests {
         manager
     }
 
+    /// One client whose pad records what it is asked to emit, in order.
+    fn manager_with_recorder() -> (SessionManager, SharedFactory) {
+        let factory = SharedFactory::default();
+        let mut manager = SessionManager::with_factory(Arc::new(factory.clone()));
+        let (outbound, _rx) = mpsc::unbounded_channel();
+        manager.assign("default", "127.0.0.1:1234".to_owned(), outbound);
+        (manager, factory)
+    }
+
+    /// Everything the single pad of `factory` was asked to emit.
+    fn emitted(factory: &SharedFactory) -> Vec<String> {
+        let pads = factory.pads.lock().unwrap();
+        assert_eq!(pads.len(), 1, "one client, one pad");
+        pads[0].events.lock().unwrap().clone()
+    }
+
     #[test]
     fn a_session_gets_the_pad_its_factory_creates() {
         // Red when `assign` builds a `NullPad` instead of asking the factory,
@@ -609,6 +690,62 @@ mod tests {
         let pads = factory.pads.lock().unwrap();
         assert_eq!(pads.len(), 1, "one client, one pad");
         assert_eq!(pads[0].events.lock().unwrap().as_slice(), ["A:true"]);
+    }
+
+    #[test]
+    fn a_dpad_axis_becomes_the_direction_it_points_at() {
+        // Red when `set_axis` keeps `dpadVert`/`dpadHorz` as unknown axes: the
+        // session's button set stays empty, so the preview lights nothing and the
+        // pad receives no direction — which is exactly what a phone in `dpad`
+        // mode sends.
+        let (mut manager, factory) = manager_with_recorder();
+
+        let events = manager.get_mut(1).unwrap().apply(axis("dpadVert", 1.0));
+        manager.get_mut(1).unwrap().emit(&events);
+        assert_eq!(manager.get(1).unwrap().view().buttons, ["UP"]);
+        assert_eq!(emitted(&factory), ["Up:true", "Down:false"]);
+
+        // The reading is absolute: pointing down releases up in the same event.
+        let events = manager.get_mut(1).unwrap().apply(axis("dpadVert", -1.0));
+        manager.get_mut(1).unwrap().emit(&events);
+        assert_eq!(manager.get(1).unwrap().view().buttons, ["DOWN"]);
+        assert_eq!(emitted(&factory)[2..], ["Down:true", "Up:false"]);
+
+        // A neutral reading releases both directions, held or not, so the kernel
+        // cannot be left with a direction the browser no longer reports.
+        let events = manager.get_mut(1).unwrap().apply(axis("dpadVert", 0.0));
+        manager.get_mut(1).unwrap().emit(&events);
+        assert!(
+            manager.get(1).unwrap().view().buttons.is_empty(),
+            "a neutral reading holds no direction"
+        );
+        assert_eq!(emitted(&factory)[4..], ["Up:false", "Down:false"]);
+
+        // The horizontal axis is its own pair of buttons.
+        let events = manager.get_mut(1).unwrap().apply(axis("dpadHorz", 1.0));
+        manager.get_mut(1).unwrap().emit(&events);
+        assert_eq!(manager.get(1).unwrap().view().buttons, ["RIGHT"]);
+        assert_eq!(emitted(&factory)[6..], ["Right:true", "Left:false"]);
+    }
+
+    #[test]
+    fn a_direction_held_by_a_dpad_axis_is_released_on_disconnect() {
+        // Red when the D-pad edges bypass the session's button set: `release_all`
+        // then has nothing to release, and the kernel keeps the direction pressed
+        // after the phone is gone, which is the stuck button ADR 0002 forbids.
+        let (mut manager, factory) = manager_with_recorder();
+
+        let events = manager.get_mut(1).unwrap().apply(axis("dpadHorz", -1.0));
+        manager.get_mut(1).unwrap().emit(&events);
+        assert_eq!(emitted(&factory), ["Left:true", "Right:false"]);
+
+        let released = manager.release(1).expect("the client is gone");
+        assert_eq!(
+            released.len(),
+            1,
+            "the held direction is the only thing left to release"
+        );
+        assert_eq!(emitted(&factory)[2..], ["Left:false"]);
     }
 
     #[test]

@@ -86,8 +86,9 @@ pub fn input_id() -> InputId {
 ///
 /// `BTN_TL2` and `BTN_TR2` are declared even though the layout has no trigger
 /// buttons: the pad reports triggers as `ABS_Z`/`ABS_RZ`, and SDL's mapping
-/// expects the whole Xbox 360 key set to be present.
-pub const KEY_CODES: [KeyCode; 12] = [
+/// expects the whole Xbox 360 key set to be present. The four `BTN_DPAD_*` keys
+/// are what a D-pad press is reported as; SDL maps them to the hat.
+pub const KEY_CODES: [KeyCode; 16] = [
     KeyCode::BTN_SOUTH,
     KeyCode::BTN_EAST,
     KeyCode::BTN_NORTH,
@@ -100,10 +101,14 @@ pub const KEY_CODES: [KeyCode; 12] = [
     KeyCode::BTN_START,
     KeyCode::BTN_THUMBL,
     KeyCode::BTN_THUMBR,
+    KeyCode::BTN_DPAD_UP,
+    KeyCode::BTN_DPAD_DOWN,
+    KeyCode::BTN_DPAD_LEFT,
+    KeyCode::BTN_DPAD_RIGHT,
 ];
 
 /// Every button of the pad, in the order of [`KEY_CODES`].
-pub const ALL_BUTTONS: [PadButton; 10] = [
+pub const ALL_BUTTONS: [PadButton; 14] = [
     PadButton::A,
     PadButton::B,
     PadButton::X,
@@ -114,6 +119,10 @@ pub const ALL_BUTTONS: [PadButton; 10] = [
     PadButton::Start,
     PadButton::LeftThumb,
     PadButton::RightThumb,
+    PadButton::Up,
+    PadButton::Down,
+    PadButton::Left,
+    PadButton::Right,
 ];
 
 /// Every axis of the pad, sticks first.
@@ -140,6 +149,10 @@ pub const fn button_code(button: PadButton) -> KeyCode {
         PadButton::Start => KeyCode::BTN_START,
         PadButton::LeftThumb => KeyCode::BTN_THUMBL,
         PadButton::RightThumb => KeyCode::BTN_THUMBR,
+        PadButton::Up => KeyCode::BTN_DPAD_UP,
+        PadButton::Down => KeyCode::BTN_DPAD_DOWN,
+        PadButton::Left => KeyCode::BTN_DPAD_LEFT,
+        PadButton::Right => KeyCode::BTN_DPAD_RIGHT,
     }
 }
 
@@ -702,9 +715,10 @@ mod tests {
     }
 
     /// Red when a capability is dropped or reordered: ADR 0002 lists the twelve
-    /// key codes an Xbox 360 pad must declare, triggers included.
+    /// Xbox 360 keys a pad must declare, and the four `BTN_DPAD_*` keys are what
+    /// a D-pad press is reported as.
     #[test]
-    fn the_declared_key_capabilities_are_the_twelve_xbox_360_buttons() {
+    fn the_declared_key_capabilities_are_the_sixteen_xbox_360_keys() {
         assert_eq!(
             KEY_CODES,
             [
@@ -720,6 +734,10 @@ mod tests {
                 KeyCode::BTN_START,
                 KeyCode::BTN_THUMBL,
                 KeyCode::BTN_THUMBR,
+                KeyCode::BTN_DPAD_UP,
+                KeyCode::BTN_DPAD_DOWN,
+                KeyCode::BTN_DPAD_LEFT,
+                KeyCode::BTN_DPAD_RIGHT,
             ]
         );
     }
@@ -738,6 +756,10 @@ mod tests {
             (PadButton::Start, KeyCode::BTN_START),
             (PadButton::LeftThumb, KeyCode::BTN_THUMBL),
             (PadButton::RightThumb, KeyCode::BTN_THUMBR),
+            (PadButton::Up, KeyCode::BTN_DPAD_UP),
+            (PadButton::Down, KeyCode::BTN_DPAD_DOWN),
+            (PadButton::Left, KeyCode::BTN_DPAD_LEFT),
+            (PadButton::Right, KeyCode::BTN_DPAD_RIGHT),
         ];
         for (button, code) in expected {
             assert_eq!(button_code(button), code, "{button:?}");

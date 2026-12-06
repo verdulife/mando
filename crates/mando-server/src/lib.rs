@@ -3,6 +3,7 @@
 //! The router is built separately from the listener so tests can drive it with
 //! an in-memory request, or over a real socket, without duplicating setup.
 
+pub mod admin;
 pub mod assets;
 pub mod clock;
 pub mod config;
@@ -30,6 +31,7 @@ use std::time::SystemTime;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
+use crate::admin::{AdminChannel, PadEvent};
 use crate::config::{ConfigStore, Remembered};
 use crate::discovery::{Announcement, Publication, Publisher};
 use crate::layouts::{LayoutDraft, LayoutSummary};
@@ -169,6 +171,11 @@ pub struct SharedState {
     pub mdns: Option<String>,
     /// Every connected client.
     pub sessions: SessionManager,
+    /// Fan-out of pad changes to the admin panels watching `/ws/admin`.
+    ///
+    /// Publishing is one write into a fixed-size ring, so the phone's input path
+    /// never waits for a browser tab that is slow, hidden or gone.
+    pub admin: AdminChannel,
 }
 
 /// Handle to the shared state, cloneable into handlers.
@@ -303,6 +310,7 @@ fn build_shared(app: AppState) -> Shared {
         pad_backend_available,
         mdns: None,
         sessions: SessionManager::with_factory(pad_factory),
+        admin: AdminChannel::new(),
     }))
 }
 
@@ -339,6 +347,7 @@ fn build_router(shared: &Shared) -> Router {
         .route("/api/layouts/{id}", get(get_layout).delete(delete_layout))
         .route("/api/qr", get(qr_code))
         .route("/ws", get(websocket_upgrade))
+        .route("/ws/admin", get(admin_websocket_upgrade))
         .route("/", get(index))
         .route("/admin", get(admin))
         .route("/{*path}", get(static_asset))
@@ -379,6 +388,15 @@ fn lock(shared: &Shared) -> MutexGuard<'_, SharedState> {
     shared
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Tells the panels what changed, without holding the state lock.
+///
+/// Every caller publishes once it has released the guard: the panel is never in
+/// the way of a phone's input, and a panel that is not connected costs one write
+/// into an empty ring.
+fn publish(shared: &Shared, event: PadEvent) {
+    lock(shared).admin.publish(event);
 }
 
 async fn health(State(shared): State<Shared>) -> Json<Health> {
@@ -675,6 +693,8 @@ async fn update_settings(
     let summary = state.sessions.get(player_id).map(Session::summary);
     let delivered = state.sessions.send_settings(player_id);
     drop(state);
+    // A panel shows these three settings, and it is not polling any more.
+    publish(&shared, PadEvent::Now { player_id });
 
     if let Some(summary) = summary {
         info!(
@@ -702,6 +722,14 @@ async fn websocket_upgrade(
     ws.on_upgrade(move |socket| handle_socket(socket, shared, address.to_string()))
 }
 
+/// Upgrades the admin panel's read-only socket.
+///
+/// It needs no peer address: nothing about this socket is per-connection state in
+/// the server, and a panel is not a pad.
+async fn admin_websocket_upgrade(State(shared): State<Shared>, ws: WebSocketUpgrade) -> Response {
+    ws.on_upgrade(move |socket| admin::serve(socket, shared))
+}
+
 async fn handle_socket(socket: WebSocket, shared: Shared, remote_address: String) {
     let (mut sender, mut receiver) = socket.split();
     // Everything the server sends this client: settings pushed by the admin
@@ -721,6 +749,9 @@ async fn handle_socket(socket: WebSocket, shared: Shared, remote_address: String
         let _ = sender.close().await;
         return;
     };
+    // The panel learns about the new card before the phone's greeting: a pad that
+    // a user can see connecting appears as soon as the server knows about it.
+    publish(&shared, PadEvent::Now { player_id });
 
     let hello = {
         let state = lock(&shared);
@@ -752,6 +783,9 @@ async fn handle_socket(socket: WebSocket, shared: Shared, remote_address: String
         let mut state = lock(&shared);
         state.sessions.release(player_id)
     };
+    // After the release, so a panel can never see a `gone` for a pad that is still
+    // in the snapshot it asked for.
+    publish(&shared, PadEvent::Gone { player_id });
     let released = released.map_or(0, |events| events.len());
     info!(player_id, released, "cliente desconectado");
 }
@@ -766,6 +800,20 @@ fn handle_client_text(shared: &Shared, player_id: u8, text: &str) {
     };
     debug!(player_id, ?message, "mensaje de cliente");
 
+    // A press, a release, a D-pad direction or what the device says about itself is
+    // a discrete change and reaches the panel as it happens; analog motion is one
+    // of hundreds per second and is coalesced per panel.
+    let event = PadEvent::for_message(player_id, &message);
+
+    apply_client_message(shared, player_id, message);
+
+    // Published after the state lock is released: the phone's input never waits for
+    // a panel, and the panel reads the state the session just recorded.
+    publish(shared, event);
+}
+
+/// Records one client message in its session and emits it to that pad.
+fn apply_client_message(shared: &Shared, player_id: u8, message: ClientMessage) {
     let mut state = lock(shared);
     let introduced = matches!(message, ClientMessage::DeviceInfo { .. });
     let (fingerprint, before, claimed) = {

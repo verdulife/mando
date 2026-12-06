@@ -7,6 +7,7 @@
   <meta name="theme-color" content="#0a0a0a">
   <title>Mando - Panel de administración</title>
   <link rel="stylesheet" href="/styles.css">
+  <script type="module" src="/components/mando-preview.js"></script>
   <script type="module" src="/layout-builder.js"></script>
 </head>
 
@@ -50,29 +51,34 @@
 
     <div class="card col-span-2 bg-panel border border-panel-border rounded-xl p-5">
       <h2 class="text-sm text-muted uppercase tracking-wider mb-4">Dispositivos conectados</h2>
-      <div id="clients-list" class="flex flex-col gap-2.5">
-        <div class="text-muted text-center p-5">Cargando...</div>
-      </div>
+      <div id="clients-list" class="flex flex-col gap-2.5"></div>
+      <div id="clients-empty" class="text-muted text-center p-5">Conectando con el servidor...</div>
     </div>
   </div>
 
-  <p class="text-center text-muted text-sm mt-5">El panel se actualiza automáticamente cada 2 segundos.</p>
+  <p class="text-center text-muted text-sm mt-5">El estado del servidor se consulta cada 2 segundos; los dispositivos aparecen y se mueven en vivo.</p>
 
   <script>
-    let _layouts = [];
+    let _layouts = []
+    // One card per connected pad, keyed by the player id the server assigned.
+    let _pads = new Map()
+    let _adminSocket = null
+    let _reconnect = null
+    let _emptyNotice = 'Conectando con el servidor...'
+
     async function fetchLayouts() {
       try { const res = await fetch('/api/layouts'); _layouts = await res.json(); } catch { _layouts = []; }
     }
+
+    // `layout-builder.js` calls this after saving a layout: the catalogue changed,
+    // so every select on the panel has to offer the new entry.
     window._refreshLayouts = async () => {
       await fetchLayouts();
-      const clients = await fetchClients();
-      renderClients(clients);
-    }
+      for (const entry of _pads.values()) refreshLayoutOptions(entry);
+    };
+
     async function fetchStatus() {
       try { const res = await fetch('/api/status'); return await res.json(); } catch { return null; }
-    }
-    async function fetchClients() {
-      try { const res = await fetch('/api/clients'); return await res.json(); } catch { return []; }
     }
 
     function setStatus(id, text, ok) {
@@ -97,13 +103,6 @@
       `).join('');
     }
 
-    function formatDeviceInfo(info) {
-      if (!info) return 'Dispositivo desconocido';
-      if (info.isIOS) return 'iOS';
-      if (info.platform) return info.platform;
-      return 'Dispositivo desconocido';
-    }
-
     async function updateSetting(playerId, key, value) {
       try {
         const body = {}; body[key] = value;
@@ -114,53 +113,162 @@
         });
       } catch {
         alert('No se pudo actualizar el ajuste');
-        await refresh();
       }
     }
 
-    let _prevClientsJson = null;
+    // Every caption is created with `textContent`: the panel never inserts a
+    // string it received from a device into the page as markup.
+    function caption(text) {
+      const span = document.createElement('span');
+      span.textContent = text;
+      return span;
+    }
 
-    function renderClients(clients) {
-      const json = JSON.stringify(clients);
-      if (json === _prevClientsJson) return;
-      _prevClientsJson = json;
+    function option(value, text) {
+      const element = document.createElement('option');
+      element.value = value;
+      element.textContent = text;
+      return element;
+    }
 
-      if (document.activeElement?.tagName === 'SELECT') return;
+    function refreshLayoutOptions(entry) {
+      if (_layouts.length === 0) return;
+      entry.layoutSelect.replaceChildren(..._layouts.map((layout) => option(layout.id, layout.name)));
+      if (entry.layout) entry.layoutSelect.value = entry.layout;
+    }
 
-      const list = document.getElementById('clients-list');
-      if (clients.length === 0) {
-        list.innerHTML = '<div class="text-muted text-center p-5">Ningún dispositivo conectado</div>';
-        return;
+    function createCard(pad) {
+      const card = document.createElement('div');
+      card.className = 'flex items-start justify-between gap-4 p-3.5 bg-bg border border-panel-border rounded-lg max-md:flex-col';
+
+      const left = document.createElement('div');
+      left.className = 'flex flex-col gap-2 w-56 max-md:w-full shrink-0';
+
+      const label = document.createElement('span');
+      label.className = 'font-semibold';
+
+      const preview = document.createElement('mando-preview');
+
+      left.append(label, preview);
+
+      const controls = document.createElement('div');
+      controls.className = 'flex items-center gap-4 flex-wrap';
+
+      const sound = document.createElement('label');
+      sound.className = 'flex items-center gap-1.5 text-sm cursor-pointer select-none';
+      sound.title = 'Activar o desactivar el sonido al pulsar botones';
+      const soundInput = document.createElement('input');
+      soundInput.type = 'checkbox';
+      soundInput.className = 'accent-brand cursor-pointer';
+      soundInput.addEventListener('change', () => updateSetting(pad.playerId, 'soundEnabled', soundInput.checked));
+      sound.append(soundInput, caption('Sonido'));
+
+      const vibration = document.createElement('label');
+      vibration.className = 'flex items-center gap-1.5 text-sm cursor-pointer select-none';
+      vibration.title = 'Activar o desactivar la vibración al pulsar botones';
+      const vibrationInput = document.createElement('input');
+      vibrationInput.type = 'checkbox';
+      vibrationInput.className = 'accent-brand cursor-pointer';
+      vibrationInput.addEventListener('change', () => updateSetting(pad.playerId, 'vibrationEnabled', vibrationInput.checked));
+      vibration.append(vibrationInput, caption('Vibración'));
+
+      const layoutLabel = document.createElement('label');
+      layoutLabel.className = 'flex items-center gap-1.5 text-sm cursor-pointer select-none';
+      layoutLabel.title = 'Cambiar la disposición de los botones';
+      const layoutSelect = document.createElement('select');
+      layoutSelect.className = 'bg-panel-hover border border-accent/30 rounded-lg text-sm px-3 py-1.5 cursor-pointer outline-none hover:border-accent/60 focus:border-accent transition-colors';
+      layoutSelect.addEventListener('change', () => updateSetting(pad.playerId, 'layout', layoutSelect.value));
+      layoutLabel.append(layoutSelect);
+
+      controls.append(sound, vibration, layoutLabel);
+      card.append(left, controls);
+      document.getElementById('clients-list').appendChild(card);
+
+      const entry = { card, label, preview, soundInput, vibrationInput, layoutSelect, layout: null };
+      refreshLayoutOptions(entry);
+      return entry;
+    }
+
+    // One message per change: the preview is repainted, never rebuilt, so a stick
+    // moving at 30 Hz never destroys the controls a user is touching.
+    function applyPad(pad) {
+      let entry = _pads.get(pad.playerId);
+      if (!entry) {
+        entry = createCard(pad);
+        _pads.set(pad.playerId, entry);
       }
-      list.innerHTML = clients.map((client) => {
-        const isIOS = client.deviceInfo && client.deviceInfo.isIOS;
-        const vibrationDisabled = isIOS ? 'disabled' : '';
-        const vibrationTitle = isIOS ? 'La vibración no es compatible con iOS' : '';
-        return `
-        <div class="flex items-center justify-between gap-4 p-3.5 bg-bg border border-panel-border rounded-lg max-md:flex-col max-md:items-start">
-          <div class="flex flex-col gap-0.5 flex-1 min-w-0">
-            <span class="font-semibold">Mando ${client.playerId}</span>
-            <span class="text-sm text-muted">${client.remoteAddress} · ${client.buttonsCount} botón(es) · ${client.axesCount} eje(s)</span>
-            <span class="text-xs text-muted">${formatDeviceInfo(client.deviceInfo)}</span>
-          </div>
-          <div class="flex items-center gap-4 flex-wrap">
-            <label class="flex items-center gap-1.5 text-sm cursor-pointer select-none" title="Activar o desactivar el sonido al pulsar botones">
-              <input type="checkbox" class="accent-brand cursor-pointer" ${client.soundEnabled ? 'checked' : ''} onchange="updateSetting(${client.playerId}, 'soundEnabled', this.checked)">
-              <span>Sonido</span>
-            </label>
-            <label class="flex items-center gap-1.5 text-sm cursor-pointer select-none ${vibrationDisabled}" title="${vibrationTitle || 'Activar o desactivar la vibración al pulsar botones'}">
-              <input type="checkbox" class="accent-brand cursor-pointer" ${client.vibrationEnabled ? 'checked' : ''} ${vibrationDisabled ? 'disabled' : ''} onchange="updateSetting(${client.playerId}, 'vibrationEnabled', this.checked)">
-              <span>Vibración</span>
-            </label>
-            <label class="flex items-center gap-1.5 text-sm cursor-pointer select-none" title="Cambiar la disposición de los botones">
-              <select class="bg-panel-hover border border-accent/30 rounded-lg text-sm px-3 py-1.5 cursor-pointer outline-none hover:border-accent/60 focus:border-accent transition-colors" onchange="updateSetting(${client.playerId}, 'layout', this.value)">
-                ${_layouts.map(l => `<option value="${l.id}" ${client.layout === l.id ? 'selected' : ''}>${l.name}</option>`).join('')}
-              </select>
-            </label>
-          </div>
-        </div>
-      `;
-      }).join('');
+      entry.layout = pad.layout;
+      entry.label.textContent = pad.label;
+      entry.preview.state = { buttons: pad.buttons, axes: pad.axes };
+      if (entry.soundInput.checked !== pad.soundEnabled) entry.soundInput.checked = pad.soundEnabled;
+      if (entry.vibrationInput.checked !== pad.vibrationEnabled) entry.vibrationInput.checked = pad.vibrationEnabled;
+      const offered = [...entry.layoutSelect.options].some((element) => element.value === pad.layout);
+      if (offered) {
+        if (entry.layoutSelect.value !== pad.layout) entry.layoutSelect.value = pad.layout;
+      } else {
+        refreshLayoutOptions(entry);
+      }
+      updatePadsCount();
+    }
+
+    function removePad(playerId) {
+      const entry = _pads.get(playerId);
+      if (!entry) return;
+      entry.card.remove();
+      _pads.delete(playerId);
+      updatePadsCount();
+    }
+
+    function updatePadsCount() {
+      document.getElementById('status-controllers').textContent = String(_pads.size);
+      const empty = document.getElementById('clients-empty');
+      if (_pads.size === 0) {
+        empty.textContent = _emptyNotice;
+        empty.classList.remove('hidden');
+      } else {
+        empty.classList.add('hidden');
+      }
+    }
+
+    function resetPads(notice) {
+      _emptyNotice = notice;
+      for (const playerId of [..._pads.keys()]) removePad(playerId);
+      updatePadsCount();
+    }
+
+    // The live channel. The server never accepts input here, and every message
+    // carries the whole state of one pad, so nothing has to be accumulated.
+    function connectAdmin() {
+      const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const socket = new WebSocket(`${protocol}//${location.host}/ws/admin`);
+      _adminSocket = socket;
+
+      socket.addEventListener('open', () => {
+        _emptyNotice = 'Ningún dispositivo conectado';
+        updatePadsCount();
+      });
+
+      socket.addEventListener('message', (event) => {
+        let message;
+        try { message = JSON.parse(event.data); } catch { return; }
+        if (message.type === 'pads') {
+          for (const playerId of [..._pads.keys()]) removePad(playerId);
+          for (const pad of message.pads) applyPad(pad);
+        } else if (message.type === 'pad') {
+          applyPad(message);
+        } else if (message.type === 'gone') {
+          removePad(message.playerId);
+        }
+      });
+
+      socket.addEventListener('close', () => {
+        if (_adminSocket !== socket) return;
+        _adminSocket = null;
+        resetPads('Sin conexión con el servidor. Reintentando...');
+        if (_reconnect === null) {
+          _reconnect = setTimeout(() => { _reconnect = null; connectAdmin(); }, 2000);
+        }
+      });
     }
 
     async function refresh() {
@@ -168,16 +276,13 @@
       if (!status) {
         setStatus('status-server', 'Desconectado', false);
         setStatus('status-vigem', 'Desconectado', false);
-        document.getElementById('status-controllers').textContent = '-';
         document.getElementById('status-port').textContent = '-';
         document.getElementById('status-ip').textContent = '-';
-        document.getElementById('clients-list').innerHTML = '<div class="text-muted text-center p-5">No se pudo conectar al servidor</div>';
         return;
       }
 
       setStatus('status-server', 'En línea', true);
       setStatus('status-vigem', status.gamepadClient ? 'Conectado' : 'No disponible', status.gamepadClient);
-      document.getElementById('status-controllers').textContent = status.activeControllers;
       document.getElementById('status-port').textContent = status.port;
       document.getElementById('status-ip').textContent = status.localIp;
 
@@ -190,13 +295,12 @@
         urls.push({ url: `http://${status.mdns}/`, label: 'Alternativa (mDNS)' });
       }
       renderUrls(urls);
-
-      const clients = await fetchClients();
-      renderClients(clients);
     }
 
     async function boot() {
       await fetchLayouts();
+      updatePadsCount();
+      connectAdmin();
       refresh();
     }
     boot();
