@@ -12,6 +12,7 @@ const MAX_BODY: usize = 1024 * 1024;
 struct Reply {
     status: StatusCode,
     content_type: String,
+    cache_control: String,
     body: Vec<u8>,
 }
 impl Reply {
@@ -38,6 +39,12 @@ async fn get(path: &str) -> Reply {
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default()
         .to_owned();
+    let cache_control = response
+        .headers()
+        .get(header::CACHE_CONTROL)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
     let body = axum::body::to_bytes(response.into_body(), MAX_BODY)
         .await
         .unwrap()
@@ -46,7 +53,23 @@ async fn get(path: &str) -> Reply {
     Reply {
         status,
         content_type,
+        cache_control,
         body,
+    }
+}
+
+#[tokio::test]
+async fn serves_assets_with_no_cache() {
+    // Red environment: drop the `Cache-Control` header and a browser that cached
+    // the sheet heuristically keeps the old one after a binary upgrade, so the
+    // panel looks unchanged until the user thinks of a hard reload.
+    for path in ["/styles.css", "/admin", "/sw.js"] {
+        let reply = get(path).await;
+        assert_eq!(reply.status, StatusCode::OK, "{path}");
+        assert_eq!(
+            reply.cache_control, "no-cache",
+            "{path} must be revalidated, not cached heuristically"
+        );
     }
 }
 
@@ -794,94 +817,257 @@ async fn the_accent_fill_is_a_gradient_a_label_can_sit_on() {
     );
 }
 
-/// Red in the tree this test was written against: the card header was one `<span>`
-/// with the pad label and no way to change it, so nothing here exists. Green only
-/// when every card carries a pencil named for what it does, pressing it swaps the
-/// label for a labelled input in place, Enter and blur save, Escape cancels, and an
-/// empty value clears the custom name.
+/// Asserts that every marker is present, naming the piece of the card it belongs
+/// to. The tests below read the served files the way the browser does, so each
+/// marker is a string the code is really written with.
+fn must_carry(source: &str, what: &str, markers: &[&str]) {
+    for marker in markers {
+        assert!(source.contains(marker), "{what}: {marker} is missing");
+    }
+}
+
+/// Red in the tree this test was written against, where the card was a headline
+/// with a pencil: nothing was called `squircle`, nothing described the device and
+/// the name was the biggest thing on the card. Green only when the identity is a
+/// squircle with the player number, the automatic name is a small secondary line,
+/// and the info control describes the device with what `/api/clients` carries.
 ///
-/// There is no browser in the suite, so the assertion is on the served script: the
-/// same marker strings the handlers are written with, plus the request the save
-/// sends. The behaviour they describe is pinned over a real socket by
-/// `tests/websocket.rs::a_renamed_device_keeps_its_name_when_it_comes_back` and
-/// `tests/admin.rs::a_rename_reaches_the_open_panel_and_a_later_snapshot`.
+/// There is no browser in the suite, so this is an assertion on what `/admin` and
+/// `/styles.css` serve: the same markers the code is written with. The behaviour
+/// they describe over a real connection is pinned by `tests/admin.rs`.
 #[tokio::test]
-async fn the_panel_renames_a_device_with_a_pencil_in_place() {
-    let reply = get("/admin").await;
+async fn admin_card_identity_is_a_squircle_and_the_tooltip_describes_the_device() {
+    let page = get("/admin").await;
+    assert_eq!(page.status, StatusCode::OK);
+    let body = page.text();
 
-    assert_eq!(reply.status, StatusCode::OK);
-    let body = reply.text();
-
-    // The pencil: a button whose accessible name says what it changes, with a small
-    // inline svg that inherits `currentColor` and is hidden from assistive tech.
+    // The identity: a squircle — a rounded square, not a circle — carrying the
+    // player number and filled with the gradient every filled surface shares.
     assert!(
-        body.contains("'Cambiar el nombre del dispositivo'"),
-        "the pencil needs the name a screen reader reads: {body}"
+        body.contains("'squircle accent-fill"),
+        "the card's identity must be a squircle with the accent gradient"
     );
-    let pencil_at = body
-        .find("editName.innerHTML")
-        .expect("the card must draw the pencil");
-    let pencil_end = pencil_at + body[pencil_at..].find(';').expect("the statement ends");
-    let pencil = &body[pencil_at..pencil_end];
-    for marker in [
-        "width=\"14\"",
-        "height=\"14\"",
-        "stroke=\"currentColor\"",
-        "aria-hidden=\"true\"",
-        "focusable=\"false\"",
+    assert!(
+        body.contains("badge.textContent = String(pad.playerId)"),
+        "the squircle carries the player number and nothing else"
+    );
+    assert!(
+        body.contains("badge.setAttribute('role', 'img')"),
+        "a number alone is not a name: the squircle has to say what it is"
+    );
+
+    // The name is secondary now: small, muted, and with no headline above it.
+    assert!(
+        body.contains("nameLine.className = 'flex-1 min-w-0 truncate text-xs text-muted'"),
+        "the automatic name must be a small secondary line, not a headline"
+    );
+
+    // The info control, and the tooltip it points at.
+    must_carry(
+        &body,
+        "the card needs its info control",
+        &[
+            "'Información del dispositivo'",
+            "card-info",
+            "card-tooltip",
+            "setAttribute('role', 'tooltip')",
+            "aria-describedby",
+        ],
+    );
+
+    // What the tooltip says. `/api/clients` is the only route that carries the
+    // device details, so the panel reads it there instead of inventing a source.
+    must_carry(
+        &body,
+        "the info tooltip must describe the device",
+        &[
+            "fetch('/api/clients')",
+            "summary.deviceInfo",
+            "detail.platform",
+            "detail.maxTouchPoints",
+            "detail.isIOS",
+            "tooltipRow('Nombre'",
+            "tooltipRow('Layout'",
+            "aún no ha enviado sus datos",
+        ],
+    );
+    // A field the server has nothing for is left out instead of printed blank.
+    assert!(
+        body.contains("if (detail.platform)") && body.contains("if (touchPoints)"),
+        "empty fields must be skipped, not printed blank"
+    );
+
+    // The squircle is sized and rounded by one rule, and the panel is revealed by
+    // hover and by keyboard focus, never moved by the pointer.
+    let sheet = get("/styles.css").await;
+    assert_eq!(sheet.status, StatusCode::OK);
+    let css = sheet.text();
+    for rule in [
+        ".squircle{border-radius:34%",
+        ".card-info:hover .card-tooltip",
+        ".card-info:focus-within .card-tooltip",
     ] {
         assert!(
-            pencil.contains(marker),
-            "the pencil svg must carry {marker}: {pencil}"
+            css.contains(rule),
+            "the served sheet must carry the card's new rules: {rule} is missing"
+        );
+    }
+}
+
+/// Red in the tree this test was written against, where sound and vibration were
+/// checkboxes with a visible word beside them and the state was a tick. Green only
+/// when both are icon-only buttons with an accessible name, a tooltip that explains
+/// them, and one shared icon whose shape — a wave or a slash — says whether they
+/// are on, so the state does not rest on colour.
+#[tokio::test]
+async fn admin_card_accessories_are_icons_that_draw_their_state() {
+    let page = get("/admin").await;
+    assert_eq!(page.status, StatusCode::OK);
+    let body = page.text();
+
+    must_carry(
+        &body,
+        "the accessory controls are icons that draw their state",
+        &[
+            "aria-pressed",
+            "button.title = hint",
+            "button.setAttribute('aria-label', label)",
+            "class=\"icon-on\"",
+            "class=\"icon-off\"",
+            "toggle-icon",
+        ],
+    );
+    // No visible word on them: the drawing is the protagonist.
+    assert!(
+        !body.contains("caption('Sonido')") && !body.contains("caption('Vibración')"),
+        "sound and vibration must carry no visible text"
+    );
+    assert!(
+        !body.contains("function caption("),
+        "the caption helper existed only for the two text labels of the accessories"
+    );
+
+    // The sheet shows one of the two groups the shared icon carries, so the two
+    // states are different drawings and not two colours.
+    let sheet = get("/styles.css").await;
+    assert_eq!(sheet.status, StatusCode::OK);
+    let css = sheet.text();
+    for rule in [
+        ".toggle-icon .icon-on{display:none}",
+        "[aria-pressed=true]>.toggle-icon .icon-on{display:block}",
+        "[aria-pressed=true]>.toggle-icon .icon-off{display:none}",
+    ] {
+        assert!(
+            css.contains(rule),
+            "the served sheet must switch the shapes: {rule} is missing"
+        );
+    }
+}
+
+/// Red in the tree this test was written against, where the layout control was a
+/// select and the card carried a pencil: there was no dialog, no miniature and no
+/// picker module. Green only when the control opens a native modal, the modal
+/// offers one card per layout drawn by the grid engine the phone uses, the layout
+/// in use is marked, and the pencil and the select are gone.
+#[tokio::test]
+async fn admin_card_opens_the_layout_picker_and_the_old_controls_are_gone() {
+    let page = get("/admin").await;
+    assert_eq!(page.status, StatusCode::OK);
+    let body = page.text();
+
+    // Renaming is gone from the panel. The server keeps the setting and the tests
+    // that cover it; no card drives it any more, and nothing builds a select.
+    for gone in [
+        "editName",
+        "startRename",
+        "saveName",
+        "'Cambiar el nombre del dispositivo'",
+        "entry.label.replaceWith(input)",
+        "maxLength = 24",
+        "JSON.stringify({ name: value })",
+        "'Nombre del dispositivo'",
+        "<select",
+        "<option",
+        "layoutSelect",
+    ] {
+        assert!(
+            !body.contains(gone),
+            "the pencil, the field and the old select are gone: {gone} is still there"
         );
     }
 
-    // The field, in place of the label, with its own label for assistive tech and the
-    // same cap the server enforces.
-    assert!(
-        body.contains("'Nombre del dispositivo'"),
-        "the input must be labelled: {body}"
-    );
-    assert!(
-        body.contains("entry.label.replaceWith(input)"),
-        "the field must replace the label in place, not open a dialog"
-    );
-    assert!(
-        body.contains("maxLength = 24"),
-        "the field must stop at the length the server accepts"
-    );
-    assert!(
-        body.contains("event.key === 'Enter'") && body.contains("event.key === 'Escape'"),
-        "Enter saves and Escape cancels"
-    );
-    assert!(
-        body.contains("input.addEventListener('blur'"),
-        "losing focus saves, like Enter"
+    // The layout control is a button that opens a native modal, and that modal has
+    // its own ways out plus the editor as its secondary action.
+    must_carry(
+        &body,
+        "the layout control must open a dialog",
+        &[
+            "<dialog id=\"layout-dialog\"",
+            "id=\"layout-picker-grid\"",
+            "id=\"layout-picker-close\"",
+            "id=\"layout-picker-builder\"",
+            "window.openLayoutPicker",
+            "'aria-haspopup', 'dialog'",
+        ],
     );
 
-    // The save is the settings request the server already has, with `name` beside
-    // sound, vibration and layout, and the empty value it reads as "forget it".
+    // The picker itself: the real grid engine, one card per layout, the one in use
+    // marked, a choice reported back, and the editor reachable from there.
+    let picker = get("/layout-builder.js").await;
+    assert_eq!(picker.status, StatusCode::OK);
     assert!(
-        body.contains("JSON.stringify({ name: value })"),
-        "the rename must travel through the settings request"
+        picker.content_type_starts_with("text/javascript"),
+        "the panel loads the picker as a module: {}",
+        picker.content_type
     );
+    let picker = picker.text();
     assert!(
-        body.contains("/settings`"),
-        "the request goes to the per-client settings route"
+        picker.contains("import { buildLayout } from './components/grid-engine.js'"),
+        "the miniature must reuse the grid engine, not a second representation"
+    );
+    must_carry(
+        &picker,
+        "the picker must draw the real layout",
+        &[
+            "export function openLayoutPicker",
+            "window.openLayoutPicker = openLayoutPicker",
+            "showModal()",
+            "dialog.close()",
+            "buildLayout(config)",
+            "scaleMiniatures",
+            "setAttribute('data-layout-id', layout.id)",
+            "aria-current",
+            "style.transform = `scale(",
+            "onBuild",
+            ".layout-mini",
+        ],
     );
 
-    // A name the server could not remember says so beside the card and lets the
-    // notice go on its own, without reloading and without replacing the change with
-    // a modal the user has to dismiss.
-    for marker in [
-        "showCardNotice",
-        "notice.setAttribute('role', 'status')",
-        "setTimeout(() => notice.remove(), 6000)",
-        "showCardNotice(entry, data.notice)",
+    // The live channel keeps its three messages and its one-way rule, and a change
+    // the server could not write still says so on the card.
+    must_carry(
+        &body,
+        "the live stream and its notices must survive the redesign",
+        &[
+            "message.type === 'pads'",
+            "message.type === 'pad'",
+            "message.type === 'gone'",
+            "applyPad(",
+            "removePad(",
+            "showCardNotice",
+            "data.layoutNotice",
+            "notice.setAttribute('role', 'status')",
+        ],
+    );
+
+    // The ids the panel and its tests query keep working.
+    for id in [
+        "id=\"clients-list\"",
+        "id=\"clients-empty\"",
+        "id=\"qr-code\"",
+        "id=\"url-list\"",
+        "id=\"connect-dialog\"",
     ] {
-        assert!(
-            body.contains(marker),
-            "the panel must surface a name that was not saved: {marker} is missing"
-        );
+        assert!(body.contains(id), "the panel still needs {id}");
     }
 }

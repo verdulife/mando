@@ -86,6 +86,31 @@
     </div>
   </dialog>
 
+  <!-- The layout picker: one card per available layout, each a miniature of the
+       real thing. Its list ships empty because `layout-builder.js` fills it every
+       time it opens, so a layout saved a moment ago is already offered. The editor
+       is the secondary action; choosing is the primary one. -->
+  <!-- The dialog itself stays `block` (the UA's [open] rule outranks a utility
+       class), so the inner column owns the height cap. Only the picker scrolls:
+       the title and the editor action stay put, which is what kept the footer
+       below the fold on a short window. -->
+  <dialog id="layout-dialog" class="layout-dialog bg-panel text-text border border-panel-border rounded-xl p-0 w-[min(94vw,52rem)] max-h-[90vh] overflow-hidden">
+    <div class="flex flex-col gap-4 p-5 max-h-[90vh] min-h-0">
+      <div class="flex items-start justify-between gap-4 shrink-0">
+        <div>
+          <h2 class="text-lg font-semibold">Elegir layout</h2>
+          <p class="text-muted text-sm mt-1">Cada tarjeta es la disposición real que verá el dispositivo.</p>
+        </div>
+        <button id="layout-picker-close" type="button" aria-label="Cerrar" title="Cerrar" class="w-8 h-8 shrink-0 flex items-center justify-center rounded-lg bg-panel-hover border border-panel-border text-muted text-lg leading-none hover:border-accent hover:text-text transition-colors cursor-pointer">×</button>
+      </div>
+      <div id="layout-picker-grid" class="grid grid-cols-2 sm:grid-cols-3 gap-3 overflow-y-auto min-h-0 -mr-2 pr-2"></div>
+      <div class="flex items-center justify-between gap-3 border-t border-panel-border pt-3 shrink-0">
+        <p class="text-muted text-xs">Los layouts se crean y se editan en el editor.</p>
+        <button id="layout-picker-builder" type="button" class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-panel-hover border border-panel-border text-sm hover:border-accent transition-colors cursor-pointer">Abrir el editor de layouts</button>
+      </div>
+    </div>
+  </dialog>
+
   <script>
     let _layouts = []
     // One card per connected pad, keyed by the player id the server assigned.
@@ -93,6 +118,9 @@
     let _adminSocket = null
     let _reconnect = null
     let _emptyNotice = 'Ningún dispositivo conectado.'
+    // One detail read at a time: the snapshot creates up to eight cards in a row
+    // and every one of them would otherwise ask for the same list.
+    let _detailsPending = false
 
     async function fetchLayouts() {
       try { const res = await fetch('/api/layouts'); _layouts = await res.json(); } catch { _layouts = []; }
@@ -152,10 +180,10 @@
     }
 
     // `layout-builder.js` calls this after saving a layout: the catalogue changed,
-    // so every select on the panel has to offer the new entry.
+    // so every card has to name its layout again against the new list.
     window._refreshLayouts = async () => {
       await fetchLayouts();
-      for (const entry of _pads.values()) refreshLayoutOptions(entry);
+      for (const entry of _pads.values()) paintLayout(entry);
     };
 
     async function fetchStatus() {
@@ -228,30 +256,33 @@
       await refreshConnectInfo();
     }
 
-    async function updateSetting(playerId, key, value) {
+    // Every control patches this device and only this device. The settings route
+    // answers with a `layoutNotice` when the change was applied but not written, so
+    // the card says it instead of promising something a restart would undo. The
+    // answer of a change that saved fine carries no notice at all.
+    async function updateSetting(entry, key, value) {
       try {
         const body = {}; body[key] = value;
-        await fetch(`/api/clients/${playerId}/settings`, {
+        const res = await fetch(`/api/clients/${entry.playerId}/settings`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(body)
         });
+        const data = await res.json().catch(() => null);
+        if (!res.ok) {
+          alert((data && data.error) || 'No se pudo actualizar el ajuste');
+          return;
+        }
+        const notice = data && (data.layoutNotice || data.notice);
+        if (notice) showCardNotice(entry, notice);
       } catch {
         alert('No se pudo actualizar el ajuste');
       }
     }
 
-    // Every caption is created with `textContent`: the panel never inserts a
-    // string it received from a device into the page as markup.
-    function caption(text) {
-      const span = document.createElement('span');
-      span.textContent = text;
-      return span;
-    }
-
-    // A rename can be live and still not survive: the server says so in `notice` when
-    // it could not write the file, or when the device has not introduced itself yet.
-    // The card says it once, beside the name, and lets it fade on its own.
+    // A change can be live and still not survive: the server says so in `notice`
+    // when it could not write the settings file. The card says it once, at the
+    // bottom, and lets it fade on its own.
     function showCardNotice(entry, text) {
       const previous = entry.card.querySelector('.card-notice');
       if (previous) previous.remove();
@@ -263,76 +294,131 @@
       setTimeout(() => notice.remove(), 6000);
     }
 
-    // The name the panel stored for this device, or the automatic label when it has
-    // none. The server has already trimmed it and refused the invalid ones, so an
-    // empty answer here means "forget it".
-    async function saveName(entry, value) {
+    // The card's icons. Each accessory control draws its own state: one element
+    // carries both shapes and CSS shows one, so "on" and "off" differ in drawing
+    // and not only in colour.
+    const SOUND_ICON = '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false" class="toggle-icon"><path d="M4 9.5h3.2L11.5 5v14L7.2 14.5H4z"/><g class="icon-on"><path d="M15 9.2a4 4 0 0 1 0 5.6"/><path d="M18 6.5a8.2 8.2 0 0 1 0 11"/></g><g class="icon-off"><path d="M4 4l16 16"/></g></svg>';
+    const VIBRATION_ICON = '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false" class="toggle-icon"><rect x="8" y="3.5" width="8" height="17" rx="2"/><g class="icon-on"><path d="M4.5 9.5v5"/><path d="M19.5 9.5v5"/></g><g class="icon-off"><path d="M4 4l16 16"/></g></svg>';
+    const INFO_ICON = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="9"/><path d="M12 11v6"/><path d="M12 7.5h.01"/></svg>';
+    const LAYOUT_ICON = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9.5 4v16"/><path d="M9.5 11.5h11.5"/></svg>';
+
+    // One accessory control: an icon and nothing else, so the drawing stays the
+    // protagonist. `title` is the tooltip that explains the control, `aria-label`
+    // its name and `aria-pressed` the state a screen reader announces. The click
+    // only sends the change: what the button shows is what the device reports.
+    function accessoryButton(entry, setting, label, hint, icon) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'shrink-0 inline-flex items-center justify-center w-9 h-9 rounded-lg bg-panel border border-panel-border text-muted hover:border-accent hover:text-text transition-colors cursor-pointer';
+      button.setAttribute('aria-label', label);
+      button.setAttribute('aria-pressed', 'false');
+      button.title = hint;
+      button.innerHTML = icon;
+      button.addEventListener('click', () => {
+        const next = button.getAttribute('aria-pressed') !== 'true';
+        updateSetting(entry, setting, next);
+      });
+      return button;
+    }
+
+    // The catalogue lists `{id, name}`, so the id is the fallback: a layout that was
+    // removed while a device kept it still has something to show.
+    function layoutName(id) {
+      const found = _layouts.find((layout) => layout.id === id);
+      return found ? found.name : id;
+    }
+
+    function paintLayout(entry) {
+      entry.layoutText.textContent = layoutName(entry.layout);
+      renderDeviceTooltip(entry);
+    }
+
+    // The info panel describes the device, not the stream: the name it answers to,
+    // the layout it is using, what its browser reported and the address the server
+    // sees. A field the server has nothing for is left out instead of printed
+    // blank, and the panel is rebuilt only when one of the values changed — the pad
+    // channel calls here on every update, thirty times a second while a stick moves.
+    function renderDeviceTooltip(entry) {
+      const detail = entry.detail;
+      const touchPoints = detail && detail.maxTouchPoints !== null && detail.maxTouchPoints !== undefined
+        ? String(detail.maxTouchPoints)
+        : '';
+      const signature = [entry.label, entry.layout, detail ? detail.platform || '' : '', touchPoints, detail ? 'detail' : 'pending', entry.remoteAddress].join('|');
+      if (signature === entry.tooltipSignature) return;
+      entry.tooltipSignature = signature;
+
+      const rows = [tooltipRow('Nombre', entry.label), tooltipRow('Layout', layoutName(entry.layout))];
+      if (detail) {
+        if (detail.platform) rows.push(tooltipRow('Plataforma', detail.platform));
+        if (touchPoints) rows.push(tooltipRow('Puntos táctiles', touchPoints));
+        rows.push(tooltipRow('iOS', detail.isIOS ? 'Sí' : 'No'));
+      }
+      if (entry.remoteAddress) rows.push(tooltipRow('Dirección', entry.remoteAddress));
+      if (!detail) {
+        // Not a blank line: the server has no report from this device yet, and
+        // saying so is the difference between "unknown" and "empty".
+        const note = document.createElement('p');
+        note.className = 'mt-1 text-muted';
+        note.textContent = 'El dispositivo aún no ha enviado sus datos.';
+        rows.push(note);
+      }
+      entry.tooltip.replaceChildren(...rows);
+    }
+
+    // `/api/clients` is the only route that carries what the browser reported; the
+    // live channel sends the pad state. The panel reads it once when a card
+    // appears, once when a label changes — that is what a device introducing itself
+    // looks like from here — and once the first time a card's info is opened. Never
+    // on a timer: the details only change when the device does.
+    async function loadDeviceDetails() {
+      if (_detailsPending) return;
+      _detailsPending = true;
+      let clients = null;
       try {
-        const res = await fetch(`/api/clients/${entry.playerId}/settings`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ name: value })
-        });
-        const data = await res.json().catch(() => null);
-        if (!res.ok) {
-          alert((data && data.error) || 'No se pudo cambiar el nombre');
-          return;
-        }
-        // The name is applied either way; `notice` is the difference between a name
-        // that will come back and one that will not.
-        if (data && data.notice) showCardNotice(entry, data.notice);
+        const res = await fetch('/api/clients');
+        if (res.ok) clients = await res.json();
       } catch {
-        alert('No se pudo cambiar el nombre');
+        clients = null;
+      }
+      _detailsPending = false;
+      if (!Array.isArray(clients)) return;
+      for (const entry of _pads.values()) {
+        const summary = clients.find((client) => client.playerId === entry.playerId);
+        entry.detail = summary && summary.deviceInfo ? summary.deviceInfo : null;
+        entry.remoteAddress = summary ? summary.remoteAddress : '';
+        renderDeviceTooltip(entry);
       }
     }
 
-    // Pressing the pencil turns the label into an input in place: Enter or losing
-    // focus saves, Escape cancels, and an empty value clears the custom name so the
-    // automatic label comes back. The rest of the card never moves.
-    function startRename(entry) {
-      if (entry.editing) return;
-      const input = document.createElement('input');
-      input.type = 'text';
-      input.maxLength = 24;
-      input.value = entry.name;
-      input.setAttribute('aria-label', 'Nombre del dispositivo');
-      input.className = 'w-40 min-w-0 bg-panel border border-accent/40 rounded-md px-2 py-0.5 text-base text-text text-center outline-none focus:border-accent';
+    // The stream owns the state of the accessory controls: a change made on the
+    // phone, or one this panel sent, comes back as a new pad state and is written
+    // here. Nothing is guessed in between.
+    function setPressed(button, on) {
+      const value = on ? 'true' : 'false';
+      if (button.getAttribute('aria-pressed') !== value) button.setAttribute('aria-pressed', value);
+    }
 
-      entry.editing = true;
-      entry.label.replaceWith(input);
-      input.focus();
-      input.select();
+    // The first use of a card's info panel refreshes what the server knows: a phone
+    // that introduced itself after its card appeared is otherwise invisible here.
+    function revealDeviceDetail(entry) {
+      if (entry.detailSeen) return;
+      entry.detailSeen = true;
+      loadDeviceDetails();
+    }
 
-      let finished = false;
-      const finish = (save) => {
-        if (finished) return;
-        finished = true;
-        entry.editing = false;
-        input.replaceWith(entry.label);
-        if (save) saveName(entry, input.value);
-      };
-
-      input.addEventListener('keydown', (event) => {
-        if (event.key === 'Enter') { event.preventDefault(); finish(true); }
-        else if (event.key === 'Escape') { event.preventDefault(); finish(false); }
+    // The picker lives in `layout-builder.js`, the module that already imports the
+    // grid engine: its miniature is the real layout, drawn by the same engine the
+    // phone renders and scaled down by one CSS transform.
+    function chooseLayout(entry) {
+      if (typeof window.openLayoutPicker !== 'function') return;
+      window.openLayoutPicker({
+        layouts: _layouts,
+        current: entry.layout,
+        onChoose: (id) => {
+          if (id !== entry.layout) updateSetting(entry, 'layout', id);
+        },
+        onBuild: () => createLayoutFor(entry)
       });
-      // Losing focus saves too, which is what makes a click anywhere else behave
-      // like Enter. `finished` is what stops the click that follows Escape from
-      // saving a value the user just cancelled.
-      input.addEventListener('blur', () => finish(true));
-    }
-
-    function option(value, text) {
-      const element = document.createElement('option');
-      element.value = value;
-      element.textContent = text;
-      return element;
-    }
-
-    function refreshLayoutOptions(entry) {
-      if (_layouts.length === 0) return;
-      entry.layoutSelect.replaceChildren(..._layouts.map((layout) => option(layout.id, layout.name)));
-      if (entry.layout) entry.layoutSelect.value = entry.layout;
     }
 
     // `openBuilder` takes an existing layout — `{id, name, areas}` — so the device
@@ -351,77 +437,91 @@
 
     function createCard(pad) {
       const card = document.createElement('div');
-      // The card is a column that fills its cell: the name and the controls keep
-      // their height and the drawing takes what is left. `min-h-0` is what stops a
-      // tall drawing from pushing the card past the row the grid assigned it.
+      // The card is a column that fills its cell: the identity row and the
+      // controls keep their height and the drawing takes what is left. `min-h-0`
+      // is what stops a tall drawing from pushing the card past its row.
       card.className = 'flex flex-col items-center gap-2 p-3 bg-bg border border-panel-border rounded-xl min-h-0';
 
-      const nameRow = document.createElement('div');
-      nameRow.className = 'flex items-center justify-center gap-1.5 shrink-0 min-w-0';
+      // The identity row: the player number in a squircle — a rounded square, not
+      // a circle — filled with the accent gradient, the automatic name as a small
+      // secondary line, and the info control on the right. The drawing is not here.
+      const header = document.createElement('div');
+      header.className = 'flex items-center gap-2 w-full shrink-0 min-w-0';
 
-      const label = document.createElement('span');
-      label.className = 'text-lg font-semibold text-center min-w-0 break-words';
+      const badge = document.createElement('span');
+      badge.className = 'squircle accent-fill shrink-0 flex items-center justify-center text-white text-base font-semibold';
+      badge.textContent = String(pad.playerId);
+      badge.setAttribute('role', 'img');
+      badge.setAttribute('aria-label', `Mando ${pad.playerId}`);
 
-      // The pencil is inline: no extra request, and it inherits the button colour
-      // through `currentColor`. The svg is decorative; the button carries the name.
-      const editName = document.createElement('button');
-      editName.type = 'button';
-      editName.title = 'Cambiar el nombre del dispositivo';
-      editName.setAttribute('aria-label', 'Cambiar el nombre del dispositivo');
-      editName.className = 'shrink-0 p-1 rounded-md text-muted hover:text-text hover:bg-panel-hover transition-colors cursor-pointer';
-      editName.innerHTML = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>';
+      const nameLine = document.createElement('span');
+      nameLine.className = 'flex-1 min-w-0 truncate text-xs text-muted';
+      nameLine.textContent = pad.label;
 
-      nameRow.append(label, editName);
+      const info = document.createElement('div');
+      info.className = 'card-info relative shrink-0';
+      const infoButton = document.createElement('button');
+      infoButton.type = 'button';
+      infoButton.className = 'inline-flex items-center justify-center w-7 h-7 rounded-md bg-panel border border-panel-border text-muted hover:border-accent hover:text-text transition-colors cursor-pointer';
+      infoButton.title = 'Qué sabemos de este dispositivo';
+      infoButton.setAttribute('aria-label', 'Información del dispositivo');
+      infoButton.setAttribute('aria-describedby', `device-info-${pad.playerId}`);
+      infoButton.innerHTML = INFO_ICON;
+
+      // The tooltip ships empty and is filled from `/api/clients`; `aria-hidden`
+      // keeps assistive technology from reading it a second time, because the
+      // button already points at it.
+      const tooltip = document.createElement('div');
+      tooltip.id = `device-info-${pad.playerId}`;
+      tooltip.className = 'card-tooltip';
+      tooltip.setAttribute('role', 'tooltip');
+      tooltip.setAttribute('aria-hidden', 'true');
+      info.append(infoButton, tooltip);
+      header.append(badge, nameLine, info);
 
       const preview = document.createElement('mando-preview');
       preview.className = 'w-full flex-1 min-h-0';
 
       const controls = document.createElement('div');
-      controls.className = 'flex items-center justify-center gap-x-4 gap-y-2 flex-wrap text-sm shrink-0';
+      controls.className = 'flex items-center justify-center gap-2 flex-wrap shrink-0';
 
-      const sound = document.createElement('label');
-      sound.className = 'flex items-center gap-1.5 cursor-pointer select-none';
-      sound.title = 'Activar o desactivar el sonido al pulsar botones';
-      const soundInput = document.createElement('input');
-      soundInput.type = 'checkbox';
-      soundInput.className = 'accent-brand cursor-pointer';
-      soundInput.addEventListener('change', () => updateSetting(pad.playerId, 'soundEnabled', soundInput.checked));
-      sound.append(soundInput, caption('Sonido'));
+      const entry = {
+        card, badge, nameLine, preview, tooltip, info, infoButton,
+        layoutButton: null, layoutText: null, sound: null, vibration: null,
+        label: pad.label, layout: pad.layout, playerId: pad.playerId,
+        detail: null, remoteAddress: '', tooltipSignature: '', detailSeen: false
+      };
 
-      const vibration = document.createElement('label');
-      vibration.className = 'flex items-center gap-1.5 cursor-pointer select-none';
-      vibration.title = 'Activar o desactivar la vibración al pulsar botones';
-      const vibrationInput = document.createElement('input');
-      vibrationInput.type = 'checkbox';
-      vibrationInput.className = 'accent-brand cursor-pointer';
-      vibrationInput.addEventListener('change', () => updateSetting(pad.playerId, 'vibrationEnabled', vibrationInput.checked));
-      vibration.append(vibrationInput, caption('Vibración'));
+      entry.sound = accessoryButton(entry, 'soundEnabled', 'Sonido al pulsar los botones', 'Activar o desactivar el sonido al pulsar los botones', SOUND_ICON);
+      entry.vibration = accessoryButton(entry, 'vibrationEnabled', 'Vibración al pulsar los botones', 'Activar o desactivar la vibración al pulsar los botones', VIBRATION_ICON);
 
-      const layoutLabel = document.createElement('label');
-      layoutLabel.className = 'flex items-center gap-1.5 cursor-pointer select-none';
-      layoutLabel.title = 'Cambiar la disposición de los botones';
-      const layoutSelect = document.createElement('select');
-      layoutSelect.className = 'bg-panel-hover border border-accent/30 rounded-lg px-3 py-1.5 cursor-pointer outline-none hover:border-accent/60 focus:border-accent transition-colors';
-      layoutSelect.addEventListener('change', () => updateSetting(pad.playerId, 'layout', layoutSelect.value));
-      layoutLabel.append(layoutSelect);
+      // The layout control is a button, not a select control: choosing a layout means
+      // seeing it, and a list of names cannot show a disposition.
+      const layoutButton = document.createElement('button');
+      layoutButton.type = 'button';
+      layoutButton.className = 'flex items-center gap-1.5 min-w-0 max-w-40 px-3 py-1.5 rounded-lg bg-panel border border-panel-border text-sm text-muted hover:border-accent hover:text-text transition-colors cursor-pointer';
+      layoutButton.title = 'Elegir la disposición de los botones';
+      layoutButton.setAttribute('aria-label', 'Elegir la disposición de los botones');
+      layoutButton.setAttribute('aria-haspopup', 'dialog');
+      layoutButton.innerHTML = LAYOUT_ICON;
+      const layoutText = document.createElement('span');
+      layoutText.className = 'truncate';
+      layoutButton.append(layoutText);
+      layoutButton.addEventListener('click', () => chooseLayout(entry));
+      entry.layoutButton = layoutButton;
+      entry.layoutText = layoutText;
 
-      // The layout editor belongs to the device it is for, not to the header: the
-      // new layout starts from the one this pad is using.
-      const createLayout = document.createElement('button');
-      createLayout.type = 'button';
-      createLayout.textContent = '+ Crear layout';
-      createLayout.title = 'Crear un layout a partir del que usa este dispositivo';
-      createLayout.className = 'px-3 py-1.5 bg-panel-hover border border-panel-border rounded-lg whitespace-nowrap hover:border-accent transition-colors cursor-pointer';
-
-      const entry = { card, label, preview, soundInput, vibrationInput, layoutSelect, layout: null, playerId: pad.playerId, name: pad.name || '', editing: false };
-      createLayout.addEventListener('click', () => createLayoutFor(entry));
-      editName.addEventListener('click', () => startRename(entry));
-
-      controls.append(sound, vibration, layoutLabel, createLayout);
-      card.append(nameRow, preview, controls);
+      controls.append(entry.sound, entry.vibration, layoutButton);
+      card.append(header, preview, controls);
       document.getElementById('clients-list').appendChild(card);
 
-      refreshLayoutOptions(entry);
+      // The details do not travel on the live channel, so the card reads them once
+      // when it appears and once more the first time its info panel is opened.
+      infoButton.addEventListener('focus', () => revealDeviceDetail(entry));
+      infoButton.addEventListener('pointerenter', () => revealDeviceDetail(entry));
+
+      paintLayout(entry);
+      loadDeviceDetails();
       return entry;
     }
 
@@ -433,20 +533,18 @@
         entry = createCard(pad);
         _pads.set(pad.playerId, entry);
       }
-      entry.layout = pad.layout;
-      entry.name = pad.name || '';
-      // While the field is open it owns the name: a repaint from the stream must not
-      // overwrite what the user is typing.
-      if (!entry.editing) entry.label.textContent = pad.label;
+      // A label that changed is a device that introduced itself — the server builds
+      // the label from what the browser reported — so the details behind it are
+      // worth a second read.
+      const introduced = entry.label !== pad.label;
+      entry.label = pad.label;
+      entry.nameLine.textContent = pad.label;
       entry.preview.state = { buttons: pad.buttons, axes: pad.axes };
-      if (entry.soundInput.checked !== pad.soundEnabled) entry.soundInput.checked = pad.soundEnabled;
-      if (entry.vibrationInput.checked !== pad.vibrationEnabled) entry.vibrationInput.checked = pad.vibrationEnabled;
-      const offered = [...entry.layoutSelect.options].some((element) => element.value === pad.layout);
-      if (offered) {
-        if (entry.layoutSelect.value !== pad.layout) entry.layoutSelect.value = pad.layout;
-      } else {
-        refreshLayoutOptions(entry);
-      }
+      setPressed(entry.sound, pad.soundEnabled);
+      setPressed(entry.vibration, pad.vibrationEnabled);
+      entry.layout = pad.layout;
+      paintLayout(entry);
+      if (introduced) loadDeviceDetails();
       updateEmptyState();
     }
 

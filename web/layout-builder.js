@@ -491,3 +491,173 @@ export function openBuilder(existing) {
 }
 
 window.openBuilder = openBuilder
+
+// ---------------------------------------------------------------------------
+// The layout picker
+//
+// Choosing a layout means seeing it: the select control the panel used to carry
+// could only name layouts, never show one. Every card here draws the real layout
+// with `buildLayout`, the engine the phone renders, and the whole drawing is
+// scaled down with one CSS transform. There is no second representation that
+// could drift from what the device will show.
+// ---------------------------------------------------------------------------
+
+// The size the miniature is drawn at before it is scaled, and the proportion the
+// builder already previews at: twelve columns by six rows, 0.48 as tall as wide.
+const MINIATURE_WIDTH = 288
+const MINIATURE_HEIGHT = Math.round(MINIATURE_WIDTH * 0.48)
+
+// The real layout, at miniature size. `buildLayout` writes `h-dvh`, so the height
+// has to be given here; the width comes with it so the grid fits the stage.
+function miniature(config) {
+  const frame = document.createElement('span')
+  frame.className = 'layout-mini'
+
+  const stage = document.createElement('span')
+  stage.className = 'layout-mini-stage'
+  stage.style.width = `${MINIATURE_WIDTH}px`
+  stage.style.height = `${MINIATURE_HEIGHT}px`
+
+  const drawn = buildLayout(config)
+  drawn.style.width = `${MINIATURE_WIDTH}px`
+  drawn.style.height = `${MINIATURE_HEIGHT}px`
+  drawn.style.pointerEvents = 'none'
+  drawn.setAttribute('aria-hidden', 'true')
+
+  stage.appendChild(drawn)
+  frame.appendChild(stage)
+  return frame
+}
+
+// One transform does the scaling: the drawing keeps its real proportions and its
+// real components, and the frame gets the height the scaled drawing occupies.
+function scaleMiniatures(root) {
+  for (const frame of root.querySelectorAll('.layout-mini')) {
+    const stage = frame.firstElementChild
+    if (!stage) continue
+    const width = frame.clientWidth
+    if (width === 0) continue
+    const scale = width / MINIATURE_WIDTH
+    stage.style.transform = `scale(${scale})`
+    frame.style.height = `${Math.round(MINIATURE_HEIGHT * scale)}px`
+  }
+}
+
+// One choice: the layout's name, the miniature under it, and a mark when this is
+// the layout the device is already using. The mark is a word and a border, not a
+// colour alone.
+function pickerCard(layout, current) {
+  const card = document.createElement('button')
+  card.type = 'button'
+  card.className = 'layout-choice flex flex-col gap-2 p-2 rounded-xl bg-bg border text-left transition-colors cursor-pointer'
+  card.classList.add(layout.id === current ? 'border-accent' : 'border-panel-border')
+  card.setAttribute('data-layout-id', layout.id)
+  if (layout.id === current) card.setAttribute('aria-current', 'true')
+
+  const heading = document.createElement('span')
+  heading.className = 'flex items-center justify-between gap-2 text-sm'
+  const name = document.createElement('span')
+  name.className = 'truncate'
+  name.textContent = layout.name
+  heading.appendChild(name)
+  if (layout.id === current) {
+    const mark = document.createElement('span')
+    mark.className = 'shrink-0 text-xs text-accent'
+    mark.textContent = 'En uso'
+    heading.appendChild(mark)
+  }
+
+  const placeholder = document.createElement('span')
+  placeholder.className = 'layout-mini text-xs text-muted'
+  placeholder.style.display = 'flex'
+  placeholder.style.alignItems = 'center'
+  placeholder.style.justifyContent = 'center'
+  placeholder.textContent = 'Cargando...'
+
+  card.append(heading, placeholder)
+  return card
+}
+
+// Fills the dialog the panel ships, one card per layout, and reports the choice
+// back through `onChoose`. `onBuild` is the secondary action: the editor is where
+// layouts are created, but choosing is why this dialog exists.
+export function openLayoutPicker({ layouts, current, onChoose, onBuild }) {
+  const dialog = document.getElementById('layout-dialog')
+  const grid = document.getElementById('layout-picker-grid')
+  const close = document.getElementById('layout-picker-close')
+  const builder = document.getElementById('layout-picker-builder')
+  if (!dialog || !grid || !close || !builder) return
+
+  const choices = Array.isArray(layouts) ? layouts : []
+  grid.replaceChildren(...choices.map((layout) => pickerCard(layout, current)))
+  if (choices.length === 0) {
+    const empty = document.createElement('p')
+    empty.className = 'text-muted text-sm'
+    empty.textContent = 'No hay layouts disponibles.'
+    grid.replaceChildren(empty)
+  }
+
+  const scale = () => scaleMiniatures(grid)
+  // A dialog that is already open throws on a second `showModal`.
+  if (dialog.open) dialog.close()
+  dialog.showModal()
+  scale()
+  window.addEventListener('resize', scale)
+
+  // Every listener of one opening goes away together: the callbacks close over the
+  // card that opened the dialog, and a stale closure must never answer for it.
+  const controller = new AbortController()
+  const { signal } = controller
+  const finish = () => {
+    controller.abort()
+    window.removeEventListener('resize', scale)
+    if (dialog.open) dialog.close()
+  }
+
+  dialog.addEventListener('close', () => {
+    controller.abort()
+    window.removeEventListener('resize', scale)
+  }, { signal })
+
+  // Escape closes the dialog itself; a click on the backdrop arrives at the
+  // `<dialog>` element, which is what tells it apart from a click on its content.
+  dialog.addEventListener('click', (event) => {
+    if (event.target === dialog) finish()
+  }, { signal })
+
+  close.addEventListener('click', finish, { signal })
+
+  grid.addEventListener('click', (event) => {
+    const card = event.target.closest('.layout-choice')
+    if (!card) return
+    const id = card.getAttribute('data-layout-id')
+    finish()
+    if (typeof onChoose === 'function') onChoose(id)
+  }, { signal })
+
+  builder.addEventListener('click', () => {
+    finish()
+    if (typeof onBuild === 'function') onBuild()
+  }, { signal })
+
+  // The miniatures are fetched after the dialog is on screen, one request per
+  // layout, so a layout saved a moment ago is already offered and nothing is
+  // cached across openings. A layout that cannot be read says so instead of
+  // leaving an empty frame.
+  void Promise.all([...grid.querySelectorAll('.layout-choice')].map(async (card) => {
+    const frame = card.querySelector('.layout-mini')
+    if (!frame) return
+    try {
+      const res = await fetch(`/api/layouts/${encodeURIComponent(card.getAttribute('data-layout-id'))}`)
+      if (!res.ok) throw new Error('layout')
+      frame.replaceWith(miniature(await res.json()))
+    } catch {
+      frame.className = 'layout-mini text-xs text-danger'
+      frame.textContent = 'No se pudo cargar la vista previa.'
+    }
+  })).then(() => {
+    if (dialog.open) scale()
+  })
+}
+
+window.openLayoutPicker = openLayoutPicker

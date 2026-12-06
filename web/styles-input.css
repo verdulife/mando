@@ -18,6 +18,13 @@
     U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
 }
 
+/* Scrollbars, native controls and dialog chrome follow the dark scheme. Without
+   this the browser paints the layout picker's scrollbar with its light theme,
+   which is a bright strip across a near-black panel. */
+html {
+  color-scheme: dark;
+}
+
 @theme {
   --color-bg: #0a0a0a;
   --color-panel: #151515;
@@ -132,6 +139,16 @@
     grid-auto-rows: minmax(20rem, 1fr);
   }
 
+  /* Any surface that scrolls: thin, and coloured from the palette. `color-scheme:
+     dark` is set on the root and darkens native scrollbars where the engine honours
+     it, but the default bar is still a bright strip on some engines, and this page
+     is near-black. Naming the colours leaves nothing to the engine's theme. */
+  #clients-list,
+  #layout-picker-grid {
+    scrollbar-width: thin;
+    scrollbar-color: var(--color-panel-border) transparent;
+  }
+
   /* Filled accent surfaces. One rule, so no filled surface can drift from the
      rest: the panel's buttons ask for this class instead of repeating a gradient.
      The light stop is #5d6972 and not `--color-accent-light`, because a white
@@ -206,5 +223,95 @@
 
   .connect-dialog::backdrop {
     background: rgb(0 0 0 / 0.7);
+  }
+
+  /* The identity mark of a device card: a rounded square, not a circle, filled
+     with the accent gradient. A radius of roughly a third of the side is what
+     makes the corners read as a squircle at any size. */
+  .squircle {
+    width: 2.25rem;
+    height: 2.25rem;
+    border-radius: 34%;
+  }
+
+  /* The info panel of a card: the header's pill tooltip, anchored under the
+     control that owns it. Out of the layout, never capturing the pointer, and
+     opened by hover or by keyboard focus. It never opens empty: a card always
+     knows at least the name and the layout the device is using. */
+  .card-tooltip {
+    position: absolute;
+    top: 100%;
+    right: 0;
+    z-index: 30;
+    margin-top: 0.5rem;
+    min-width: 11rem;
+    max-width: min(16rem, calc(100vw - 3rem));
+    padding: 0.5rem 0.75rem;
+    border: 1px solid var(--color-panel-border);
+    border-radius: 0.5rem;
+    background: var(--color-panel);
+    color: var(--color-muted);
+    font-size: 0.75rem;
+    line-height: 1.6;
+    box-shadow: 0 12px 32px rgb(0 0 0 / 0.45);
+    pointer-events: none;
+    opacity: 0;
+    visibility: hidden;
+    transform: translateY(-0.25rem);
+    transition: opacity 120ms ease-out, transform 120ms ease-out, visibility 120ms;
+  }
+
+  .card-info:hover .card-tooltip,
+  .card-info:focus-within .card-tooltip {
+    opacity: 1;
+    visibility: visible;
+    transform: none;
+  }
+
+  /* The accessory toggles draw their state instead of colouring it: the shared
+     icon carries both a wave and a slash and CSS shows one, so "on" and "off" are
+     different shapes and the state reads without relying on colour. */
+  .toggle-icon .icon-on {
+    display: none;
+  }
+
+  [aria-pressed='true'] > .toggle-icon .icon-on {
+    display: block;
+  }
+
+  [aria-pressed='true'] > .toggle-icon .icon-off {
+    display: none;
+  }
+
+  /* The layout picker is a native modal too, centred for the same reason as the
+     connect dialog: the reset above zeroes the margin the user agent centres it
+     with. */
+  .layout-dialog {
+    @apply m-auto;
+  }
+
+  .layout-dialog::backdrop {
+    background: rgb(0 0 0 / 0.7);
+  }
+
+  /* The miniature: the real layout rendered by the phone's grid engine at a fixed
+     stage size, with one transform scaling it down. The frame only clips and
+     gives the scaled drawing the room it occupies. */
+  .layout-mini {
+    position: relative;
+    display: block;
+    width: 100%;
+    aspect-ratio: 25 / 12;
+    overflow: hidden;
+    border-radius: 0.5rem;
+    background: #000;
+  }
+
+  .layout-mini-stage {
+    position: absolute;
+    top: 0;
+    left: 0;
+    transform-origin: top left;
+    pointer-events: none;
   }
 }

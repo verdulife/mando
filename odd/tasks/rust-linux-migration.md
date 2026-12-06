@@ -63,6 +63,7 @@ compartidas, que es lo que hace válida esta afirmación.
 | T18 | Cabecera del panel, remate: el panel de datos de la píldora de estado (dirección, mDNS, versión y número de mandos) en hover y en foco, y el control de añadir con la palabra visible `Añadir` | S1 | inline | ✔ L43 |
 | T19 | Palabra del producto en Orbitron y acento de acero: la rampa del casco como tokens, el degradado del marcador en el logo y en los rellenos de acento, con la etiqueta blanca por encima de AA | S1 | inline | ✔ L44 |
 | T20 | Nombre por dispositivo: lápiz en cada tarjeta, campo en el sitio, validación en el servidor y persistencia junto al layout | S1 | inline | ✔ L45, L46 |
+| T21 | Tarjeta de dispositivo rediseñada y selector de layouts como modal con miniaturas: el número en un squircle, el nombre como línea secundaria, el panel de información del dispositivo, sonido y vibración como iconos con el estado dibujado, y cada layout dibujado por el motor de rejilla real | S1 | inline | ✔ L47 |
 
 ## Log
 
@@ -3188,3 +3189,140 @@ nadie puede ver: `clean_name()` solo rechazaba caracteres de control, así que u
   3 de logo, 2 de mando, 3 de rumble, 6 de status, 1 de avisos, **25 de WebSocket**
   —los 22 de L45 más los 3 nuevos—), con `fmt --all --check` y
   `clippy --workspace --all-targets -- -D warnings` limpios.
+
+**L47 (T21: la tarjeta identifica por número y el layout se elige viéndolo, 2026-12-06):**
+la tarjeta deja de ser un titular con un lápiz y pasa a identificar el mando por su
+número; el nombre se vuelve una línea secundaria, el renombrado desaparece del panel
+—el servidor no se toca— y el `<select>` de layouts se sustituye por un modal que
+enseña cada layout tal y como lo verá el teléfono.
+
+- **La tarjeta, en tres piezas.** Cabecera, dibujo y accesorios, en una columna que
+  sigue llenando su celda (`card.className` con `min-h-0`, como estaba). La cabecera
+  lleva a la izquierda un *squircle* —`.squircle` en la capa de componentes:
+  `2.25rem` de lado y `border-radius: 34%`, que es la proporción que lo separa de un
+  círculo— relleno con `.accent-fill`, el mismo degradado de acero de L44, con
+  **solo el número de jugador** en blanco; el número es además su nombre accesible
+  (`role="img"`, `aria-label="Mando N"`). El nombre automático (`pad.label`) va como
+  línea secundaria (`text-xs text-muted truncate`) entre el squircle y el icono de
+  información. El `mando-preview` sigue en el centro (`w-full flex-1 min-h-0`) y los
+  accesorios debajo. No se toca ni el marcado de la app del móvil ni la rejilla: la
+  forma por número de mandos y el desplazamiento a partir del noveno siguen siendo
+  los de T17.
+- **El renombrado, fuera del panel.** Se eliminan `editName`, `startRename`,
+  `saveName`, el helper `caption()` y el estado `entry.editing`/`entry.name`. El
+  servidor no cambia: `name`, `clean_name()`, `remember_name()` y sus tests de
+  `config`, `session`, `websocket` y `admin` siguen intactos y sin usar desde el
+  panel. `pad.label` ya resuelve nombre propio → plataforma → `iOS` → `Mando N`, así
+  que un nombre guardado antes de este cambio se sigue leyendo como etiqueta.
+- **El panel de información.** Un `<button>` de 1.75 rem con icono `i`, nombre
+  accesible «Información del dispositivo», `title` y `aria-describedby` hacia el
+  panel, y el panel con `role="tooltip"` y `aria-hidden="true"`, el mismo patrón que
+  la píldora de estado de L43. Lo que enseña, y solo lo que el servidor sabe de
+  verdad: **Nombre** (la etiqueta), **Layout** (el nombre del catálogo, con el id
+  como respaldo), **Plataforma** (la que reportó el navegador), **Puntos táctiles**,
+  **iOS** («Sí»/«No») y **Dirección** (la que ve el servidor). Un campo vacío o
+  nulo se omite en lugar de imprimirse en blanco; mientras no hay informe del
+  dispositivo, el panel añade una sola nota: «El dispositivo aún no ha enviado sus
+  datos.». Se reconstruye solo cuando cambia la firma de esos valores, porque el
+  canal de pads llama en cada actualización (30 Hz con un stick en movimiento).
+- **De dónde salen esos datos.** `PadView`, lo único que viaja por `/ws/admin`, no
+  publica `device_info`; ampliarlo obligaría a tocar `crates/mando-server/src/admin.rs`
+  y `session.rs`, fuera de este slice. `GET /api/clients` ya devuelve `ClientSummary`
+  con `deviceInfo` completo (`platform`, `maxTouchPoints`, `isIOS`, `userAgent`) y
+  `remoteAddress`, así que el panel lo lee de ahí y **no** se toca el servidor. Tres
+  lecturas y nunca un temporizador: una al crear cada tarjeta (una sola petición para
+  el snapshot entero, con la bandera `_detailsPending`), otra cuando cambia la
+  etiqueta —que es exactamente lo que se ve desde el panel cuando un dispositivo se
+  identifica— y otra la primera vez que se abre el panel de información de una
+  tarjeta. El canal sigue mandando `pads`/`pad`/`gone` y repintando por pad.
+- **Los accesorios, sin texto.** Dos `<button>` de 2.25 rem con solo un SVG
+  `stroke="currentColor"`, `aria-label` («Sonido al pulsar los botones», «Vibración al
+  pulsar los botones»), `title` con la explicación y `aria-pressed` con el estado. El
+  icono es **uno compartido** que lleva los dos dibujos dentro: en sonido, el cuerpo
+  del altavoz con dos ondas `<g class="icon-on">` o el mismo cuerpo con una barra
+  diagonal `<g class="icon-off">`; en vibración, el teléfono con dos ondas a los
+  lados o el teléfono con la barra. El CSS de la capa de componentes enseña uno de
+  los dos según `[aria-pressed='true']`, así que encendido y apagado son **dibujos
+  distintos**, no dos colores. El clic solo manda el cambio: el botón no se pinta a
+  sí mismo, enseña lo que el dispositivo reporta en el siguiente `pad`.
+- **El selector de layouts.** El `<select>` se va; en su lugar, un `<button>` con
+  icono de rejilla, el nombre del layout en uso y `aria-haspopup="dialog"`. Abre
+  `#layout-dialog`, un `<dialog>` nativo que el panel sirve vacío (como el de
+  conectar) y que `web/layout-builder.js` rellena en cada apertura: una tarjeta por
+  layout del catálogo (`/api/layouts`), con el nombre y la miniatura. El layout en
+  uso se marca con la palabra «En uso», `aria-current="true"` y el borde de acento:
+  no depende del color. La miniatura es **el layout real**: `buildLayout(config)` de
+  `components/grid-engine.js`, el motor que renderiza el teléfono, montado en un
+  escenario de 288 × 138 px (la proporción 0.48 que ya usa el editor) y escalado con
+  un único `transform: scale(ancho/288)` con `transform-origin: top left`; el marco
+  solo recorta y toma la altura escalada. El cuerpo de cada layout se pide a
+  `/api/layouts/{id}` en cada apertura (sin caché, para que un layout recién guardado
+  ya aparezca); uno que no se pueda leer dice «No se pudo cargar la vista previa.» en
+  vez de dejar un hueco. `layout-builder.js` ya importaba el motor y registraba los
+  componentes, así que el selector vive ahí y el panel solo llama a
+  `window.openLayoutPicker`; el script inline del panel sigue siendo clásico.
+- **Elegir y cerrar.** Elegir una tarjeta cierra el modal (`finish()`: aborta el
+  `AbortController` de esa apertura, quita el `resize`, cierra el diálogo) y después
+  manda el patch de ese dispositivo con `POST /api/clients/:id/settings`; si la
+  respuesta trae `layoutNotice` o `notice` —el cambio se aplicó pero no se pudo
+  escribir— la tarjeta lo dice con `showCardNotice`, que ya existía para el nombre.
+  Cerrar se puede por la ✕, por Escape (lo cierra el navegador y el evento `close`
+  limpia los listeners) y por clic en el fondo (llega al propio `<dialog>`). El
+  editor queda como acción secundaria: «Abrir el editor de layouts» cierra el modal y
+  abre `openBuilder` con el layout del dispositivo, que es lo que hacía
+  `createLayoutFor` antes desde la tarjeta.
+- **Tests.** `crates/mando-server/tests/assets.rs`: el test del lápiz de L45 se
+  retira —su sujeto ya no existe; el renombrado del servidor conserva sus tests— y
+  entran tres, con un helper `must_carry()`, cada uno por debajo del límite de
+  `too_many_lines` de clippy:
+  `admin_card_identity_is_a_squircle_and_the_tooltip_describes_the_device` (squircle
+  con el número, nombre secundario, icono de información, las filas del panel con
+  `/api/clients` y el campo vacío omitido, y las reglas `.squircle`/`.card-tooltip`
+  en la hoja),
+  `admin_card_accessories_are_icons_that_draw_their_state` (`aria-pressed`, `title`,
+  `aria-label`, los grupos `icon-on`/`icon-off`, ni `caption('Sonido')` ni
+  `caption('Vibración')`, y las tres reglas de conmutación en la hoja) y
+  `admin_card_opens_the_layout_picker_and_the_old_controls_are_gone` (el diálogo y
+  sus ids, el módulo con `showModal()`, `buildLayout(config)`, `aria-current`, el
+  escalado, `onBuild`; nada de `editName`, `startRename`, `saveName`, `<select>`,
+  `<option>` ni `layoutSelect`; y siguen `pads`/`pad`/`gone`, `showCardNotice` y los
+  ids del panel).
+- **Rojos observados.** Los tres ejecutados contra `HEAD` en una copia temporal
+  (nunca commiteada), con el archivo de tests nuevo: el de identidad falla en «the
+  card's identity must be a squircle with the accent gradient», el de accesorios en
+  «the accessory controls are icons that draw their state: aria-pressed is missing»
+  y el del selector en «the pencil, the field and the old select are gone: editName
+  is still there». En el árbol con el cambio, los 19 de estáticos y QR están verdes.
+- **CSS y caché.** `./web/build-css.sh` regenerado (motor Tailwind 4.3.5 de
+  `.css-engine/`); `web/styles.css` =
+  `a744fe47e901f2e8206c21cb114d9b477042f2c42b5795ddf5ff08160e895340`. `CACHE_NAME`
+  sube de `mando-v15` a `mando-v16`: la hoja y el panel cambian y el service worker
+  los sirve caché primero. `node --check` limpio en `web/sw.js`, en
+  `web/layout-builder.js` y en el script inline de `web/admin.html`, extraído a un
+  fichero temporal.
+- **Discrepancias y restos.** (1) El panel de información no puede leer
+  `device_info` del canal en vivo: se resuelve con `GET /api/clients`, como se
+  explica arriba. (2) `buildLayout` escribe `id="app"` en su raíz, así que el modal
+  tiene un id repetido por miniatura; nada consulta `#app` en `web/` (comprobado con
+  `grep`) y tocar `grid-engine.js` afectaría a la app del móvil, así que se acepta.
+  (3) `web/build-css.sh` recorre todo el repositorio por diseño, así que este mismo
+  registro puede añadir utilidades: si un nuevo `git diff --stat web/styles.css`
+  aparece tras editar documentación, hay que regenerar.
+- **Sin probar, por no haber navegador.** Nada visual del rediseño: que el squircle
+  se lea como cuadrado redondeado y no como píldora a 2.25 rem, que el nombre
+  truncado no desaparezca en tarjetas estrechas, que el panel de información no
+  quede recortado por el `overflow: hidden` de la rejilla en la última fila, que su
+  revelado por `:hover`/`:focus-within` se use en un portátil, y que la miniatura sea
+  legible a 288 px escalada a la columna de una tarjeta del modal (tres columnas en
+  escritorio, dos en pantalla estrecha) y que los `clamp()` de los componentes
+  aguanten la escala. Tampoco se ha abierto en un iPad: el panel es de escritorio y
+  `:hover` no existe allí, aunque el foco de teclado sigue funcionando. La app del
+  móvil comparte hoja y no se ha abierto.
+- **Verificación.** `cargo run -p xtask -- ci` verde con **279 tests** (25
+  `mando-app`, 5 de AppImage, 11 de instalador, 1 de sonda real, 24 `mando-core`,
+  24 `mando-input`, 9 de integración de `mando-input`, 91 unitarios de
+  `mando-server`, 9 de admin, **19 de estáticos y QR** —los 17 de `HEAD`, menos el
+  del lápiz, más los 3 nuevos—, 8 de descubrimiento, 3 de `health`, 10 de layouts,
+  3 de logo, 2 de mando, 3 de rumble, 6 de status, 1 de avisos, 25 de WebSocket), con
+  `fmt --all --check` y `clippy --workspace --all-targets -- -D warnings` limpios y
+  sin ningún `#[allow]` nuevo.

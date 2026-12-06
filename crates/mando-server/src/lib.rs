@@ -588,12 +588,24 @@ async fn static_asset(Path(path): Path<String>) -> Response {
 }
 
 /// Builds a `200` with the asset at `path`, or a bare `404`.
+///
+/// `no-cache` and not a long `max-age`: the assets carry no version in their URL,
+/// so a browser that cached `styles.css` heuristically keeps serving the old sheet
+/// after an upgrade and the panel looks unchanged until a hard reload. Revalidating
+/// costs one conditional-free refetch of a 24 KB file served from memory.
 fn asset_response(path: &str) -> Response {
     let Some(asset) = assets::get(path) else {
         debug!(path, "estático no encontrado");
         return StatusCode::NOT_FOUND.into_response();
     };
-    ([(header::CONTENT_TYPE, asset.content_type)], asset.bytes).into_response()
+    (
+        [
+            (header::CONTENT_TYPE, asset.content_type),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        asset.bytes,
+    )
+        .into_response()
 }
 
 /// Query string of `/api/qr`.
