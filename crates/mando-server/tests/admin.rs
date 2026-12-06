@@ -217,6 +217,26 @@ async fn get_json(server: &Server, path: &str) -> Value {
     serde_json::from_slice(&body).unwrap()
 }
 
+/// Polls `/api/clients` until the roster has four clients, or fails after
+/// [`TIMEOUT`].
+///
+/// The release happens on the server's own task, so the poll is what waits for it
+/// instead of a guessed sleep that would either be slow or flaky.
+async fn wait_for_four_clients(server: &Server) -> Value {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let clients = get_json(server, "/api/clients").await;
+        if clients.as_array().is_some_and(|list| list.len() == 4) {
+            return clients;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the roster never dropped to four clients: {clients}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// The six axes, as the panel expects them.
 fn neutral_axes() -> Value {
     json!({
@@ -337,6 +357,88 @@ async fn a_disconnected_pad_sends_gone() {
 
     let gone = next_matching(&mut admin, |message| message["type"] == "gone").await;
     assert_eq!(gone["playerId"], 1);
+}
+
+/// Red when `/api/clients` reports the stored player id as the number: with five
+/// pads connected and the fourth gone the roster reads 1, 2, 3, 5 instead of
+/// 1, 2, 3, 4. Red too if the surviving identifiers moved, because they are the
+/// identity the stream and the settings calls use.
+#[tokio::test]
+async fn a_disconnect_renumbers_the_roster_without_moving_identifiers() {
+    let server = start().await;
+    let mut phones = Vec::new();
+    for _ in 0..5 {
+        phones.push(connect_phone(server.port).await);
+    }
+
+    // The fourth leaves, so the roster keeps ids 1, 2, 3 and 5.
+    let (fourth, fourth_id) = phones.remove(3);
+    assert_eq!(fourth_id, 4);
+    drop(fourth);
+
+    let clients = wait_for_four_clients(&server).await;
+    let clients = clients.as_array().expect("clients is a list");
+    assert_eq!(
+        clients
+            .iter()
+            .map(|client| client["playerId"].as_u64().expect("playerId"))
+            .collect::<Vec<_>>(),
+        [1, 2, 3, 5],
+        "the identifiers are stable: the fifth keeps its id"
+    );
+    assert_eq!(
+        clients
+            .iter()
+            .map(|client| client["number"].as_u64().expect("number"))
+            .collect::<Vec<_>>(),
+        [1, 2, 3, 4],
+        "the numbers a person reads are contiguous"
+    );
+}
+
+/// Red when a `gone` closes the hole in the roster but not on the panel: the
+/// cards already on screen keep numbers 3, 4 and 5 while the person should read
+/// 2, 3 and 4. Green when the socket receives a `pad` for every pad whose number
+/// moved, so the panel repaints without a reload.
+#[tokio::test]
+async fn a_disconnect_renumbers_the_open_panel_over_the_live_channel() {
+    let server = start().await;
+    let mut phones = Vec::new();
+    for _ in 0..5 {
+        phones.push(connect_phone(server.port).await);
+    }
+
+    let mut admin = connect_admin(server.port).await;
+    let snapshot = next_json(&mut admin).await;
+    assert_eq!(snapshot["type"], "pads");
+    let numbers: Vec<u64> = snapshot["pads"]
+        .as_array()
+        .expect("pads is a list")
+        .iter()
+        .map(|pad| pad["number"].as_u64().expect("number"))
+        .collect();
+    assert_eq!(numbers, [1, 2, 3, 4, 5]);
+
+    // The second leaves, so the pads behind it move up one: ids 3, 4 and 5 become
+    // numbers 2, 3 and 4 and the panel has to be told.
+    let (second, second_id) = phones.remove(1);
+    assert_eq!(second_id, 2);
+    drop(second);
+
+    let gone = next_matching(&mut admin, |message| message["type"] == "gone").await;
+    assert_eq!(gone["playerId"], 2);
+
+    let moved: [(u64, u64); 3] = [(3, 2), (4, 3), (5, 4)];
+    for (player_id, number) in moved {
+        let pad = next_matching(&mut admin, |message| {
+            message["type"] == "pad"
+                && message["playerId"] == player_id
+                && message["number"] == number
+        })
+        .await;
+        assert_eq!(pad["playerId"], player_id, "the id must not move");
+        assert_eq!(pad["number"], number, "the number is the new position");
+    }
 }
 
 /// Red when every axis event becomes a message: the phone sends one per pointer

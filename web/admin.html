@@ -428,6 +428,17 @@
       }
     }
 
+    // The number on the squircle is the pad's position in the roster, not the
+    // identity the stream addresses: the server numbers 1..N by position, so a
+    // disconnect closes its hole and every pad behind it moves up one. Both the
+    // card that appears and the card that is already on screen are painted here,
+    // which is what lets a live `pad` message correct a stale number.
+    function paintNumber(badge, number) {
+      badge.className = `squircle squircle--${((number - 1) % 8) + 1} shrink-0 flex items-center justify-center text-base font-semibold`;
+      badge.textContent = String(number);
+      badge.setAttribute('aria-label', `Mando ${number}`);
+    }
+
     function createCard(pad) {
       const card = document.createElement('div');
       // The card is a column that fills its cell: the identity row and the
@@ -446,10 +457,8 @@
       header.className = 'flex items-center justify-between gap-2 w-full shrink-0 min-w-0';
 
       const badge = document.createElement('span');
-      badge.className = `squircle squircle--${((pad.playerId - 1) % 8) + 1} shrink-0 flex items-center justify-center text-base font-semibold`;
-      badge.textContent = String(pad.playerId);
+      paintNumber(badge, pad.number);
       badge.setAttribute('role', 'img');
-      badge.setAttribute('aria-label', `Mando ${pad.playerId}`);
 
       const info = document.createElement('div');
       info.className = 'card-info relative shrink-0';      const infoButton = document.createElement('button');
@@ -480,7 +489,7 @@
       const entry = {
         card, badge, preview, tooltip, info, infoButton,
         layoutButton: null, layoutText: null, sound: null, vibration: null,
-        label: pad.label, layout: pad.layout, playerId: pad.playerId,
+        label: pad.label, layout: pad.layout, playerId: pad.playerId, number: pad.number,
         detail: null, remoteAddress: '', tooltipSignature: '', detailSeen: false
       };
 
@@ -524,6 +533,13 @@
       if (!entry) {
         entry = createCard(pad);
         _pads.set(pad.playerId, entry);
+      }
+      // A number that changed is a hole that closed somewhere ahead of this pad, so
+      // the card repaints its identity; the map stays keyed by `playerId`, which is
+      // the identity the server keeps stable.
+      if (entry.number !== pad.number) {
+        entry.number = pad.number;
+        paintNumber(entry.badge, pad.number);
       }
       // A label that changed is a device that introduced itself — the server builds
       // the label from what the browser reported — so the details behind it are

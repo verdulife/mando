@@ -64,6 +64,7 @@ compartidas, que es lo que hace válida esta afirmación.
 | T19 | Palabra del producto en Orbitron y acento de acero: la rampa del casco como tokens, el degradado del marcador en el logo y en los rellenos de acento, con la etiqueta blanca por encima de AA | S1 | inline | ✔ L44 |
 | T20 | Nombre por dispositivo: lápiz en cada tarjeta, campo en el sitio, validación en el servidor y persistencia junto al layout | S1 | inline | ✔ L45, L46 |
 | T21 | Tarjeta de dispositivo rediseñada y selector de layouts como modal con miniaturas: el número en un squircle, el nombre como línea secundaria, el panel de información del dispositivo, sonido y vibración como iconos con el estado dibujado, y cada layout dibujado por el motor de rejilla real | S1 | inline | ✔ L47 |
+| T22 | Mandos numerados por posición: el número que se lee es 1..N (campo derivado `number`), `playerId` sigue siendo la identidad, el panel repinta tras un desconectado y el saludo conserva el número del momento | S1 | inline | ✔ L48 |
 
 ## Log
 
@@ -3326,3 +3327,73 @@ enseña cada layout tal y como lo verá el teléfono.
   3 de logo, 2 de mando, 3 de rumble, 6 de status, 1 de avisos, 25 de WebSocket), con
   `fmt --all --check` y `clippy --workspace --all-targets -- -D warnings` limpios y
   sin ningún `#[allow]` nuevo.
+
+**L48 (T22: los mandos se numeran por posición y el hueco de un desconectado se cierra, 2026-12-06):**
+el número que una persona lee deja de ser el identificador y pasa a ser la posición
+en el roster, continua por construcción; `playerId` no se toca.
+
+- **Dónde se calcula `number`.** `ClientSummary` y `PadView` estrenan `number: u8`, y
+  `Session::summary(number)`/`Session::view(number)` lo reciben hecho: una sesión no
+  sabe quién tiene delante. Lo calcula `SessionManager` en el único sitio donde el
+  roster está ordenado: `summaries()` y `views()` recorren `entries` con `enumerate()`
+  y pasan `display_number(index)` —índice más uno, saturado a `u8::MAX`, inalcanzable
+  porque el roster no puede pasar de 255 identificadores—. No se guarda ni se
+  persiste: una copia almacenada se quedaría con el número de cuando el cliente
+  entró. Para las lecturas de un solo mando (`/ws/admin` incremental y el resumen de
+  `update_settings`) hay tres derivados: `number_of(player_id)` cuenta las claves
+  anteriores o iguales en el `BTreeMap`, y `view_of`/`summary_of` lo combinan con la
+  sesión.
+- **Qué lee el panel de `number`.** `paintNumber(badge, number)` pinta el texto del
+  squircle, el slot de paleta (`squircle--${((number - 1) % 8) + 1}`) y su
+  `aria-label` («Mando N»). La tarjeta sigue en `_pads` con clave `playerId`, que es
+  la identidad que direccionan el stream y las llamadas de ajustes; los ids del
+  tooltip (`device-info-${pad.playerId}`) también siguen en `playerId` porque son
+  identidad, no número.
+- **El repintado tras un desconectado.** En el bucle de `admin::serve`, tras enviar
+  `gone` y borrar la entrada de `sent`, se llama a `resync`. Su comparación está
+  indexada por `playerId` y compara el `PadView` entero, `number` incluido, así que
+  emite un `pad` exactamente para los mandos que se movieron —todos los que estaban
+  detrás del hueco— y ninguno para los que no. Se eligió eso en lugar de reenviar
+  todos los restantes porque la comparación ya sabe cuáles cambiaron y así queda una
+  sola regla de repintado; el panel acepta las dos. `applyPad` compara
+  `entry.number !== pad.number` y repinta el squircle, de modo que el `pad` llega a
+  la tarjeta ya dibujada sin recargar.
+- **El saludo.** `Session::hello(number)` usa el número de ese instante —el que el
+  roster da al entrar—, y el comentario deja escrito que un mando que después sube de
+  5 a 4 conserva el saludo viejo y que eso se acepta: el teléfono no vuelve a mostrar
+  su número y anunciarlo costaría un tipo de mensaje nuevo. En la práctica un mando
+  nuevo toma el hueco más bajo con todos los anteriores ocupados, así que al entrar
+  su número coincide con su id.
+- **Tests.** Cuatro, cada uno con su entorno rojo escrito en el comentario: (1)
+  unitario `the_roster_numbers_pads_by_position_and_keeps_their_ids`, con ids 1, 2, 3
+  y 5 tras liberar el 4, exige números 1, 2, 3, 4 tanto en `summaries()` como en
+  `views()`; (2) `a_disconnect_renumbers_the_roster_without_moving_identifiers`, cinco
+  teléfonos reales, se cierra el cuarto y `/api/clients` devuelve ids 1, 2, 3, 5 con
+  números 1, 2, 3, 4; (3)
+  `a_disconnect_renumbers_the_open_panel_over_the_live_channel`, panel abierto, se
+  cierra el segundo y llegan `gone` del 2 y `pad` para 3→2, 4→3 y 5→4; (4)
+  `admin_card_numbers_by_roster_position_and_keys_cards_by_player_id`, el marcado
+  sirve el número por posición y la clave `playerId`. Rojos observados contra `HEAD`
+  en una copia temporal: los dos de integración fallan en «number» al no existir el
+  campo en el JSON, el de marcado en «function paintNumber(badge, number) is
+  missing», y el unitario no compila (`no field number on type PadView`, `no field
+  number on type &PadView`). En el árbol con el cambio, 92 unitarios de `mando-server`
+  (uno nuevo), 11 de admin (dos nuevos) y 21 de estáticos y QR (uno nuevo) verdes.
+- **CSS y caché.** No se tocó ninguna clase, así que `web/styles.css` no se regenera
+  (`git diff --stat web/styles.css` vacío). `CACHE_NAME` sube de `mando-v21` a
+  `mando-v22`. `node --check` limpio en `web/sw.js` y en el script inline de
+  `web/admin.html`, extraído a un temporal.
+- **Discrepancia conocida.** El nombre automático (`PadView.label`, la línea
+  secundaria de la tarjeta) sigue saliendo de `format!("Mando {player_id}")` en
+  `Session::label()`: el encargo enumeraba squircle, paleta, `aria-label` y saludo, y
+  `label` es el nombre del dispositivo, no la posición. Con un hueco cerrado, un
+  mando con id 5 y número 4 se lee «4» en el squircle y «Mando 5» debajo. Queda
+  anotado para que se decida pasarlo a `number` o dejarlo.
+- **Verificación.** `cargo run -p xtask -- ci` verde con **284 tests** (25
+  `mando-app`, 5 de AppImage, 11 de instalador, 1 de sonda real, 24 `mando-core`,
+  24 `mando-input`, 9 de integración de `mando-input`, 92 unitarios de
+  `mando-server`, 11 de admin, 21 de estáticos y QR, 8 de descubrimiento, 3 de
+  `health`, 10 de layouts, 3 de logo, 2 de mando, 3 de rumble, 6 de status, 1 de
+  avisos, 25 de WebSocket), con `fmt --all --check` y
+  `clippy --workspace --all-targets -- -D warnings` limpios y sin ningún `#[allow]`
+  nuevo. El árbol se deja sin commitear por indicación del encargo.

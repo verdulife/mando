@@ -839,7 +839,7 @@ async fn update_settings(
     };
     let saved = persist_settings(&mut state.config, pending);
 
-    let summary = state.sessions.get(player_id).map(Session::summary);
+    let summary = state.sessions.summary_of(player_id);
     let delivered = state.sessions.send_settings(player_id);
     drop(state);
     // A panel shows these three settings and the device name, and it is not polling
@@ -907,7 +907,15 @@ async fn handle_socket(socket: WebSocket, shared: Shared, remote_address: String
 
     let hello = {
         let state = lock(&shared);
-        state.sessions.get(player_id).map(Session::hello)
+        let number = state.sessions.number_of(player_id);
+        // The greeting names the pad by the number it has right now. It is sent
+        // once; a pad that later moves up keeps this sentence, and the phone has
+        // nothing else to update because it never displays its number again.
+        state
+            .sessions
+            .get(player_id)
+            .zip(number)
+            .map(|(session, number)| session.hello(number))
     };
     if let Some(hello) = hello {
         let _ = sender.send(Message::Text(hello.to_json().into())).await;

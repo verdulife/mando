@@ -853,8 +853,8 @@ async fn admin_card_identity_is_a_squircle_and_the_tooltip_describes_the_device(
         "one shared gradient for every pad is exactly what the palette replaced"
     );
     assert!(
-        body.contains("badge.textContent = String(pad.playerId)"),
-        "the squircle carries the player number and nothing else"
+        body.contains("badge.textContent = String(number)"),
+        "the squircle carries the roster number and nothing else"
     );
     assert!(
         body.contains("badge.setAttribute('role', 'img')"),
@@ -1107,4 +1107,56 @@ async fn admin_card_opens_the_layout_picker_and_the_old_controls_are_gone() {
     ] {
         assert!(body.contains(id), "the panel still needs {id}");
     }
+}
+
+/// Red in the tree this test was written against, where the squircle was painted
+/// from `playerId`: with ids 1, 2, 3 and 5 on screen a person read 1, 2, 3, 5.
+/// Green only when the squircle's text, its palette slot and its accessible name
+/// come from `number`, an open card repaints that number from a live `pad`, and
+/// the map of cards stays keyed by the stable `playerId`.
+#[tokio::test]
+async fn admin_card_numbers_by_roster_position_and_keys_cards_by_player_id() {
+    let page = get("/admin").await;
+    assert_eq!(page.status, StatusCode::OK);
+    let body = page.text();
+
+    // The number is the position, and every visible reading of it comes from there.
+    must_carry(
+        &body,
+        "the squircle is painted from the roster position",
+        &[
+            "function paintNumber(badge, number)",
+            "squircle--${((number - 1) % 8) + 1}",
+            "badge.textContent = String(number)",
+            "badge.setAttribute('aria-label', `Mando ${number}`)",
+            "paintNumber(badge, pad.number)",
+        ],
+    );
+
+    // A disconnect renumbers the pads behind it, so an open panel repaints from the
+    // `pad` it already receives instead of keeping the number it drew at connect.
+    must_carry(
+        &body,
+        "a live pad message must correct a stale number",
+        &[
+            "if (entry.number !== pad.number)",
+            "paintNumber(entry.badge, pad.number)",
+        ],
+    );
+    assert!(
+        !body.contains("pad.playerId - 1"),
+        "the palette slot must follow the position, not the stable identifier"
+    );
+
+    // The card map is the identity: the stream addresses a pad by `playerId`, so a
+    // renumbering never moves a card to another key.
+    must_carry(
+        &body,
+        "the map of cards is keyed by player id",
+        &[
+            "_pads.get(pad.playerId)",
+            "_pads.set(pad.playerId, entry)",
+            "_pads.delete(playerId)",
+        ],
+    );
 }

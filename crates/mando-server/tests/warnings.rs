@@ -290,7 +290,7 @@ async fn a_bad_device_claim_is_refused(captured: &Captured) {
     for _ in 0..100 {
         if let Some(session) = shared.lock().unwrap().sessions.get(1) {
             layout = session.layout().to_owned();
-            if session.summary().buttons_count == 1 {
+            if session.summary(1).buttons_count == 1 {
                 break;
             }
         }

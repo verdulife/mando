@@ -137,6 +137,12 @@ pub struct DeviceInfo {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClientSummary {
+    /// 1-based position in the roster, contiguous by construction.
+    ///
+    /// Derived from where the client sits in the ordered roster, never stored:
+    /// a disconnect closes its hole and every client after it moves up one. It is
+    /// what a person reads; `player_id` stays the identity.
+    pub number: u8,
     /// Stable per-connection identifier, recycled after disconnect.
     pub player_id: u8,
     /// Peer address, or `desconocida` when the transport did not expose one.
@@ -298,14 +304,19 @@ impl Session {
     }
 
     /// The greeting sent as soon as the socket opens.
+    ///
+    /// `number` is the pad's position in the roster at this moment. A pad that
+    /// later moves up because another one disconnected keeps this sentence as it
+    /// was: the phone shows nothing else about its number, so re-announcing it
+    /// would need a message type for a change the phone does not act on.
     #[must_use]
-    pub fn hello(&self) -> ServerMessage {
+    pub fn hello(&self, number: u8) -> ServerMessage {
         ServerMessage::Hello {
             player_id: self.player_id,
             sound_enabled: self.sound_enabled,
             vibration_enabled: self.vibration_enabled,
             layout: self.layout.clone(),
-            message: format!("Conectado como Mando {}", self.player_id),
+            message: format!("Conectado como Mando {number}"),
         }
     }
 
@@ -455,10 +466,12 @@ impl Session {
     ///
     /// Built from the state the session already keeps, never from the wire: what
     /// the panel shows is what the pad was told, which is the only reading that
-    /// cannot disagree with the controller in the kernel.
+    /// cannot disagree with the controller in the kernel. `number` comes from the
+    /// roster, because a session has no way to know who is ahead of it.
     #[must_use]
-    pub fn view(&self) -> PadView {
+    pub fn view(&self, number: u8) -> PadView {
         PadView {
+            number,
             player_id: self.player_id,
             label: self.label(),
             buttons: self.buttons.iter().cloned().collect(),
@@ -472,8 +485,9 @@ impl Session {
 
     /// Snapshot for `GET /api/clients`.
     #[must_use]
-    pub fn summary(&self) -> ClientSummary {
+    pub fn summary(&self, number: u8) -> ClientSummary {
         ClientSummary {
+            number,
             player_id: self.player_id,
             remote_address: self.remote_address.clone(),
             buttons_count: self.buttons.len(),
@@ -485,6 +499,15 @@ impl Session {
             device_info: self.device_info.clone(),
         }
     }
+}
+
+/// The 1-based number the panel shows for the entry at `index`.
+///
+/// The roster cannot hold more entries than the 255 identifiers a `u8` can
+/// address, so the conversion fits; the saturated fallback exists only so this
+/// function cannot panic.
+fn display_number(index: usize) -> u8 {
+    u8::try_from(index + 1).unwrap_or(u8::MAX)
 }
 
 struct Entry {
@@ -620,22 +643,53 @@ impl SessionManager {
             .is_some_and(|entry| entry.outbound.send(entry.session.settings()).is_ok())
     }
 
-    /// Snapshot of every client, ordered by player id.
+    /// Snapshot of every client, ordered by player id and numbered by position.
     #[must_use]
     pub fn summaries(&self) -> Vec<ClientSummary> {
         self.entries
             .values()
-            .map(|entry| entry.session.summary())
+            .enumerate()
+            .map(|(index, entry)| entry.session.summary(display_number(index)))
             .collect()
     }
 
-    /// Every client as the admin panel shows it, ordered by player id.
+    /// Every client as the admin panel shows it, ordered by player id and
+    /// numbered by position.
     #[must_use]
     pub fn views(&self) -> Vec<PadView> {
         self.entries
             .values()
-            .map(|entry| entry.session.view())
+            .enumerate()
+            .map(|(index, entry)| entry.session.view(display_number(index)))
             .collect()
+    }
+
+    /// One client as the admin panel shows it, with the number it has right now.
+    ///
+    /// Used by the panel's incremental updates: a pad that moved up after a
+    /// disconnect must be repainted with the number that follows from the roster,
+    /// not the one it had when it joined.
+    #[must_use]
+    pub fn view_of(&self, player_id: u8) -> Option<PadView> {
+        let number = self.number_of(player_id)?;
+        self.get(player_id).map(|session| session.view(number))
+    }
+
+    /// One client as `GET /api/clients` would report it right now, with the
+    /// number it has at this moment.
+    #[must_use]
+    pub fn summary_of(&self, player_id: u8) -> Option<ClientSummary> {
+        let number = self.number_of(player_id)?;
+        self.get(player_id).map(|session| session.summary(number))
+    }
+
+    /// The number `player_id` displays right now, if it is connected.
+    #[must_use]
+    pub fn number_of(&self, player_id: u8) -> Option<u8> {
+        self.entries
+            .keys()
+            .position(|key| *key == player_id)
+            .map(display_number)
     }
 
     /// How many clients are connected.
@@ -832,13 +886,13 @@ mod tests {
 
         let events = manager.get_mut(1).unwrap().apply(axis("dpadVert", 1.0));
         manager.get_mut(1).unwrap().emit(&events);
-        assert_eq!(manager.get(1).unwrap().view().buttons, ["UP"]);
+        assert_eq!(manager.get(1).unwrap().view(1).buttons, ["UP"]);
         assert_eq!(emitted(&factory), ["Up:true", "Down:false"]);
 
         // The reading is absolute: pointing down releases up in the same event.
         let events = manager.get_mut(1).unwrap().apply(axis("dpadVert", -1.0));
         manager.get_mut(1).unwrap().emit(&events);
-        assert_eq!(manager.get(1).unwrap().view().buttons, ["DOWN"]);
+        assert_eq!(manager.get(1).unwrap().view(1).buttons, ["DOWN"]);
         assert_eq!(emitted(&factory)[2..], ["Down:true", "Up:false"]);
 
         // A neutral reading releases both directions, held or not, so the kernel
@@ -846,7 +900,7 @@ mod tests {
         let events = manager.get_mut(1).unwrap().apply(axis("dpadVert", 0.0));
         manager.get_mut(1).unwrap().emit(&events);
         assert!(
-            manager.get(1).unwrap().view().buttons.is_empty(),
+            manager.get(1).unwrap().view(1).buttons.is_empty(),
             "a neutral reading holds no direction"
         );
         assert_eq!(emitted(&factory)[4..], ["Up:false", "Down:false"]);
@@ -854,7 +908,7 @@ mod tests {
         // The horizontal axis is its own pair of buttons.
         let events = manager.get_mut(1).unwrap().apply(axis("dpadHorz", 1.0));
         manager.get_mut(1).unwrap().emit(&events);
-        assert_eq!(manager.get(1).unwrap().view().buttons, ["RIGHT"]);
+        assert_eq!(manager.get(1).unwrap().view(1).buttons, ["RIGHT"]);
         assert_eq!(emitted(&factory)[6..], ["Right:true", "Left:false"]);
     }
 
@@ -916,7 +970,7 @@ mod tests {
     #[test]
     fn hello_announces_the_player_and_its_settings() {
         let manager = manager_with_one_client();
-        let hello = manager.get(1).unwrap().hello();
+        let hello = manager.get(1).unwrap().hello(1);
         assert_eq!(
             hello,
             ServerMessage::Hello {
@@ -947,7 +1001,7 @@ mod tests {
                 pressed: false
             }]
         );
-        assert_eq!(session.summary().buttons_count, 0);
+        assert_eq!(session.summary(1).buttons_count, 0);
     }
 
     #[test]
@@ -968,7 +1022,7 @@ mod tests {
         let mut manager = manager_with_one_client();
         let session = manager.get_mut(1).unwrap();
         assert_eq!(session.apply(down("ZZ")), Vec::new());
-        assert_eq!(session.summary().buttons_count, 1);
+        assert_eq!(session.summary(1).buttons_count, 1);
     }
 
     #[test]
@@ -979,7 +1033,7 @@ mod tests {
             session.apply(ClientMessage::ButtonDown { button: None }),
             Vec::new()
         );
-        assert_eq!(session.summary().buttons_count, 0);
+        assert_eq!(session.summary(1).buttons_count, 0);
     }
 
     #[test]
@@ -1000,7 +1054,7 @@ mod tests {
                 value: 1.0
             }]
         );
-        assert_eq!(session.summary().axes_count, 2);
+        assert_eq!(session.summary(1).axes_count, 2);
     }
 
     #[test]
@@ -1112,7 +1166,7 @@ mod tests {
             layout: Some("racing".to_owned()),
         });
 
-        let summary = session.summary();
+        let summary = session.summary(1);
         assert_eq!(summary.layout, "racing");
         let info = summary.device_info.unwrap();
         assert_eq!(info.platform, "iPhone");
@@ -1199,14 +1253,14 @@ mod tests {
         session.set_name(Some("Salón".to_owned()));
         assert_eq!(session.label(), "Salón");
         assert_eq!(session.name(), Some("Salón"));
-        assert_eq!(session.view().label, "Salón");
-        assert_eq!(session.view().name.as_deref(), Some("Salón"));
-        assert_eq!(session.summary().name.as_deref(), Some("Salón"));
+        assert_eq!(session.view(1).label, "Salón");
+        assert_eq!(session.view(1).name.as_deref(), Some("Salón"));
+        assert_eq!(session.summary(1).name.as_deref(), Some("Salón"));
 
         // Forgetting it falls back to what the device reported, never to a blank.
         session.set_name(None);
         assert_eq!(session.label(), "iPhone");
-        assert_eq!(session.view().name, None);
+        assert_eq!(session.view(1).name, None);
     }
 
     #[test]
@@ -1286,5 +1340,54 @@ mod tests {
         assert_eq!(summaries[1].player_id, 2);
         assert_eq!(summaries[1].buttons_count, 1);
         assert_eq!(summaries[1].remote_address, "b");
+    }
+
+    #[test]
+    fn the_roster_numbers_pads_by_position_and_keeps_their_ids() {
+        // Red environment: return the stored player id as the number and a hole in
+        // the roster reads as 1, 2, 3, 5 instead of 1, 2, 3, 4. Red as well if the
+        // number were stored on the session: it would keep the value it had when
+        // the client joined and never move up after a disconnect.
+        let mut manager = SessionManager::new();
+        for address in ["a", "b", "c", "d", "e"] {
+            let (tx, _rx) = mpsc::unbounded_channel();
+            manager.assign("default", address.to_owned(), tx);
+        }
+        // The fourth leaves, so the roster is 1, 2, 3 and 5: the identifiers are
+        // stable, the numbers are positions and have no hole.
+        manager.release(4);
+
+        let summaries = manager.summaries();
+        assert_eq!(
+            summaries
+                .iter()
+                .map(|row| row.player_id)
+                .collect::<Vec<_>>(),
+            [1, 2, 3, 5],
+            "the identifiers keep their values"
+        );
+        assert_eq!(
+            summaries.iter().map(|row| row.number).collect::<Vec<_>>(),
+            [1, 2, 3, 4],
+            "the numbers are positions in the roster"
+        );
+
+        let views = manager.views();
+        assert_eq!(
+            views.iter().map(|pad| pad.player_id).collect::<Vec<_>>(),
+            [1, 2, 3, 5],
+            "the live channel carries the same stable identifiers"
+        );
+        assert_eq!(
+            views.iter().map(|pad| pad.number).collect::<Vec<_>>(),
+            [1, 2, 3, 4],
+            "the live channel numbers by position too"
+        );
+
+        // One pad read on its own agrees with the roster it is in.
+        assert_eq!(manager.number_of(5), Some(4));
+        assert_eq!(manager.view_of(5).map(|pad| pad.number), Some(4));
+        assert_eq!(manager.summary_of(5).map(|row| row.number), Some(4));
+        assert_eq!(manager.number_of(4), None, "the released id is not there");
     }
 }

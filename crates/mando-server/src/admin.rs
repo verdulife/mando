@@ -13,7 +13,7 @@
 //! it happens. Nothing here accepts input — a frame from a panel is dropped —
 //! because a panel that could press buttons would be a second phone with no owner.
 
-use crate::{Shared, lock, session::Session};
+use crate::{Shared, lock};
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
@@ -132,6 +132,12 @@ impl AxesView {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PadView {
+    /// 1-based position in the roster, contiguous by construction.
+    ///
+    /// The panel numbers and colours the card with this value. It is derived from
+    /// where the pad sits now, so a pad moves up when one ahead of it disconnects;
+    /// `player_id` remains the identity the stream and the settings calls use.
+    pub number: u8,
     /// Identifier the pad was assigned, recycled after it disconnects.
     pub player_id: u8,
     /// Short name: what the browser reported, or `Mando N`.
@@ -285,6 +291,16 @@ pub async fn serve(socket: WebSocket, shared: Shared) {
                     if !send(&mut sender, &AdminMessage::Gone { player_id }).await {
                         break;
                     }
+                    // The hole closes: every pad behind it moves up one number, so
+                    // the cards already on screen would keep stale numbers. The
+                    // resync comparison is keyed by player id and compares the whole
+                    // view, `number` included, so it sends a `pad` for exactly the
+                    // pads that moved. Re-sending every remaining pad is accepted by
+                    // the panel too, but the comparison already knows which ones
+                    // changed and reuses one path instead of a second rule.
+                    if !resync(&mut sender, &shared, &mut sent).await {
+                        break;
+                    }
                 }
                 Err(RecvError::Lagged(_)) => {
                     // This panel fell behind far enough that changes were dropped,
@@ -365,7 +381,7 @@ async fn flush(
     player_id: u8,
     sent: &mut BTreeMap<u8, PadView>,
 ) -> bool {
-    let view = lock(shared).sessions.get(player_id).map(Session::view);
+    let view = lock(shared).sessions.view_of(player_id);
     let Some(view) = view else {
         // The pad left between the event and this read; its `gone` follows, and it
         // is not this subscriber's job to invent one.
