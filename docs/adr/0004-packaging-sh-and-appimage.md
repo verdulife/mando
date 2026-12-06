@@ -44,3 +44,42 @@ con comprobaciones. Se descartan `.rpm` y `.tar.zst`.
 - Sin gestor de paquetes no hay actualizaciones automáticas: el propio
   `install.sh` actúa como actualizador al reejecutarse, y `mando doctor` informa
   de la versión instalada frente a la última publicada.
+
+## Notas de implementación (T11)
+
+- **Activos publicados.** Los dos artefactos de usuario son
+  `mando-installer.sh` y `mando.AppImage`. El release publica además
+  `mando-x86_64` (el mismo binario estático) y `SHA256SUMS`, porque el
+  instalador los descarga y verifica; sin ellos no puede cumplir S6. La
+  attestation de procedencia cubre los tres ejecutables y el propio instalador.
+- **Rutas de instalación.** El instalador escribe el binario en
+  `/usr/local/bin/mando`, la regla en `/etc/udev/rules.d/60-mando-uinput.rules`,
+  el módulo en `/etc/modules-load.d/mando-uinput.conf`, la unidad de usuario en
+  `~/.config/systemd/user/mando.service` y la entrada XDG en
+  `~/.config/autostart/mando.desktop`. `--prefix DIR` es una instalación
+  escalonada: las cinco rutas se escriben bajo `DIR` (`DIR/bin`, `DIR/etc/…`) y
+  no se ejecutan `modprobe`, `udevadm` ni `systemctl`. Sirve para empaquetar y
+  para probar el instalador sin root.
+- **Una sola elevación.** Los pasos de root (binario, regla, módulo, `modprobe`
+  y las dos llamadas a `udevadm`) se acumulan y se ejecutan en un único
+  `pkexec sh -c` o `sudo sh -c`. La unidad, el autostart y la prueba funcional
+  corren como el usuario; en una instalación escalonada no se pide nada.
+- **Puerta funcional.** `mando doctor --probe-pad` crea un mando por la fábrica
+  real, espera su identidad en `/sys/class/input`, escribe el botón A y el eje X,
+  lo destruye y falla si el dispositivo sobrevive o si el kernel rechaza un
+  evento. El instalador aborta con el diagnóstico en español que imprime el
+  binario. La comprobación compara contra los dispositivos que ya existían, así
+  que un mando Xbox real conectado no puede hacerla pasar.
+- **Arranque al entrar.** La unidad de usuario se instala para quien quiera
+  gestionar Mando con `systemctl --user enable --now mando.service`; el
+  instalador no la habilita para no arrancar dos servidores. El arranque
+  automático lo da la entrada XDG de autostart, que no pide root.
+- **AppImage.** `scripts/build-appimage.sh` monta el AppDir (binario en
+  `usr/bin/mando`, `AppRun`, `.desktop`, icono renderizado de `assets/icon.svg`)
+  y llama a `appimagetool`. El `AppRun` comprueba `/dev/uinput` antes de
+  arrancar: con terminal ofrece `mando doctor --fix-udev`; sin terminal avisa y
+  sirve la webapp sin mandos. Necesita un binario musl estático, `appimagetool`
+  y `rsvg-convert` o ImageMagick; se construye en CI porque aquí no hay toolchain
+  musl.
+- **`mando uninstall`** queda fuera de T11: revolvería configuración de usuario
+  y decisiones de conservación (`--purge`) que merecen su propia tarea.

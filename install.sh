@@ -1,0 +1,592 @@
+#!/usr/bin/env bash
+#
+# mando-installer — instala Mando (mandos Xbox 360 virtuales sobre Wi-Fi) en
+# Linux x86_64, sin configuración técnica.
+#
+# Qué hace, en orden:
+#   1. Comprueba que este equipo es Linux x86_64.
+#   2. Descarga el binario estático del release y su SHA256SUMS, o usa una copia
+#      local, y verifica el SHA-256. Si no coincide, no se instala nada.
+#   3. Instala el binario en /usr/local/bin/mando.
+#   4. Instala la regla udev y el fichero de modules-load.d, carga el módulo
+#      uinput y recarga udev. Todo con una sola solicitud de privilegios.
+#   5. Instala una unidad systemd --user y una entrada XDG de autostart, sin
+#      root, para que el servidor arranque al entrar en el escritorio.
+#   6. Ejecuta «mando doctor --probe-pad»: crea un mando real, lo usa y lo
+#      destruye. Si la prueba no pasa, la instalación falla con el diagnóstico
+#      en español que imprime el propio binario.
+#
+# Reejecutarlo es seguro: actualiza el binario y las unidades, y nunca toca
+# ~/.config/mando (la configuración y los layouts del usuario se conservan).
+#
+# Modos:
+#   --prefix DIR   Instalación escalonada: escribe bin/, etc/udev,
+#                  etc/modules-load.d, etc/systemd/user y etc/xdg/autostart bajo
+#                  DIR; no pide privilegios y no ejecuta modprobe, udevadm ni
+#                  systemctl. Es la forma de empaquetar y de probar el
+#                  instalador sin root.
+#   --dry-run      Imprime cada paso planificado y no descarga, escribe ni
+#                  ejecuta nada.
+#
+# Opciones para pruebas y uso sin red:
+#   --version TAG  Etiqueta del release que se descarga (el instalador publicado
+#                  ya lleva la suya incrustada).
+#   --binary FILE  Usa este binario en vez de descargarlo (exige --sums).
+#   --sums FILE    Usa este SHA256SUMS en vez de descargarlo.
+#
+# Códigos de salida: 0 instalado y probado; 1 error; 2 uso incorrecto.
+
+set -euo pipefail
+
+readonly SCRIPT_NAME="mando-installer"
+readonly PROGRAM="mando"
+readonly ASSET="mando-x86_64"
+readonly RELEASE_BASE="https://github.com/verdulife/mando/releases/download"
+readonly RULES_NAME="60-mando-uinput.rules"
+readonly MODULE_NAME="mando-uinput.conf"
+readonly DEFAULT_PREFIX="/usr/local"
+# El workflow de release sustituye este marcador por la etiqueta publicada.
+readonly BAKED_VERSION="@MANDO_VERSION@"
+
+PREFIX=""
+VERSION=""
+BINARY=""
+SUMS=""
+DRY_RUN=0
+STEP=0
+BIN_PATH=""
+RULES_PATH=""
+MODULE_PATH=""
+UNIT_PATH=""
+AUTOSTART_PATH=""
+STAGED=0
+ESCALATION=""
+ROOT_SCRIPT=""
+TMP_DIR=""
+STAGED_BINARY=""
+SUMS_FILE=""
+
+usage() {
+    cat <<'USAGE'
+Uso: mando-installer.sh [opciones]
+
+Instala Mando en Linux x86_64: binario estático, regla udev, módulo uinput,
+unidad systemd --user y autostart. Termina con «mando doctor --probe-pad» y
+falla si la prueba funcional no pasa.
+
+Opciones:
+  --prefix DIR   Instalación escalonada bajo DIR (sin root, sin tocar el sistema)
+  --dry-run      Imprime cada paso y no escribe ni ejecuta nada
+  --version TAG  Release que se descarga (por defecto, el del instalador)
+  --binary FILE  Binario local en vez de descargarlo (exige --sums)
+  --sums FILE    SHA256SUMS local en vez de descargarlo
+  -h, --help     Muestra esta ayuda
+
+Ejemplos:
+  ./mando-installer.sh
+  ./mando-installer.sh --dry-run
+  ./mando-installer.sh --prefix /tmp/mando-prueba --version v0.1.0 \
+      --binary ./mando --sums ./SHA256SUMS
+USAGE
+}
+
+usage_error() {
+    printf '%s: %s\n\n' "$SCRIPT_NAME" "$1" >&2
+    usage >&2
+    exit 2
+}
+
+die() {
+    printf '\n%s: error: %s\n' "$SCRIPT_NAME" "$1" >&2
+    exit 1
+}
+
+say() {
+    printf '%s\n' "$1"
+}
+
+note() {
+    printf '   (%s)\n' "$1"
+}
+
+warn() {
+    printf '%s: aviso: %s\n' "$SCRIPT_NAME" "$1" >&2
+}
+
+step() {
+    STEP=$((STEP + 1))
+    printf '\n%d. %s\n' "$STEP" "$1"
+}
+
+cmd() {
+    printf '   $ %s\n' "$1"
+}
+
+quote() {
+    printf '%q' "$1"
+}
+
+cleanup() {
+    if [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ]; then
+        rm -rf -- "$TMP_DIR" || true
+    fi
+}
+
+trap cleanup EXIT
+
+parse_args() {
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --prefix)
+                [ "$#" -ge 2 ] || usage_error "«--prefix» necesita un directorio"
+                PREFIX="$2"
+                shift 2
+                ;;
+            --prefix=*)
+                PREFIX="${1#--prefix=}"
+                shift
+                ;;
+            --version)
+                [ "$#" -ge 2 ] || usage_error "«--version» necesita una etiqueta, por ejemplo v0.2.0"
+                VERSION="$2"
+                shift 2
+                ;;
+            --version=*)
+                VERSION="${1#--version=}"
+                shift
+                ;;
+            --binary)
+                [ "$#" -ge 2 ] || usage_error "«--binary» necesita una ruta"
+                BINARY="$2"
+                shift 2
+                ;;
+            --binary=*)
+                BINARY="${1#--binary=}"
+                shift
+                ;;
+            --sums)
+                [ "$#" -ge 2 ] || usage_error "«--sums» necesita una ruta"
+                SUMS="$2"
+                shift 2
+                ;;
+            --sums=*)
+                SUMS="${1#--sums=}"
+                shift
+                ;;
+            --dry-run)
+                DRY_RUN=1
+                shift
+                ;;
+            -h | --help)
+                usage
+                exit 0
+                ;;
+            *)
+                usage_error "opción desconocida: $1"
+                ;;
+        esac
+    done
+}
+
+check_platform() {
+    local kernel machine
+    kernel="$(uname -s)"
+    machine="$(uname -m)"
+    if [ "$kernel" != "Linux" ] || [ "$machine" != "x86_64" ]; then
+        die "Mando solo se distribuye para Linux x86_64 y este equipo es ${kernel} ${machine}. En otra arquitectura hay que compilarlo desde el código fuente."
+    fi
+}
+
+resolve_version() {
+    if [ -n "$VERSION" ]; then
+        return
+    fi
+    if [ -n "${MANDO_VERSION:-}" ]; then
+        VERSION="$MANDO_VERSION"
+        return
+    fi
+    if [ "$BAKED_VERSION" != "@MANDO_VERSION@" ]; then
+        VERSION="$BAKED_VERSION"
+        return
+    fi
+    die "no sé qué versión instalar: usa el instalador publicado en el release o pasa «--version vX.Y.Z»"
+}
+
+choose_paths() {
+    if [ -n "$PREFIX" ]; then
+        PREFIX="${PREFIX%/}"
+        [ -n "$PREFIX" ] || usage_error "«--prefix» no puede ser la raíz vacía"
+        BIN_PATH="$PREFIX/bin/$PROGRAM"
+        RULES_PATH="$PREFIX/etc/udev/rules.d/$RULES_NAME"
+        MODULE_PATH="$PREFIX/etc/modules-load.d/$MODULE_NAME"
+        UNIT_PATH="$PREFIX/etc/systemd/user/$PROGRAM.service"
+        AUTOSTART_PATH="$PREFIX/etc/xdg/autostart/$PROGRAM.desktop"
+        STAGED=1
+    else
+        BIN_PATH="$DEFAULT_PREFIX/bin/$PROGRAM"
+        RULES_PATH="/etc/udev/rules.d/$RULES_NAME"
+        MODULE_PATH="/etc/modules-load.d/$MODULE_NAME"
+        UNIT_PATH="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$PROGRAM.service"
+        AUTOSTART_PATH="${XDG_CONFIG_HOME:-$HOME/.config}/autostart/$PROGRAM.desktop"
+        STAGED=0
+    fi
+}
+
+check_prerequisites() {
+    if [ -n "$BINARY" ] && [ -z "$SUMS" ]; then
+        usage_error "«--binary» exige «--sums»: el instalador no se salta la verificación SHA-256"
+    fi
+    if [ "$STAGED" -eq 1 ]; then
+        return
+    fi
+    if ! command -v udevadm >/dev/null 2>&1; then
+        die "este sistema no tiene «udevadm»: instala udev (parte de systemd) y vuelve a intentarlo"
+    fi
+    if ! command -v modprobe >/dev/null 2>&1; then
+        warn "no se encontró «modprobe»; el fichero de modules-load.d queda instalado y la prueba funcional dirá si uinput está disponible"
+    fi
+    ESCALATION=""
+    if [ "$(id -u)" -eq 0 ]; then
+        return
+    fi
+    if command -v pkexec >/dev/null 2>&1; then
+        ESCALATION="pkexec"
+    elif command -v sudo >/dev/null 2>&1; then
+        ESCALATION="sudo"
+    else
+        die "no se encontró «pkexec» ni «sudo»: instala polkit (paquete «polkit») o ejecuta este instalador como root"
+    fi
+}
+
+temporary_dir() {
+    local base="${TMPDIR:-/tmp}"
+    printf '%s' "${base%/}"
+}
+
+ensure_tmp() {
+    if [ -n "$TMP_DIR" ]; then
+        return
+    fi
+    local base
+    base="$(temporary_dir)"
+    [ -d "$base" ] || die "el directorio temporal «$base» no existe"
+    TMP_DIR="$(mktemp -d "$base/mando-installer.XXXXXXXX")"
+}
+
+simulated_tmp() {
+    printf '%s/mando-installer-simulacion' "$(temporary_dir)"
+}
+
+fetch() {
+    local url="$1"
+    local destination="$2"
+    if command -v curl >/dev/null 2>&1; then
+        curl --fail --silent --show-error --location --retry 3 --output "$destination" "$url" ||
+            die "no se pudo descargar $url: comprueba la conexión y que el release $VERSION existe"
+    elif command -v wget >/dev/null 2>&1; then
+        wget --quiet --output-document="$destination" "$url" ||
+            die "no se pudo descargar $url: comprueba la conexión y que el release $VERSION existe"
+    else
+        die "para descargar el release hace falta «curl» o «wget»; instala uno de los dos"
+    fi
+}
+
+sha256_of() {
+    local file="$1"
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum -- "$file" | awk '{ print $1 }'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum --algorithm 256 -- "$file" | awk '{ print $1 }'
+    else
+        die "no hay «sha256sum» ni «shasum»: sin una herramienta SHA-256 no se puede verificar la descarga"
+    fi
+}
+
+verify_checksum() {
+    local file="$1"
+    local name="$2"
+    local sums="$3"
+    local expected actual
+    [ -f "$sums" ] || die "no existe el archivo de sumas «$sums»"
+    expected="$(awk -v name="$name" '$2 == name || $2 == "*" name { print $1; exit }' "$sums")"
+    if [ -z "$expected" ]; then
+        die "«$sums» no contiene la suma SHA-256 de $name: sin ella no se puede verificar la descarga y la instalación se cancela"
+    fi
+    actual="$(sha256_of "$file")"
+    if [ "$expected" != "$actual" ]; then
+        die "el SHA-256 de $name no coincide con SHA256SUMS (esperado $expected, obtenido $actual): el archivo está corrupto o manipulado y la instalación se cancela"
+    fi
+    say "SHA-256 correcto: $name ($actual)"
+}
+
+rules_content() {
+    cat <<'MANDO_RULES'
+# TAG+="uaccess" is deliberate: logind grants the ACL to the user of the
+# active session, so nobody has to be added anywhere and daily use needs no
+# root at all. OPTIONS+="static_node=uinput" creates the node even before the
+# module has been autoloaded.
+KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"
+MANDO_RULES
+}
+
+module_content() {
+    cat <<'MANDO_MODULE'
+uinput
+MANDO_MODULE
+}
+
+unit_content() {
+    cat <<MANDO_UNIT
+[Unit]
+Description=Mando: mandos Xbox 360 virtuales sobre Wi-Fi
+Documentation=https://github.com/verdulife/mando
+
+[Service]
+Type=simple
+ExecStart="$BIN_PATH" serve
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target
+MANDO_UNIT
+}
+
+autostart_content() {
+    cat <<MANDO_AUTOSTART
+[Desktop Entry]
+Type=Application
+Name=Mando
+Comment=Mandos Xbox 360 virtuales sobre Wi-Fi
+Exec="$BIN_PATH" serve
+Terminal=false
+NoDisplay=false
+X-GNOME-Autostart-enabled=true
+MANDO_AUTOSTART
+}
+
+banner() {
+    say "Mando $VERSION — instalador para Linux x86_64"
+    if [ "$STAGED" -eq 1 ]; then
+        say "Modo escalonado: todo se escribe bajo $PREFIX; no se pide root ni se toca el sistema."
+    elif [ "$DRY_RUN" -eq 1 ]; then
+        say "Simulación: se imprime el plan completo y no se toca nada."
+    else
+        say "Instalación del sistema: binario en $BIN_PATH, configuración udev en /etc."
+    fi
+}
+
+acquire_binary() {
+    local base="$RELEASE_BASE/$VERSION"
+    if [ -n "$BINARY" ]; then
+        step "usar el binario local $BINARY (se omite la descarga)"
+        [ -f "$BINARY" ] || die "no existe el binario indicado en «--binary»: $BINARY"
+        STAGED_BINARY="$BINARY"
+    else
+        step "descargar el binario estático $ASSET del release $VERSION"
+        cmd "curl -fsSL -o $(simulated_tmp)/$ASSET $base/$ASSET"
+        STAGED_BINARY="$(simulated_tmp)/$ASSET"
+        if [ "$DRY_RUN" -eq 0 ]; then
+            ensure_tmp
+            fetch "$base/$ASSET" "$TMP_DIR/$ASSET"
+            STAGED_BINARY="$TMP_DIR/$ASSET"
+        fi
+    fi
+    if [ -z "$SUMS" ]; then
+        cmd "curl -fsSL -o $(simulated_tmp)/SHA256SUMS $base/SHA256SUMS"
+        SUMS_FILE="$(simulated_tmp)/SHA256SUMS"
+        if [ "$DRY_RUN" -eq 0 ]; then
+            ensure_tmp
+            fetch "$base/SHA256SUMS" "$TMP_DIR/SHA256SUMS"
+            SUMS_FILE="$TMP_DIR/SHA256SUMS"
+        fi
+    else
+        step "usar el SHA256SUMS local $SUMS (se omite la descarga)"
+        SUMS_FILE="$SUMS"
+    fi
+}
+
+verify_binary() {
+    step "verificar el SHA-256 del binario contra SHA256SUMS"
+    note "comparar la suma de $STAGED_BINARY con la línea $ASSET de $SUMS_FILE"
+    if [ "$DRY_RUN" -eq 1 ]; then
+        note "la verificación se ejecuta antes de instalar nada"
+        return
+    fi
+    verify_checksum "$STAGED_BINARY" "$ASSET" "$SUMS_FILE"
+}
+
+run_direct() {
+    local command="$1"
+    cmd "$command"
+    if [ "$DRY_RUN" -eq 1 ]; then
+        return
+    fi
+    sh -c "$command" || die "falló el paso «$command»"
+}
+
+run_root() {
+    local command="$1"
+    if [ "$STAGED" -eq 1 ]; then
+        run_direct "$command"
+        return
+    fi
+    if [ -n "$ESCALATION" ]; then
+        cmd "$ESCALATION $command"
+    else
+        cmd "$command"
+    fi
+    ROOT_SCRIPT="${ROOT_SCRIPT}${command}"$'\n'
+}
+
+install_system_files() {
+    step "instalar el binario en $BIN_PATH"
+    local rules_source module_source
+    if [ "$DRY_RUN" -eq 0 ]; then
+        ensure_tmp
+        rules_content >"$TMP_DIR/$RULES_NAME"
+        module_content >"$TMP_DIR/$MODULE_NAME"
+        rules_source="$TMP_DIR/$RULES_NAME"
+        module_source="$TMP_DIR/$MODULE_NAME"
+    else
+        rules_source="$(simulated_tmp)/$RULES_NAME"
+        module_source="$(simulated_tmp)/$MODULE_NAME"
+    fi
+    run_root "install -D -m 0755 $(quote "$STAGED_BINARY") $(quote "$BIN_PATH")"
+    step "instalar la regla udev en $RULES_PATH"
+    run_root "install -D -m 0644 $(quote "$rules_source") $(quote "$RULES_PATH")"
+    step "instalar el módulo en $MODULE_PATH"
+    run_root "install -D -m 0644 $(quote "$module_source") $(quote "$MODULE_PATH")"
+}
+
+load_and_reload() {
+    step "cargar el módulo uinput y recargar udev"
+    if [ "$STAGED" -eq 1 ]; then
+        note "omitido: instalación escalonada, no se toca el sistema"
+        return
+    fi
+    if command -v modprobe >/dev/null 2>&1; then
+        run_root "modprobe uinput"
+    else
+        note "sin modprobe: el módulo lo cargará el arranque o el kernel ya lo tiene"
+    fi
+    run_root "udevadm control --reload-rules"
+    run_root "udevadm trigger --name-match=uinput"
+}
+
+apply_root() {
+    if [ "$STAGED" -eq 1 ] || [ "$DRY_RUN" -eq 1 ] || [ -z "$ROOT_SCRIPT" ]; then
+        return
+    fi
+    step "aplicar los pasos que necesitan privilegios (una sola solicitud)"
+    if [ -n "$ESCALATION" ]; then
+        say "Se pedirá autorización una vez con «$ESCALATION»."
+        "$ESCALATION" sh -c "set -e
+$ROOT_SCRIPT" || die "un paso con privilegios falló: la instalación no se ha completado (el mensaje está arriba)"
+    else
+        say "Ejecutando como root, sin volver a pedir contraseña."
+        sh -c "set -e
+$ROOT_SCRIPT" || die "un paso con privilegios falló: la instalación no se ha completado (el mensaje está arriba)"
+    fi
+}
+
+write_file() {
+    local target="$1"
+    local content="$2"
+    local current=""
+    local parent
+    if [ -f "$target" ]; then
+        current="$(cat "$target")"
+    fi
+    if [ "$current" = "$content" ]; then
+        say "   sin cambios: $target"
+        return
+    fi
+    parent="$(dirname "$target")"
+    mkdir -p "$parent"
+    printf '%s\n' "$content" >"$target.mando-tmp"
+    mv -f -- "$target.mando-tmp" "$target"
+    chmod 0644 "$target"
+    say "   escrito: $target"
+}
+
+install_user_files() {
+    step "instalar la unidad systemd --user en $UNIT_PATH"
+    cmd "escribir $UNIT_PATH"
+    if [ "$DRY_RUN" -eq 0 ]; then
+        write_file "$UNIT_PATH" "$(unit_content)"
+    fi
+    step "instalar la entrada de autostart en $AUTOSTART_PATH"
+    cmd "escribir $AUTOSTART_PATH"
+    if [ "$DRY_RUN" -eq 0 ]; then
+        write_file "$AUTOSTART_PATH" "$(autostart_content)"
+    fi
+}
+
+reload_user_services() {
+    step "recargar el gestor de servicios del usuario"
+    if [ "$STAGED" -eq 1 ]; then
+        note "omitido: instalación escalonada, no se toca el sistema"
+        return
+    fi
+    if [ "$DRY_RUN" -eq 1 ]; then
+        cmd "systemctl --user daemon-reload"
+        return
+    fi
+    if command -v systemctl >/dev/null 2>&1 && systemctl --user daemon-reload 2>/dev/null; then
+        say "   unidad de usuario registrada; el autostart inicia Mando al entrar en el escritorio"
+        say "   (para gestionarlo con systemd: systemctl --user enable --now mando.service)"
+    else
+        warn "no hay un gestor systemd --user: la entrada de autostart inicia Mando al entrar en el escritorio"
+    fi
+}
+
+run_probe() {
+    step "comprobar que se puede crear un mando real (mando doctor --probe-pad)"
+    cmd "$BIN_PATH doctor --probe-pad"
+    if [ "$DRY_RUN" -eq 1 ]; then
+        note "la prueba funcional se ejecuta al final y bloquea la instalación si falla"
+        return
+    fi
+    if ! "$BIN_PATH" doctor --probe-pad; then
+        die "la prueba funcional del mando NO ha pasado: la instalación no se puede dar por buena. El diagnóstico en español está justo arriba."
+    fi
+    say "Prueba funcional superada."
+}
+
+summary() {
+    step "terminado"
+    if [ "$DRY_RUN" -eq 1 ]; then
+        say "Simulación completada: al ejecutarlo de verdad, Mando $VERSION quedará en $BIN_PATH."
+        return
+    fi
+    say "Mando $VERSION está instalado en $BIN_PATH."
+    say "Abre http://localhost:7355/ en el PC y conecta el móvil con la IP o el QR del panel admin."
+    say "El servidor arranca al entrar en el escritorio, sin root."
+    say "Tu configuración de ~/.config/mando no se ha tocado."
+    if [ "$STAGED" -eq 1 ]; then
+        say "Modo escalonado: nada de esto se ha escrito fuera de $PREFIX."
+    fi
+}
+
+main() {
+    parse_args "$@"
+    check_platform
+    resolve_version
+    choose_paths
+    check_prerequisites
+    banner
+    step "comprobar la plataforma (Linux x86_64)"
+    note "este equipo cumple los requisitos"
+    acquire_binary
+    verify_binary
+    install_system_files
+    load_and_reload
+    apply_root
+    install_user_files
+    reload_user_services
+    run_probe
+    summary
+}
+
+main "$@"

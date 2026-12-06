@@ -9,6 +9,8 @@ use std::fmt;
 use std::sync::Arc;
 
 #[cfg(target_os = "linux")]
+pub mod probe;
+#[cfg(target_os = "linux")]
 pub mod uinput;
 
 /// A backend failure.

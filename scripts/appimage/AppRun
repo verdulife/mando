@@ -1,0 +1,46 @@
+#!/bin/sh
+#
+# AppRun de Mando dentro del AppImage.
+#
+# Antes de arrancar el servidor comprueba que `/dev/uinput` es escribible por el
+# usuario. Si no lo es, ofrece ejecutar «mando doctor --fix-udev», que instala la
+# regla udev con `TAG+="uaccess"` (una sola autorización, sin añadir a nadie a
+# ningún grupo) y recarga udev. Sin terminal no se puede preguntar: se avisa y el
+# servidor arranca igualmente, sirviendo la webapp sin mandos virtuales.
+#
+# La comprobación se repite en cada arranque, no sólo en el primero: si una
+# actualización del sistema deja el nodo sin permisos, el AppImage lo dice en vez
+# de fallar en silencio.
+
+set -u
+
+HERE=$(dirname "$(readlink -f "$0")")
+BINARY="$HERE/usr/bin/mando"
+UINPUT=/dev/uinput
+
+warn_udev() {
+    printf 'Mando: %s no es escribible por tu usuario.\n' "$UINPUT" >&2
+    printf 'Sin ese permiso el servidor arranca, pero no crea mandos virtuales.\n' >&2
+    printf 'Arréglalo con «mando doctor --fix-udev» (pide autorización una vez).\n' >&2
+}
+
+if [ ! -w "$UINPUT" ]; then
+    if [ -t 0 ] && [ -t 1 ]; then
+        printf 'Mando: %s no es escribible por tu usuario.\n' "$UINPUT"
+        printf '¿Quieres ejecutar «mando doctor --fix-udev» ahora? [s/N] '
+        answer=""
+        read -r answer || answer=""
+        case "$answer" in
+            s | S | si | sí | Sí | SI | y | Y | yes)
+                "$BINARY" doctor --fix-udev || warn_udev
+                ;;
+            *)
+                warn_udev
+                ;;
+        esac
+    else
+        warn_udev
+    fi
+fi
+
+exec "$BINARY" serve "$@"

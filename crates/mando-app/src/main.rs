@@ -37,6 +37,11 @@ enum Command {
         /// Print what --fix-udev would do, without writing or escalating anything.
         #[arg(long)]
         dry_run: bool,
+        /// Create a real pad, write one button and one axis, destroy it and fail
+        /// if any step fails or the device survives. This is the installer's gate
+        /// (ADR 0004) and it touches nothing on disk.
+        #[arg(long = "probe-pad")]
+        probe_pad: bool,
     },
 }
 
@@ -44,7 +49,11 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command.unwrap_or(Command::Serve { port: DEFAULT_PORT }) {
         Command::Serve { port } => serve(port),
-        Command::Doctor { fix_udev, dry_run } => doctor::run(fix_udev, dry_run),
+        Command::Doctor {
+            fix_udev,
+            dry_run,
+            probe_pad,
+        } => doctor::run(fix_udev, dry_run, probe_pad),
     }
 }
 

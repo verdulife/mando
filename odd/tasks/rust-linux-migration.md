@@ -1606,3 +1606,154 @@ servidor la aceptaba, y `grid-engine.js` reventaba con el `404`: mando en blanco
   status, 1 de avisos —con una fase más—, 19 de WebSocket —3 nuevos—), con
   `cargo fmt --all --check` y `cargo clippy --workspace --all-targets -- -D
   warnings` limpios.
+
+**L30 (T11: instalador único, AppImage, binario estático y release, 2026-12-06):**
+T11 queda entregado contra S3 (instalador que lo hace todo con comprobaciones),
+S5 (dos artefactos), S6 (integridad) y S7 (el mismo `install.sh` en cualquier
+distro). El binario estático musl es la premisa de las tres: sin él, un solo
+script no podría servir a Ubuntu, Debian, Arch y Fedora. **Nada de esto se ha
+publicado ni etiquetado.**
+
+- **`mando doctor --probe-pad` (la puerta de ADR 0004, que no existía).**
+  `crates/mando-input/src/probe.rs` crea un mando con la fábrica real, toma la
+  lista de dispositivos Xbox publicados en `/sys/class/input` *antes*, espera uno
+  nuevo con la identidad exacta (`Microsoft X-Box 360 pad`, `045e:028e:0114` bus
+  `03`), escribe el botón A (pulsar y soltar) y el eje X a tope, suelta el mando
+  y espera a que el dispositivo desaparezca. Falla con `ProbeError::Create`
+  (no hay `/dev/uinput`), `Missing` (no llega al kernel), `Write` (el kernel
+  rechaza un evento) o `Survived` (el dispositivo no se destruye). La creación se
+  reintenta hasta agotar el plazo: justo después de `udevadm trigger` la ACL puede
+  llegar milisegundos tarde y una apertura fallida no debe convertir una
+  instalación correcta en rechazada. El listón before/after evita que un mando
+  Xbox físico ya conectado haga pasar la prueba.
+  `doctor` solo ejecuta la sonda con `--probe-pad` (no se combina con
+  `--fix-udev` ni con `--dry-run`: sale con error en español) y no escribe nada
+  en disco. `cargo build -p mando-app && ./target/debug/mando doctor
+  --probe-pad` en esta máquina, ejecutado:
+
+  ```
+  [OK  ] mando de prueba creado: Microsoft X-Box 360 pad (045e:028e:0114 bus 03) en /sys/devices/virtual/input/input500
+  [OK  ] el kernel aceptó el botón A y el eje X del mando de prueba
+  [OK  ] mando de prueba destruido: /sys/devices/virtual/input/input500 ya no existe
+
+  El mando virtual funciona en este equipo.
+  ```
+
+  y salida 0. El fallo real se observó en un namespace (`unshare -rm` con un
+  `tmpfs` sobre `/dev`, sin `/dev/uinput`): salida 1 y
+  `Error: no se pudo crear el mando de prueba: el backend de entrada no está
+  disponible: no se pudo crear el mando virtual en /dev/uinput: No such file or
+  directory (os error 2)`.
+- **`install.sh`, el artefacto que se descarga.** Pasos que imprime y ejecuta,
+  en orden: comprobar Linux x86_64; descargar `mando-x86_64` y `SHA256SUMS` del
+  release; verificar el SHA-256; instalar el binario; instalar la regla udev;
+  instalar `modules-load.d`; `modprobe uinput`; `udevadm control --reload-rules`
+  y `udevadm trigger --name-match=uinput`; escribir la unidad `systemd --user`;
+  escribir la entrada XDG de autostart; `systemctl --user daemon-reload`; y
+  terminar ejecutando `mando doctor --probe-pad`, que bloquea la instalación si
+  no pasa (el diagnóstico en español del binario queda arriba).
+- **Rutas.** Instalación normal: `/usr/local/bin/mando`,
+  `/etc/udev/rules.d/60-mando-uinput.rules`,
+  `/etc/modules-load.d/mando-uinput.conf`,
+  `~/.config/systemd/user/mando.service` y
+  `~/.config/autostart/mando.desktop`. `--prefix DIR` es escalonada: las cinco
+  rutas bajo `DIR` (`DIR/bin`, `DIR/etc/udev/rules.d`,
+  `DIR/etc/modules-load.d`, `DIR/etc/systemd/user`, `DIR/etc/xdg/autostart`), sin
+  `modprobe`, `udevadm` ni `systemctl`, y sin privilegios; la prueba funcional sí
+  se ejecuta, sobre el binario instalado en el prefijo. `~/.config/mando` no se
+  lee, ni se escribe, ni se borra nunca.
+- **Elevación.** Solo los cinco comandos de root, acumulados y ejecutados en un
+  único `pkexec sh -c` (preferido) o `sudo sh -c`; si ya se es root, se ejecutan
+  directamente. La unidad, el autostart y la prueba funcional no escalan. Si no
+  hay `pkexec` ni `sudo`, el instalador se para antes de escribir nada.
+- **Integridad.** La suma se busca por el nombre del activo (`mando-x86_64`) en
+  `SHA256SUMS` con `awk`, se calcula con `sha256sum` (o `shasum -a 256`) y una
+  discrepancia cancela la instalación con las dos sumas en el mensaje. El
+  `--binary` local exige `--sums`: no hay forma de saltarse la verificación.
+- **Idempotencia.** `install` sobrescribe el binario y los ficheros de sistema;
+  las rutas de usuario se escriben solo si el contenido cambia (si no,
+  «sin cambios») y con `mv` sobre un temporal. Dos ejecuciones idénticas dejan el
+  mismo árbol byte a byte.
+- **Tests nuevos (17; cada uno declara en su comentario el entorno que lo pone
+  rojo). Seis unitarios de `probe.rs`, dos de `doctor`, uno de punta a punta
+  contra el binario, seis del instalador y dos del AppImage:**
+  - `mando-input` (6 unitarios de `probe.rs`): fábrica que no crea (`Create`),
+    `NullFactory` que nunca publica identidad (`Missing`), fixture que sobrevive
+    al `drop` (`Survived`), fixture que aparece-responde-desaparece (`Ok`, 3 pasos
+    y directorio borrado), dispositivo preexistente que no se confunde con la
+    sonda, y fábrica que falla dos veces y a la tercera crea (ACL tardía, 3
+    intentos). Rojos observados por mutación: quitando `wait_until_gone` de
+    `probe_with`, el del superviviente falla con `Report { device:
+    …/event9/device, … }`; quitando `create_with_retry`, el de la ACL tardía
+    falla con `Create` en el primer intento (`0 passed; 1 failed` en cada
+    filtro).
+  - `mando-app` (2 unitarios de `doctor`): `--probe-pad` no se combina con los
+    otros modos, y una fábrica sin dispositivo propaga el diagnóstico del backend
+    (`/dev/uinput` en el mensaje, salida distinta de cero). El segundo usa el
+    directorio y el plazo inyectados, así que no necesita dispositivo.
+  - `mando-app/tests/probe_pad.rs` (1, punta a punta real): ejecuta
+    `CARGO_BIN_EXE_mando doctor --probe-pad` y exige salida 0 y las tres frases.
+    Rojo en una máquina sin `/dev/uinput` escribible, con la instrucción de
+    `modprobe uinput` y la regla del ADR 0004, nunca un skip.
+  - `mando-app/tests/installer.rs` (6): `--dry-run` imprime los once pasos del
+    plan (URLs incluidas), nombra `pkexec` y no ejecuta nada (log del ejecutor fake
+    vacío, `home`/`config`/`tmp` vacíos); un binario manipulado se rechaza antes
+    de instalar; `--prefix` deja binario, regla, módulo, unidad y autostart
+    exactos (la regla y el módulo byte a byte iguales a `packaging/`) y solo
+    ejecuta la sonda; una sonda que falla hace fallar la instalación y conserva
+    el diagnóstico; dos ejecuciones idénticas dan el mismo árbol y conservan
+    `~/.config/mando/config.toml`; `uname -m = aarch64` se rechaza antes de nada.
+    Rojos observados por mutación (una por mutación, restaurada después):
+    quitando la comparación de sumas, falla el de la suma manipulada; quitando
+    la guarda `DRY_RUN` de `apply_root`, el ejecutor fake registra el `pkexec` y
+    falla el de simulación; ignorando el código de salida de la sonda, falla el
+    de la sonda rota.
+  - `mando-app/tests/appimage.rs` (2): un binario dinámico se rechaza
+    (`not statically linked`) y el AppDir contiene `AppRun` ejecutable (con
+    `doctor --fix-udev` y `exec "$BINARY" serve`), `usr/bin/mando` byte a byte,
+    `.desktop` con `Exec=mando serve`, `Icon=mando` y `X-AppImage-Version`, y el
+    icono. `appimagetool` se sustituye por un fake que copia el AppDir, así que
+    no hace falta FUSE. Rojo observado anulando la comprobación estática
+    (`ALLOW_DYNAMIC -eq 2`): falla el del binario dinámico.
+- **Ningún test escala ni toca el sistema.** Los instaladores de prueba usan un
+  `PATH` con `pkexec`, `sudo`, `udevadm`, `modprobe`, `systemctl`, `curl` y
+  `wget` falsos que solo escriben su línea en un log; el ejecutor se inyecta por
+  ese `PATH`. Los directorios temporales se crean bajo `TMPDIR` y un `Drop` los
+  borra aunque falle una aserción. `~/.config/mando` de ejemplo es un centinela
+  dentro del scratch.
+- **AppImage.** `scripts/build-appimage.sh` monta el AppDir (`AppRun`, `usr/bin/mando`,
+  `mando.desktop`, `mando.png` de 256×256 y `.DirIcon`) y llama a `appimagetool
+  --no-appstream`. `scripts/appimage/AppRun` comprueba `/dev/uinput` en cada
+  arranque; con terminal ofrece `mando doctor --fix-udev`, sin terminal avisa y
+  arranca el servidor (`exec "$BINARY" serve "$@"`). Toolchain: binario musl
+  estático, `appimagetool` (en CI se extrae del AppImage porque el runner no
+  tiene FUSE), `rsvg-convert` o ImageMagick, y coreutils. **Se ejecutó el montaje
+  del AppDir con un `appimagetool` fake y `--allow-dynamic` (el binario de esta
+  máquina no es estático); el AppImage real no se puede construir aquí.**
+- **Workflow nuevo `.github/workflows/release-rust.yml`** (el `release.yml` de
+  Bun no se toca): en un tag `v*` instala stable + target musl + `musl-tools` y
+  `librsvg2-bin`, prepara `/dev/uinput` para el runner (no tiene asiento logind;
+  regla 99 de CI solo para los tests), `bash -n` de los scripts, `cargo run -p
+  xtask -- ci`, build `--release --locked --target x86_64-unknown-linux-musl`
+  con `musl-gcc`, comprueba `statically linked` con `file`, construye el
+  AppImage, genera `mando-installer.sh` sustituyendo `@MANDO_VERSION@` y falla si
+  queda el marcador, escribe `SHA256SUMS` de los tres ejecutables, attesta
+  procedencia (`attest-build-provenance@v2`) y publica los cuatro activos.
+  **Solo se validó leyéndolo y parseándolo con `yaml.safe_load`; no se ejecutó.**
+- **`mando uninstall` queda fuera de T11** y anotado en el ADR: deshacer toca
+  configuración de usuario y `--purge`, que merecen su propia tarea.
+- **Ejecutado frente a solo leído.** Ejecutado aquí: `cargo run -p xtask -- ci`,
+  la sonda real y su fallo en namespace, los tests de instalador/AppImage con
+  ejecutores falsos, `bash -n` de `install.sh`, `scripts/build-appimage.sh` y
+  `scripts/appimage/AppRun`. Solo leído: el build musl estático, el AppImage con
+  `appimagetool` real y el workflow de GitHub. `shellcheck` no está instalado en
+  esta máquina (`command -v shellcheck` sin resultado), así que no hay resultado
+  que reportar; los scripts sí pasan `bash -n`.
+- **Verificación:** `cargo run -p xtask -- ci` verde con **223 tests** (25
+  `mando-app` —23 previos + 2 de `doctor`—, 2 de AppImage, 6 de instalador, 1 de
+  sonda real, 20 `mando-core`, 23 `mando-input` —17 previos + 6 de `probe`—, 6
+  de integración de `mando-input`, 80 unitarios de `mando-server`, 8 de estáticos
+  y QR, 8 de descubrimiento, 3 de `health`, 10 de layouts, 2 de mando, 3 de
+  rumble, 6 de status, 1 de avisos, 19 de WebSocket), con `cargo fmt --all
+  --check` y `cargo clippy --workspace --all-targets -- -D warnings` limpios. Los
+  206 tests de L29 siguen pasando; ninguno se debilitó ni se borró.

@@ -1,0 +1,130 @@
+# Release of the Rust/Linux line: one static musl binary, two published
+# artifacts (`mando-installer.sh` and `mando.AppImage`) plus the raw binary and
+# its `SHA256SUMS` so the installer can verify what it downloads.
+#
+# The frozen Bun app keeps its own workflow in `release.yml`; that file is not
+# touched. Both workflows attach files to the same GitHub release.
+#
+# Everything privileged here is CI plumbing for the test runner, which has no
+# logind seat: the real installer uses the uaccess rule that `packaging/` ships.
+
+name: Release (Rust, Linux)
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+env:
+  CARGO_TERM_COLOR: always
+  TARGET: x86_64-unknown-linux-musl
+
+jobs:
+  release:
+    name: Build and publish
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the Rust toolchain and the musl linker
+        run: |
+          rustup toolchain install stable --profile minimal \
+            --component rustfmt --component clippy --target "$TARGET"
+          rustup default stable
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends musl-tools librsvg2-bin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ env.TARGET }}
+
+      - name: Make /dev/uinput usable by the runner
+        # GitHub's runner has no logind seat, so the uaccess rule cannot grant
+        # the ACL the installer relies on. This is test-only plumbing: the
+        # functional tests create and destroy real pads and fail, loudly, when
+        # they cannot.
+        run: |
+          sudo modprobe uinput
+          sudo chmod 0666 /dev/uinput
+          printf 'KERNEL=="event*", SUBSYSTEM=="input", MODE="0666"\n' |
+            sudo tee /etc/udev/rules.d/99-mando-ci-input.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --subsystem-match=input
+          ls -l /dev/uinput
+
+      - name: Check the shell artifacts parse
+        run: bash -n install.sh scripts/*.sh scripts/appimage/AppRun
+
+      - name: Run the checks (fmt, clippy -D warnings, every test)
+        run: cargo run -p xtask -- ci
+
+      - name: Build the static binary
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: |
+          cargo build --release --locked --target "$TARGET" -p mando-app
+          mkdir -p dist
+          install -m 0755 "target/$TARGET/release/mando" dist/mando-x86_64
+
+      - name: Verify the binary has no shared libraries
+        run: |
+          file dist/mando-x86_64
+          file -b dist/mando-x86_64 | grep -q 'statically linked'
+
+      - name: Fetch appimagetool
+        # The runner has no FUSE, so extract the tool and use its AppRun.
+        run: |
+          curl --fail --silent --show-error --location --retry 3 \
+            --output appimagetool-x86_64.AppImage \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x appimagetool-x86_64.AppImage
+          ./appimagetool-x86_64.AppImage --appimage-extract
+          echo "APPIMAGETOOL=$PWD/squashfs-root/AppRun" >> "$GITHUB_ENV"
+
+      - name: Build the AppImage
+        run: |
+          scripts/build-appimage.sh \
+            --binary dist/mando-x86_64 \
+            --version "$GITHUB_REF_NAME" \
+            --output dist/mando.AppImage
+
+      - name: Build the installer with its version baked in
+        run: |
+          sed "s|@MANDO_VERSION@|${GITHUB_REF_NAME}|g" install.sh > dist/mando-installer.sh
+          chmod +x dist/mando-installer.sh
+          if grep -q '@MANDO_VERSION@' dist/mando-installer.sh; then
+            echo "the installer still carries the version placeholder" >&2
+            exit 1
+          fi
+          bash -n dist/mando-installer.sh
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd dist
+          sha256sum mando-x86_64 mando.AppImage mando-installer.sh > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Attest the build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/mando-x86_64
+            dist/mando.AppImage
+            dist/mando-installer.sh
+
+      - name: Publish the release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          # Notes are not regenerated here: the Bun workflow owns them, and two
+          # generators racing on the same tag would overwrite one another.
+          files: |
+            dist/mando-installer.sh
+            dist/mando.AppImage
+            dist/mando-x86_64
+            dist/SHA256SUMS
