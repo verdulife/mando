@@ -241,16 +241,28 @@ async fn admin_header_carries_the_version_and_the_source_pill() {
         "the footer must be gone: the version and the source link live in the header"
     );
 
-    // The source pill, before the status chip, with the Octocat mark inline.
+    // The source pill sits last, behind a divider: everything to its left acts on
+    // the app, it only points at the repository. Red before the header was
+    // reordered, when the pill led the group.
     let link_at = header
         .find("https://github.com/verdulife/mando")
         .expect("the header must link to the project");
     let chip_at = header
         .find("id=\"status-chip\"")
         .expect("the header must carry the status chip");
+    let gear_at = header
+        .find("id=\"settings-button\"")
+        .expect("the header must carry the settings control");
     assert!(
-        link_at < chip_at,
-        "the source pill must sit before the status chip"
+        chip_at < gear_at && gear_at < link_at,
+        "the header reads status, settings, then the source pill"
+    );
+    let divider_at = header
+        .find("w-px h-6 bg-panel-border")
+        .expect("a divider must separate the app's actions from the source pill");
+    assert!(
+        divider_at < link_at,
+        "the divider must sit between the app's actions and the source pill"
     );
 
     let tag_at = header
@@ -275,7 +287,10 @@ async fn admin_header_carries_the_version_and_the_source_pill() {
         "the source link is a pill, like the status chip"
     );
 
-    let pill = &header[link_at..chip_at];
+    // The pill is now the last thing in the header, so its extent is its own
+    // anchor and not the distance to the status chip.
+    let pill_end = link_at + header[link_at..].find("</a>").expect("the pill must close");
+    let pill = &header[link_at..pill_end];
     for mark in [
         "<svg",
         "viewBox=\"0 0 24 24\"",

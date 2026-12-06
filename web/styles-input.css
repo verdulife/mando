@@ -25,6 +25,12 @@ html {
   color-scheme: dark;
 }
 
+/* A native dialog is centred by the user agent only when it fits; with a cap it
+   sits at the top, so the panel's dialogs centre themselves. */
+.settings-dialog {
+  margin: auto;
+}
+
 @theme {
   --color-bg: #0a0a0a;
   --color-panel: #151515;
