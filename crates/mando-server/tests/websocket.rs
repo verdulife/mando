@@ -506,3 +506,359 @@ async fn a_corrupt_config_file_does_not_stop_the_server() {
     assert_eq!(hello["type"], "hello");
     assert_eq!(hello["layout"], "default");
 }
+
+/// `POST /api/layouts`, in the shape `web/layout-builder.js` posts.
+async fn post_layout(server: &Server, body: &str) -> StatusCode {
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/layouts")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_owned()))
+        .unwrap();
+    server.http.clone().oneshot(request).await.unwrap().status()
+}
+
+async fn delete_layout(server: &Server, id: &str) -> StatusCode {
+    let request = Request::builder()
+        .method("DELETE")
+        .uri(format!("/api/layouts/{id}"))
+        .body(Body::empty())
+        .unwrap();
+    server.http.clone().oneshot(request).await.unwrap().status()
+}
+
+/// The `error` string of a JSON reply, without asserting the status.
+async fn post_settings_body(server: &Server, player_id: u8, body: &str) -> (StatusCode, Value) {
+    let request = Request::builder()
+        .method("POST")
+        .uri(format!("/api/clients/{player_id}/settings"))
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_owned()))
+        .unwrap();
+    let response = server.http.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
+}
+
+#[tokio::test]
+async fn an_unknown_layout_is_rejected_and_leaves_the_config_alone() {
+    // Red environment: drop the catalogue check from `update_settings` and this
+    // answers `200`, applies `soundEnabled: false` and writes `no-existe` into
+    // `config.toml`, which then reaches the phone on every reconnect as a layout
+    // the frontend renders as a blank pad.
+    let server = start().await;
+    let mut ws = connect(server.port).await;
+    let _ = next_json(&mut ws).await;
+    ws.send(device_info(IPHONE, "iPhone", 5, "default"))
+        .await
+        .unwrap();
+    wait_for_device_info(&server, 1).await;
+
+    // A first legitimate choice gives the file something to lose.
+    assert_eq!(
+        post_settings(&server, 1, r#"{"layout":"racing"}"#).await,
+        StatusCode::OK
+    );
+    let before = std::fs::read(server.config_file()).expect("the config file");
+
+    let (status, body) =
+        post_settings_body(&server, 1, r#"{"soundEnabled":false,"layout":"no-existe"}"#).await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "El layout no-existe no existe");
+    assert_eq!(
+        std::fs::read(server.config_file()).expect("the config file"),
+        before,
+        "a rejected layout must not touch the file"
+    );
+    // Nothing else from the patch was applied either.
+    assert_eq!(client_layout(&server, 1).await, "racing");
+    let clients = get_json(&server, "/api/clients").await;
+    assert_eq!(clients[0]["soundEnabled"], true);
+}
+
+#[tokio::test]
+async fn an_unknown_default_layout_falls_back_to_the_builtin_one() {
+    // Red environment: remove `validate_default_layout` from `build_shared` and the
+    // greeting hands out `no-existe`, which the frontend renders as a blank pad.
+    // The warning it logs is asserted in `tests/warnings.rs`, which owns capture.
+    let server = start_with(|directories| {
+        std::fs::write(
+            directories.config_file(),
+            "default_layout = \"no-existe\"\n",
+        )
+        .unwrap();
+    })
+    .await;
+
+    let mut ws = connect(server.port).await;
+    assert_eq!(next_json(&mut ws).await["layout"], "default");
+}
+
+#[tokio::test]
+async fn a_remembered_layout_that_no_longer_exists_falls_back_to_the_default() {
+    // The admin deletes the layout a device is using. Red environment: apply the
+    // remembered layout without asking the catalogue and the returning phone ends up
+    // on `mi-layout`, which `/api/layouts/mi-layout` answers with a `404`; the
+    // renderer removes the pad and throws. Red as well without dropping the entry:
+    // the file keeps `mi-layout` and warns on every connection.
+    let server = start().await;
+    assert_eq!(
+        post_layout(
+            &server,
+            r#"{"id":"mi-layout","name":"Mi Layout","areas":["1fr"]}"#
+        )
+        .await,
+        StatusCode::CREATED
+    );
+
+    let mut first = connect(server.port).await;
+    let _ = next_json(&mut first).await;
+    first
+        .send(device_info(IPHONE, "iPhone", 5, "default"))
+        .await
+        .unwrap();
+    wait_for_device_info(&server, 1).await;
+    assert_eq!(
+        post_settings(&server, 1, r#"{"layout":"mi-layout"}"#).await,
+        StatusCode::OK
+    );
+    assert_eq!(next_json(&mut first).await["layout"], "mi-layout");
+    assert!(
+        server.config_contents().contains("mi-layout"),
+        "the choice is remembered while the layout exists"
+    );
+
+    // The admin deletes it.
+    assert_eq!(delete_layout(&server, "mi-layout").await, StatusCode::OK);
+    drop(first);
+    wait_until_empty(&server).await;
+
+    // The phone comes back still asking for the layout it rendered last time.
+    let mut again = connect(server.port).await;
+    assert_eq!(next_json(&mut again).await["playerId"], 1);
+    send_and_settle(
+        &mut again,
+        &server,
+        1,
+        device_info(IPHONE, "iPhone", 5, "mi-layout"),
+    )
+    .await;
+    assert_eq!(
+        client_layout(&server, 1).await,
+        "default",
+        "a layout the catalogue cannot serve is never applied"
+    );
+
+    // The stale entry is gone from the file, so the next save does not carry it.
+    assert!(
+        !server.config_contents().contains("mi-layout"),
+        "the stale entry must be dropped: {}",
+        server.config_contents()
+    );
+    assert_eq!(
+        post_settings(&server, 1, r#"{"layout":"racing"}"#).await,
+        StatusCode::OK
+    );
+    let contents = server.config_contents();
+    assert!(contents.contains(r#"= "racing""#), "{contents}");
+    assert!(!contents.contains("mi-layout"), "{contents}");
+}
+
+#[tokio::test]
+async fn a_user_layout_round_trips_from_the_editor_to_the_pad() {
+    // The verifier's probe: the catalogue check must not reject a legitimate id.
+    // Red environment: reject anything that is not embedded (ask only `builtin()`)
+    // and the layout the editor just saved is refused with a `400`.
+    let server = start().await;
+    assert_eq!(
+        post_layout(
+            &server,
+            r#"{"id":"mi-layout","name":"Mi Layout","areas":["1fr"]}"#
+        )
+        .await,
+        StatusCode::CREATED
+    );
+
+    let mut first = connect(server.port).await;
+    let _ = next_json(&mut first).await;
+    first
+        .send(device_info(IPHONE, "iPhone", 5, "default"))
+        .await
+        .unwrap();
+    wait_for_device_info(&server, 1).await;
+
+    assert_eq!(
+        post_settings(&server, 1, r#"{"layout":"mi-layout"}"#).await,
+        StatusCode::OK
+    );
+    assert_eq!(next_json(&mut first).await["layout"], "mi-layout");
+
+    // And it survives the reconnect, which is the whole point of remembering it.
+    drop(first);
+    wait_until_empty(&server).await;
+    let mut again = connect(server.port).await;
+    let _ = next_json(&mut again).await;
+    again
+        .send(device_info(IPHONE, "iPhone", 5, "default"))
+        .await
+        .unwrap();
+    assert_eq!(next_json(&mut again).await["layout"], "mi-layout");
+    assert_eq!(client_layout(&server, 1).await, "mi-layout");
+}
+
+/// Sends a frame and waits until the server has handled it.
+///
+/// `device_info` leaves no trace of its own — its three fields are the fingerprint,
+/// so repeating it changes nothing observable — so the caller's frame is followed by
+/// a button press and the wait is on that instead: the socket loop handles frames of
+/// one client in order.
+async fn send_and_settle(ws: &mut Ws, server: &Server, player_id: u8, frame: Message) {
+    ws.send(frame).await.unwrap();
+    ws.send(Message::Text(
+        r#"{"type":"button_down","button":"BA"}"#.into(),
+    ))
+    .await
+    .unwrap();
+
+    for _ in 0..100 {
+        let clients = get_json(server, "/api/clients").await;
+        let pressed = clients
+            .as_array()
+            .and_then(|clients| {
+                clients
+                    .iter()
+                    .find(|client| client["playerId"] == player_id)
+            })
+            .is_some_and(|client| client["buttonsCount"] == 1);
+        if pressed {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the server never handled the frame of client {player_id}");
+}
+
+#[tokio::test]
+async fn a_device_info_claim_the_catalogue_cannot_serve_keeps_the_current_layout() {
+    // Red environment: apply `device_info.layout` as-is, without asking the
+    // catalogue, and `/api/clients` reports `no-existe`; the page then removes the
+    // layout it is drawing and fetches a `404`. The warning this logs is asserted in
+    // `tests/warnings.rs`, which owns log capture.
+    let server = start().await;
+    let mut ws = connect(server.port).await;
+    assert_eq!(next_json(&mut ws).await["layout"], "default");
+
+    send_and_settle(
+        &mut ws,
+        &server,
+        1,
+        device_info(IPHONE, "iPhone", 5, "no-existe"),
+    )
+    .await;
+
+    assert_eq!(
+        client_layout(&server, 1).await,
+        "default",
+        "a layout the catalogue cannot serve is never applied"
+    );
+    // Nothing is pushed either: an error or a settings frame here would make the page
+    // fetch the layout the server just refused.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), ws.next())
+            .await
+            .is_err(),
+        "an unservable claim must not push settings"
+    );
+    assert!(
+        !server.config_file().exists(),
+        "a rejected claim must not write the config"
+    );
+    // The stream is still alive and the rest of it works.
+    assert_eq!(
+        post_settings(&server, 1, r#"{"layout":"racing"}"#).await,
+        StatusCode::OK
+    );
+    assert_eq!(next_json(&mut ws).await["layout"], "racing");
+}
+
+#[tokio::test]
+async fn a_device_info_claim_the_catalogue_can_serve_is_applied() {
+    // The normal path: the page restores its own choice and nothing is remembered
+    // for this device yet. Red environment: revert every claim that differs from the
+    // current layout (an over-broad fix) and the session stays on `default`, so the
+    // page and the server disagree about what is being drawn.
+    let server = start().await;
+    let mut ws = connect(server.port).await;
+    let _ = next_json(&mut ws).await;
+
+    send_and_settle(
+        &mut ws,
+        &server,
+        1,
+        device_info(IPHONE, "iPhone", 5, "shooter"),
+    )
+    .await;
+
+    assert_eq!(client_layout(&server, 1).await, "shooter");
+    // The page rendered this layout itself, so there is nothing to re-render.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), ws.next())
+            .await
+            .is_err(),
+        "a claim the page already rendered must not be pushed back"
+    );
+}
+
+#[tokio::test]
+async fn a_stale_claim_does_not_drop_the_remembered_layout() {
+    // Red environment: forget or overwrite the remembered entry when a claim is
+    // rejected (a tempting "the page is out of date, reset its choice") and this
+    // device loses the admin's choice, in memory and in the file, because its own
+    // page was one layout behind.
+    let server = start().await;
+    let mut first = connect(server.port).await;
+    let _ = next_json(&mut first).await;
+    send_and_settle(
+        &mut first,
+        &server,
+        1,
+        device_info(IPHONE, "iPhone", 5, "default"),
+    )
+    .await;
+    assert_eq!(
+        post_settings(&server, 1, r#"{"layout":"racing"}"#).await,
+        StatusCode::OK
+    );
+    assert_eq!(next_json(&mut first).await["layout"], "racing");
+    let before = std::fs::read(server.config_file()).expect("the config file");
+
+    // The phone comes back with a page that is one layout behind and claims a layout
+    // the admin has since deleted.
+    drop(first);
+    wait_until_empty(&server).await;
+    let mut again = connect(server.port).await;
+    assert_eq!(next_json(&mut again).await["layout"], "default");
+    send_and_settle(
+        &mut again,
+        &server,
+        1,
+        device_info(IPHONE, "iPhone", 5, "no-existe"),
+    )
+    .await;
+
+    // The remembered layout wins: the admin's choice, not the page's stale claim and
+    // not the default.
+    assert_eq!(client_layout(&server, 1).await, "racing");
+    let settings = next_json(&mut again).await;
+    assert_eq!(settings["type"], "settings");
+    assert_eq!(settings["layout"], "racing");
+    assert_eq!(
+        std::fs::read(server.config_file()).expect("the config file"),
+        before,
+        "a bad claim must not rewrite the config"
+    );
+}

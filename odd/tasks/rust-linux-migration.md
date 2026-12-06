@@ -1469,3 +1469,140 @@ cierra el bug de layout global y entrega las rutas de escritura del editor.
 - **Dependencia nueva:** `toml` 1.2 (misma MSRV 1.85 que el workspace) y
   `tracing-subscriber` como `dev-dependency` de `mando-server` para capturar los
   avisos.
+
+**L28 (T10.1: un layout se recuerda, se aplica o se usa por defecto sólo si el
+catálogo lo puede servir, 2026-12-06):** cierra el aviso A1 de la verificación
+independiente de `d34d33c`. Era un defecto real, no cosmético: un id desconocido
+llegaba a `config.toml`, se empujaba al móvil en cada reconexión y
+`web/components/mando-gamepad.js` se quedaba sin layout (`/api/layouts/<id>` es
+`404` sin `areas` y `web/components/grid-engine.js` lanza): **el mando se queda en
+blanco**. Un `default_layout` escrito a mano hacía lo mismo al arrancar, y en
+silencio.
+
+- **La regla, en un solo sitio:** `layouts::exists(user_directory, id)` — el
+  catálogo es exactamente lo que sirve `layouts::find`, así que un fichero de
+  usuario sigue tapando al integrado con el mismo id (no cambia la semántica del
+  catálogo) y un `id` con formato imposible no pasa.
+- **Los tres cruces, cerrados:**
+  1. `POST /api/clients/{id}/settings` con un layout que el catálogo no sirve
+     → **`400 {"error":"El layout no-existe no existe"}`** (el id va en el
+     mensaje) y **no cambia nada**: se valida antes de tocar la sesión, así que
+     tampoco se aplican el `soundEnabled` ni el `vibrationEnabled` que vinieran en
+     el mismo cuerpo, y no se escribe el fichero.
+  2. `default_layout` del fichero → `ConfigStore::validate_default_layout`, que se
+     llama en `build_shared` antes de que nadie lo lea: si el catálogo no lo
+     sirve, cae al integrado (`default`) con **un** aviso en español («el layout
+     por defecto no existe: se usa el integrado»). El fichero **no** se reescribe:
+     lo escribió el usuario y el aviso vuelve a salir en el siguiente arranque.
+     El `default_layout` fijado por `AppState::with_default_layout` pasa por la
+     misma regla (si no existe, también cae al integrado con su aviso).
+  3. Layout recordado de una huella cuyo fichero ya no está →
+     `ConfigStore::remembered_layout` devuelve `Remembered::Gone`: **no se aplica**
+     (la sesión pasa al layout por defecto y se empuja `settings`, para que el
+     navegador no se quede con el layout que acaba de borrar), avisa **una** vez
+     («el layout recordado para este dispositivo ya no existe: se usa el
+     integrado») y **borra la entrada del fichero** (`forget_layout`, misma
+     escritura atómica). Así la siguiente conexión de ese móvil devuelve
+     `Remembered::Nothing` y no vuelve a avisar; si la escritura falla, la entrada
+     se va igualmente de memoria y se registra el fallo aparte.
+- **Tests nuevos (6; cada uno declara en su comentario qué lo pone rojo), con el
+  entorno observado para cada rojo:**
+  - `an_unknown_layout_is_rejected_and_leaves_the_config_alone` (WebSocket) —
+    ROJO observado quitando la comprobación de `update_settings`: `left: 200`,
+    `right: 400`, y el fichero pasa a llevar `no-existe`.
+  - `an_unknown_default_layout_falls_back_to_the_builtin_one` (WebSocket) — ROJO
+    observado quitando `validate_default_layout` de `build_shared`: `left:
+    String("no-existe")`, `right: "default"` en el `hello`.
+  - fase 5 de `tests/warnings.rs` (mismo test único de captura de logs) — ROJO con
+    la misma mutación: el estado compartido se queda en `no-existe`; cubre además
+    que se emite **un** solo `WARN` con «el layout por defecto no existe».
+  - `a_remembered_layout_that_no_longer_exists_falls_back_to_the_default`
+    (WebSocket, punta a punta: se crea `mi-layout`, se asigna, el admin lo borra,
+    el móvil vuelve) — ROJO observado aplicando el recordado sin preguntar al
+    catálogo: el `settings` empujado es `mi-layout` y no llega el `default`
+    (`timeout esperando un mensaje del servidor`); ROJO también sin borrar la
+    entrada, porque el fichero seguiría llevando `mi-layout`.
+  - fase 6 de `tests/warnings.rs` — ROJO con esa misma mutación: `left:
+    Layout("borrado")`, `right: Gone`; cubre el aviso único y que la entrada
+    desaparece del fichero y de la memoria.
+  - `a_user_layout_round_trips_from_the_editor_to_the_pad` (WebSocket, la sonda del
+    verificador) — ROJO observado haciendo que `exists` sólo mire el catálogo
+    embebido: `left: 400`, `right: 200` al asignar un layout recién guardado.
+  - `config::tests::a_remembered_layout_the_catalogue_cannot_serve_is_dropped` y
+    `config::tests::an_unknown_default_layout_falls_back_and_keeps_the_file`
+    (unitarios) — ROJOS observados con las mutaciones de arriba (`Layout("borrado")`
+    en vez de `Gone`, y el fichero sin validar).
+  - Los 197 tests de L27 siguen pasando; ninguno se debilitó ni se borró.
+- **Verificación:** `cargo run -p xtask -- ci` verde con **203 tests** (23
+  `mando-app`, 20 `mando-core`, 17 `mando-input`, 6 de integración de
+  `mando-input`, 80 unitarios de `mando-server` —2 nuevos—, 8 de estáticos y QR, 8
+  de descubrimiento, 3 de `health`, 10 de layouts, 2 de mando, 3 de rumble, 6 de
+  status, 1 de avisos, 16 de WebSocket —4 nuevos—), con `cargo fmt --all --check`
+  y `cargo clippy --workspace --all-targets -- -D warnings` limpios.
+- **Fuera de alcance, como avisos y no como deuda olvidada:** A2 (`fsync` antes
+  del `rename`) y A3 (un directorio en el sitio del fichero) siguen sin tocar. Se
+  observa además que el layout que el propio navegador reclama en `device_info`
+  se sigue aplicando tal cual si no hay nada recordado: es la elección que esa
+  página ya renderizó y no es uno de los tres cruces que pedía esta tarea;
+  validarlo sería un cuarto sitio, y queda para que lo decida la revisión.
+
+**L29 (T10.1 bis: el cuarto cruce, el layout que reclama `device_info`, 2026-12-06):**
+cierra el sitio que L28 dejó anotado como observación y con él T10. Era el que un
+móvil pisa de verdad: la página manda su propia elección en `device_info.layout` y
+el servidor la aplicaba tal cual cuando no había nada recordado. Un móvil con una
+elección guardada que apunta a un layout que el admin borró la reclama, el
+servidor la aceptaba, y `grid-engine.js` reventaba con el `404`: mando en blanco.
+
+- **Dónde se aplica la regla:** en `handle_client_text` (`crates/mando-server/src/
+  lib.rs`), que es el único sitio donde el id que reclama el cliente y el catálogo
+  están a la vez. Tras aplicar el `device_info` se compara lo reclamado con lo que
+  la sesión ya tenía: si cambia y `layouts::exists` no lo sirve, se **deshace el
+  cambio** (`session.set_layout(before)`), se avisa una vez y no se responde nada
+  al cliente. La regla es la misma de L28, sin una segunda definición de «layout
+  válido».
+- **Aviso exacto:** «el layout que reclama el cliente no existe: se mantiene el
+  actual», con `player_id` y `layout = %id` como campos, así que el id aparece en
+  la línea.
+- **Qué se conserva:** lo que la sesión ya tenía —el layout recordado si lo hay, o
+  el de por defecto—, y el mensaje no se contesta con un error (es un flujo de
+  mensajes, no una petición): no se rompe la página. Tampoco se toca la entrada
+  recordada por una reclamación mala; `remembered_layout` corre después y sigue
+  mandando lo del admin, que es lo que el móvil acaba recibiendo cuando su página
+  se había quedado atrás.
+- **Efecto sobre el caso de L28 (layout recordado cuyo fichero ya no está):** como
+  la reclamación se rechaza antes, la sesión se queda en el layout por defecto y
+  ya no hay nada que empujar; el resultado observable es el mismo (la sesión acaba
+  en `default`) y la entrada obsoleta se sigue borrando del fichero. El test de
+  L28 se ajustó a ese observable (deja de esperar un `settings` y comprueba el
+  estado de la sesión), sin debilitar ninguna aserción.
+- **Tests nuevos (3 en WebSocket; `tests/warnings.rs` sigue con un único test, ahora
+  con una fase 7 por socket), con el entorno observado para cada rojo:**
+  - `a_device_info_claim_the_catalogue_cannot_serve_keeps_the_current_layout` —
+    ROJO observado aplicando la reclamación sin preguntar al catálogo (`if false`
+    en la comprobación): `left: "no-existe"`, `right: "default"` en
+    `/api/clients`. Comprueba además que no llega ningún `settings` en 200 ms, que
+    el socket sigue vivo (un cambio legítimo del admin llega después) y que no se
+    escribe `config.toml`.
+  - `a_device_info_claim_the_catalogue_can_serve_is_applied` — el camino normal: la
+    página restaura su propia elección y no se le empuja nada de vuelta. ROJO
+    observado con un arreglo demasiado amplio (`if current != before`, revertir
+    toda reclamación que difiera): `left: "default"`, `right: "shooter"`.
+  - `a_stale_claim_does_not_drop_the_remembered_layout` — reconexión con una página
+    una versión por detrás: gana el layout del admin y `config.toml` queda
+    byte a byte igual. ROJO observado escribiendo el fallback en la entrada
+    recordada al rechazar la reclamación: la sesión acaba en `default` y el fichero
+    cambia.
+  - fase 7 de `tests/warnings.rs` (mismo test único de captura, ahora con un
+    WebSocket real y un `button_down` detrás del `device_info` para saber que el
+    frame se procesó, porque el bucle de un cliente es ordenado): ROJO con la misma
+    mutación del primer test — la sesión se queda en `no-existe` y no hay ningún
+    `WARN`. Comprueba un solo aviso, el texto en español con el id, y que no llega
+    ningún `settings`.
+  - Los 203 tests de L28 siguen pasando; ninguno se debilitó ni se borró.
+- **Verificación:** `cargo run -p xtask -- ci` verde con **206 tests** (23
+  `mando-app`, 20 `mando-core`, 17 `mando-input`, 6 de integración de
+  `mando-input`, 80 unitarios de `mando-server`, 8 de estáticos y QR, 8 de
+  descubrimiento, 3 de `health`, 10 de layouts, 2 de mando, 3 de rumble, 6 de
+  status, 1 de avisos —con una fase más—, 19 de WebSocket —3 nuevos—), con
+  `cargo fmt --all --check` y `cargo clippy --workspace --all-targets -- -D
+  warnings` limpios.

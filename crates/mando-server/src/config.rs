@@ -161,6 +161,19 @@ fn directory_from(xdg_config_home: Option<&OsStr>, home: Option<&OsStr>) -> Opti
     Some(base.join("mando"))
 }
 
+/// What the config remembers for one device, once the catalogue rule has been
+/// applied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Remembered {
+    /// This device never chose a layout.
+    Nothing,
+    /// The layout this device chose, and the catalogue can still serve it.
+    Layout(String),
+    /// This device chose a layout the catalogue can no longer serve. The entry has
+    /// been dropped, so the next connection does not warn again.
+    Gone,
+}
+
 /// The loaded settings, and the file they came from.
 ///
 /// The in-memory copy is what the running server reads, so a save that fails
@@ -220,6 +233,54 @@ impl ConfigStore {
         self.config.layout_for(fingerprint)
     }
 
+    /// Applies the catalogue rule to the default layout.
+    ///
+    /// A default the catalogue cannot serve would leave every phone asking for a
+    /// layout that answers `404`, and the renderer throws before drawing anything:
+    /// the pad is blank. Such a value falls back to the built-in default with a
+    /// single Spanish warning.
+    ///
+    /// The file is not rewritten: the user has to fix a value they typed, and the
+    /// next save carries the corrected default anyway. Returns whether it fell back.
+    pub fn validate_default_layout(&mut self, known: impl Fn(&str) -> bool) -> bool {
+        if known(self.config.default_layout()) {
+            return false;
+        }
+        warn!(
+            layout = %self.config.default_layout(),
+            "el layout por defecto no existe: se usa el integrado"
+        );
+        self.config.default_layout = default_layout_name();
+        true
+    }
+
+    /// The layout this device chose, but only while the catalogue can serve it.
+    ///
+    /// A layout whose file disappeared — the admin deleted it — must not be
+    /// applied: the phone would remove its current layout and fetch a `404`.
+    /// Instead the entry is dropped from the file, so the next connection of this
+    /// device falls back to the default without warning again.
+    pub fn remembered_layout(
+        &mut self,
+        fingerprint: &str,
+        known: impl Fn(&str) -> bool,
+    ) -> Remembered {
+        let Some(layout) = self.config.layout_for(fingerprint).map(ToOwned::to_owned) else {
+            return Remembered::Nothing;
+        };
+        if known(&layout) {
+            return Remembered::Layout(layout);
+        }
+        warn!(
+            layout = %layout,
+            "el layout recordado para este dispositivo ya no existe: se usa el integrado"
+        );
+        if let Err(error) = self.forget_layout(fingerprint) {
+            warn!(%error, "no se pudo limpiar el layout recordado");
+        }
+        Remembered::Gone
+    }
+
     /// Remembers `layout` for `fingerprint` and writes the file.
     ///
     /// A device that already has this layout is not written again, so nothing
@@ -231,6 +292,24 @@ impl ConfigStore {
         self.config
             .devices
             .insert(fingerprint.to_owned(), layout.to_owned());
+        self.save()
+    }
+
+    /// Forgets the layout remembered for `fingerprint` and writes the file.
+    ///
+    /// Returns the layout that was dropped. The entry is gone from memory even
+    /// when the write fails, so a stale value cannot make the server warn on every
+    /// connection of that device; the failure is returned to be logged.
+    fn forget_layout(&mut self, fingerprint: &str) -> io::Result<Option<String>> {
+        let Some(layout) = self.config.devices.remove(fingerprint) else {
+            return Ok(None);
+        };
+        self.save()?;
+        Ok(Some(layout))
+    }
+
+    /// Writes the in-memory settings, when the environment named a file.
+    fn save(&self) -> io::Result<()> {
         let Some(directory) = self.directory.clone() else {
             return Ok(());
         };
@@ -562,6 +641,49 @@ mod tests {
 
         store.remember_layout("abc", "racing").expect("memory only");
         assert_eq!(store.layout_for("abc"), Some("racing"));
+    }
+
+    #[test]
+    fn a_remembered_layout_the_catalogue_cannot_serve_is_dropped() {
+        // Red environment: return the stored layout without asking the catalogue
+        // and this answers `Layout("borrado")`, which the phone renders as a blank
+        // pad because `/api/layouts/borrado` is a `404`.
+        let scratch = Scratch::new();
+        let mut store = ConfigStore::load(Some(scratch.path.clone()));
+        store.remember_layout("abc", "borrado").expect("saved");
+
+        assert_eq!(
+            store.remembered_layout("abc", |_| true),
+            Remembered::Layout("borrado".to_owned())
+        );
+        assert_eq!(store.remembered_layout("abc", |_| false), Remembered::Gone);
+        // Dropped in memory and on disk, so the next connection does not warn.
+        assert_eq!(store.layout_for("abc"), None);
+        assert_eq!(
+            ConfigStore::load(Some(scratch.path.clone())).layout_for("abc"),
+            None
+        );
+        assert_eq!(
+            store.remembered_layout("abc", |_| false),
+            Remembered::Nothing
+        );
+    }
+
+    #[test]
+    fn an_unknown_default_layout_falls_back_and_keeps_the_file() {
+        // Red environment: trust the file's `default_layout` and this stays
+        // `no-existe`, which every new client is handed at startup.
+        let scratch = Scratch::new();
+        scratch.write("default_layout = \"no-existe\"\n");
+        let mut store = ConfigStore::load(Some(scratch.path.clone()));
+
+        assert!(store.validate_default_layout(|id| id == DEFAULT_LAYOUT));
+        assert_eq!(store.default_layout(), DEFAULT_LAYOUT);
+        // A default the catalogue serves is left alone.
+        assert!(!store.validate_default_layout(|_| true));
+        // The file keeps what the user typed: it is theirs to fix, and the warning
+        // says so again on the next start.
+        assert!(scratch.contents().contains("no-existe"));
     }
 
     #[test]

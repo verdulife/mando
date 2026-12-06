@@ -30,7 +30,7 @@ use std::time::SystemTime;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
-use crate::config::ConfigStore;
+use crate::config::{ConfigStore, Remembered};
 use crate::discovery::{Announcement, Publication, Publisher};
 use crate::layouts::{LayoutDraft, LayoutSummary};
 use crate::session::{ClientSummary, Session, SessionManager};
@@ -271,12 +271,26 @@ fn build_shared(app: AppState) -> Shared {
     };
     let (pad_factory, pad_backend_available) = probe_pad_factory(app.pad_factory);
     let layouts_directory = app.layouts_directory.or_else(layouts::user_directory);
-    let config = ConfigStore::load(app.config_directory.or_else(config::directory));
+    let mut config = ConfigStore::load(app.config_directory.or_else(config::directory));
+    // A default the catalogue cannot serve would leave every phone blank, so the
+    // file's value is checked here, once, before anything reads it.
+    let known = |id: &str| layouts::exists(layouts_directory.as_deref(), id);
+    config.validate_default_layout(known);
     // An explicitly pinned default layout wins over the file; that is how a test
-    // or a supervisor states the answer instead of reading a preferences file.
-    let default_layout = app
-        .default_layout
-        .map_or_else(|| config.default_layout().to_owned(), str::to_owned);
+    // or a supervisor states the answer instead of reading a preferences file. The
+    // same rule applies to it: a pinned layout the catalogue cannot serve is not a
+    // default.
+    let default_layout = match app.default_layout {
+        Some(pinned) if known(pinned) => pinned.to_owned(),
+        Some(pinned) => {
+            warn!(
+                layout = %pinned,
+                "el layout por defecto no existe: se usa el integrado"
+            );
+            DEFAULT_LAYOUT.to_owned()
+        }
+        None => config.default_layout().to_owned(),
+    };
 
     Arc::new(Mutex::new(SharedState {
         version: app.version,
@@ -607,6 +621,22 @@ async fn update_settings(
             .into_response();
     };
 
+    // A layout the catalogue cannot serve is refused before anything changes: the
+    // phone would drop its current layout, fetch a `404` and draw nothing. Refusing
+    // the whole patch keeps sound and vibration from being applied behind a layout
+    // change that never happened.
+    if let Some(layout) = patch.layout.as_deref() {
+        let directory = lock(&shared).layouts_directory.clone();
+        if !layouts::exists(directory.as_deref(), layout) {
+            warn!(%layout, "layout desconocido en los ajustes de un cliente");
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("El layout {layout} no existe") })),
+            )
+                .into_response();
+        }
+    }
+
     let mut state = lock(&shared);
     let mut learned: Option<(String, String)> = None;
     {
@@ -738,10 +768,11 @@ fn handle_client_text(shared: &Shared, player_id: u8, text: &str) {
 
     let mut state = lock(shared);
     let introduced = matches!(message, ClientMessage::DeviceInfo { .. });
-    let (fingerprint, previous) = {
+    let (fingerprint, before, claimed) = {
         let Some(session) = state.sessions.get_mut(player_id) else {
             return;
         };
+        let before = session.layout().to_owned();
         let events = session.apply(message);
         session.emit(&events);
         if !introduced {
@@ -749,22 +780,50 @@ fn handle_client_text(shared: &Shared, player_id: u8, text: &str) {
         }
         (
             session.fingerprint().map(ToOwned::to_owned),
+            before,
             session.layout().to_owned(),
         )
     };
+
+    let Some(fingerprint) = fingerprint else {
+        return;
+    };
+    let directory = state.layouts_directory.clone();
+    let known = |id: &str| layouts::exists(directory.as_deref(), id);
+
+    // The fourth crossing: the layout the page claims in `device_info` is the one it
+    // rendered, and it is only applied when the catalogue can serve it. A phone
+    // whose stored choice points at a layout the admin deleted claims it on every
+    // connection; applying it would leave the page with a `404` it cannot draw. The
+    // client is not answered with an error — this is a message stream, not a
+    // request — and the remembered entry is not touched because of a bad claim.
+    let mut current = claimed;
+    if current != before && !known(&current) {
+        warn!(
+            player_id,
+            layout = %current,
+            "el layout que reclama el cliente no existe: se mantiene el actual"
+        );
+        if let Some(session) = state.sessions.get_mut(player_id) {
+            session.set_layout(before.clone());
+        }
+        current = before;
+    }
 
     // The phone has just said which device it is: if this one chose a layout last
     // time, that is the layout it gets, not the default and not what the browser
     // remembered for itself. Only a real change is pushed, so a reconnect that
     // already agrees with the file does not re-render the page.
-    let remembered = fingerprint
-        .as_deref()
-        .and_then(|fingerprint| state.config.layout_for(fingerprint))
-        .map(ToOwned::to_owned);
-    let Some(remembered) = remembered else {
-        return;
+    //
+    // A remembered layout whose file is gone is not applied: it is dropped from the
+    // config and the default takes its place, which is the only answer the pad can
+    // actually render.
+    let remembered = match state.config.remembered_layout(&fingerprint, known) {
+        Remembered::Nothing => return,
+        Remembered::Layout(layout) => layout,
+        Remembered::Gone => state.default_layout.clone(),
     };
-    if previous == remembered {
+    if current == remembered {
         return;
     }
     if let Some(session) = state.sessions.get_mut(player_id) {

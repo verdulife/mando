@@ -7,18 +7,24 @@
 //! dropped before it reaches the capture buffer. Keeping the whole capture in a
 //! single test, in a binary with no other test to run beside it, makes the
 //! assertions deterministic. The behaviour those warnings describe is asserted
-//! separately, without capture, in `src/config.rs` and `tests/layouts.rs`.
+//! separately, without capture, in `src/config.rs`, `tests/layouts.rs` and
+//! `tests/websocket.rs`.
 //!
-//! Red environments are named per assertion below.
+//! Each phase is a helper called by that one test: the assertions stay readable
+//! and the capture stays on one thread. Red environments are named per phase.
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use mando_server::config::ConfigStore;
-use mando_server::{AppState, router};
+use futures_util::{SinkExt, StreamExt};
+use mando_server::config::{ConfigStore, Remembered};
+use mando_server::{AppState, router, router_with_state};
 use std::io::Write;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio_tungstenite::tungstenite::Message;
 use tower::ServiceExt;
 use tracing_subscriber::fmt::MakeWriter;
 
@@ -62,6 +68,13 @@ impl Captured {
     fn clear(&self) {
         self.0.lock().unwrap().clear();
     }
+
+    /// Asserts that exactly one warning was logged and that it says `expected`.
+    fn assert_one_warning(&self, expected: &str) {
+        let logs = self.text();
+        assert_eq!(logs.matches("WARN").count(), 1, "one warning only: {logs}");
+        assert!(logs.contains(expected), "{logs}");
+    }
 }
 
 impl Write for Captured {
@@ -92,48 +105,57 @@ async fn a_broken_config_file_and_a_shadowing_layout_are_reported_in_spanish() {
         .finish();
     let guard = tracing::subscriber::set_default(subscriber);
 
-    // 1. A corrupt file: defaults, and exactly one warning.
-    // Red while a parse error propagates: the server never starts. Red with one
-    // warning per field instead of per file: the count is two.
+    broken_config_files_warn_once(&captured);
+    a_shadowing_layout_warns_once(&captured).await;
+    an_unknown_default_layout_warns_once(&captured);
+    a_stale_remembered_layout_is_dropped(&captured);
+    a_bad_device_claim_is_refused(&captured).await;
+
+    drop(guard);
+}
+
+/// Phases 1 to 3: a corrupt, a missing and an empty file each warn once and fall
+/// back to the defaults.
+///
+/// Red environment: let the parse error propagate and the server never starts; warn
+/// per field instead of per file and the counts are two.
+fn broken_config_files_warn_once(captured: &Captured) {
+    captured.clear();
     let corrupt = Scratch::new();
     corrupt.write("config.toml", "default_layout = [esto no es toml");
     let store = ConfigStore::load(Some(corrupt.path.clone()));
     assert_eq!(store.default_layout(), "default");
-    let logs = captured.text();
-    assert_eq!(logs.matches("WARN").count(), 1, "{logs}");
-    assert!(logs.contains("configuración ilegible"), "{logs}");
+    captured.assert_one_warning("configuración ilegible");
 
-    // 2. A missing file is not fatal either, and warns once.
     captured.clear();
     let missing = Scratch::new();
     let store = ConfigStore::load(Some(missing.path.clone()));
     assert_eq!(store.default_layout(), "default");
-    let logs = captured.text();
-    assert_eq!(logs.matches("WARN").count(), 1, "{logs}");
-    assert!(logs.contains("no hay configuración guardada"), "{logs}");
+    captured.assert_one_warning("no hay configuración guardada");
 
-    // 3. An empty file is the same story with its own message.
     captured.clear();
     let empty = Scratch::new();
     empty.write("config.toml", "\n\n");
     let store = ConfigStore::load(Some(empty.path.clone()));
     assert_eq!(store.default_layout(), "default");
-    let logs = captured.text();
-    assert_eq!(logs.matches("WARN").count(), 1, "{logs}");
-    assert!(logs.contains("configuración vacía"), "{logs}");
+    captured.assert_one_warning("configuración vacía");
+}
 
-    // 4. Saving a layout whose id is a built-in one is allowed and says so once.
-    // Red while the handler stays silent about the shadow: the count is zero.
-    //
+/// Phase 4: saving a layout whose id is a built-in one is allowed and says so once.
+///
+/// Red environment: keep the handler silent about the shadow and the count is zero.
+async fn a_shadowing_layout_warns_once(captured: &Captured) {
+    captured.clear();
     // Both directories are pinned so the state is built from a config file that
     // parses: an unreadable one would add its own warning to this capture.
-    captured.clear();
-    let valid = Scratch::new();
-    valid.write("config.toml", "default_layout = \"default\"\n");
+    let config = Scratch::new();
+    config.write("config.toml", "default_layout = \"default\"\n");
+    let layouts = Scratch::new();
     let app = router(
         AppState::new("test", 7355)
-            .with_layouts_directory(empty.path.clone())
-            .with_config_directory(valid.path.clone()),
+            .with_local_ip("192.168.1.10")
+            .with_layouts_directory(layouts.path.clone())
+            .with_config_directory(config.path.clone()),
     );
     let response = app
         .oneshot(
@@ -150,12 +172,138 @@ async fn a_broken_config_file_and_a_shadowing_layout_are_reported_in_spanish() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::CREATED);
     assert!(
-        Path::new(&empty.path).join("default.json").is_file(),
+        Path::new(&layouts.path).join("default.json").is_file(),
         "the shadowing layout is saved, not refused"
     );
-    let logs = captured.text();
-    assert_eq!(logs.matches("WARN").count(), 1, "{logs}");
-    assert!(logs.contains("tapa el integrado"), "{logs}");
+    captured.assert_one_warning("tapa el integrado");
+}
 
-    drop(guard);
+/// Phase 5: a `default_layout` that no file answers is never applied.
+///
+/// Red environment: remove `validate_default_layout` from `build_shared` and the
+/// shared state keeps `no-existe`, which every new client is handed at startup.
+fn an_unknown_default_layout_warns_once(captured: &Captured) {
+    captured.clear();
+    let directory = Scratch::new();
+    directory.write("config.toml", "default_layout = \"no-existe\"\n");
+    let (_, shared) = router_with_state(
+        AppState::new("test", 7355)
+            .with_local_ip("192.168.1.10")
+            .with_layouts_directory(directory.path.clone())
+            .with_config_directory(directory.path.clone()),
+    );
+    assert_eq!(shared.lock().unwrap().default_layout, "default");
+    captured.assert_one_warning("el layout por defecto no existe");
+}
+
+/// Phase 6: a remembered layout whose file was deleted is dropped, not applied.
+///
+/// Red environment: return the entry without asking the catalogue and it is applied
+/// on every reconnect (blank pad) and kept in the file (it warns again and again).
+fn a_stale_remembered_layout_is_dropped(captured: &Captured) {
+    captured.clear();
+    let directory = Scratch::new();
+    directory.write(
+        "config.toml",
+        "default_layout = \"default\"\n\n[devices]\nabc123 = \"borrado\"\n",
+    );
+    let mut store = ConfigStore::load(Some(directory.path.clone()));
+
+    assert_eq!(
+        store.remembered_layout("abc123", |_| false),
+        Remembered::Gone
+    );
+    captured.assert_one_warning("ya no existe");
+    let contents = std::fs::read_to_string(directory.path.join("config.toml")).unwrap();
+    assert!(!contents.contains("borrado"), "{contents}");
+    // The entry is gone, so the next connection has nothing to warn about.
+    assert_eq!(
+        store.remembered_layout("abc123", |_| false),
+        Remembered::Nothing
+    );
+    assert_eq!(
+        captured.text().matches("WARN").count(),
+        1,
+        "{}",
+        captured.text()
+    );
+}
+
+/// Phase 7: the fourth crossing, the layout the page claims in `device_info`.
+///
+/// A claim the catalogue cannot serve is not applied, warns once and pushes
+/// nothing. Red environment: apply the claim as-is and the session reports
+/// `no-existe`, which is the layout the page then fails to draw.
+async fn a_bad_device_claim_is_refused(captured: &Captured) {
+    captured.clear();
+    let config = Scratch::new();
+    config.write("config.toml", "default_layout = \"default\"\n");
+    let layouts = Scratch::new();
+    let (app, shared) = router_with_state(
+        AppState::new("test", 7355)
+            .with_local_ip("192.168.1.10")
+            .with_layouts_directory(layouts.path.clone())
+            .with_config_directory(config.path.clone()),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/ws"))
+        .await
+        .unwrap();
+    match ws.next().await.expect("a greeting").expect("a frame") {
+        Message::Text(text) => assert!(text.contains("\"type\":\"hello\""), "{text}"),
+        other => panic!("expected text, got {other:?}"),
+    }
+
+    ws.send(Message::Text(
+        serde_json::json!({
+            "type": "device_info",
+            "userAgent": "Mozilla/5.0 (iPhone)",
+            "platform": "iPhone",
+            "maxTouchPoints": 5,
+            "isIOS": true,
+            "layout": "no-existe",
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    // A button press behind the claim proves the frame was handled: one client's
+    // frames are handled in order.
+    ws.send(Message::Text(
+        r#"{"type":"button_down","button":"BA"}"#.into(),
+    ))
+    .await
+    .unwrap();
+
+    let mut layout = String::new();
+    for _ in 0..100 {
+        if let Some(session) = shared.lock().unwrap().sessions.get(1) {
+            layout = session.layout().to_owned();
+            if session.summary().buttons_count == 1 {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    assert_eq!(layout, "default", "the claim must not be applied");
+    captured.assert_one_warning("el layout que reclama el cliente no existe");
+    assert!(captured.text().contains("no-existe"), "{}", captured.text());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), ws.next())
+            .await
+            .is_err(),
+        "an unservable claim must not push settings"
+    );
 }

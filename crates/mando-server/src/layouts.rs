@@ -190,6 +190,19 @@ pub fn delete(directory: &Path, id: &str) -> io::Result<bool> {
     }
 }
 
+/// Whether the catalogue can serve `id`.
+///
+/// This is the rule every layout identifier has to pass before the server
+/// remembers it, applies it or hands it out as a default: a layout the catalogue
+/// cannot serve makes the frontend fetch a `404` with no `areas`, and
+/// `web/components/grid-engine.js` then throws and leaves the pad blank. A user
+/// file that shadows a built-in id answers here too, because [`find`] serves the
+/// user file first.
+#[must_use]
+pub fn exists(user_directory: Option<&Path>, id: &str) -> bool {
+    find(user_directory, id).is_some()
+}
+
 /// Raw JSON of the layout `id`, looked up in the user directory first and then
 /// in the embedded set.
 ///
