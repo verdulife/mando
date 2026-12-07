@@ -61,7 +61,11 @@ jobs:
             --output /tmp/google-chrome.deb \
             https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
           sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends /tmp/google-chrome.deb
+          # `librsvg2-bin` is what `scripts/build-appimage.sh` renders the icon with:
+          # without it the AppImage suite fails here, and the release build would fail
+          # in the same place, which is how this line was found in the first place.
+          sudo apt-get install --yes --no-install-recommends \
+            /tmp/google-chrome.deb librsvg2-bin
           test -x "$MANDO_CHROMIUM"
           "$MANDO_CHROMIUM" --version
 
