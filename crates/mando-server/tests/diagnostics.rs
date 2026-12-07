@@ -9,11 +9,12 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use mando_server::diagnostics::{self, Facts, PortProbe, PortState, Source, UINPUT_DEVICE};
 use mando_server::firewall::{Answer, Machine, PortAccess};
+use mando_server::update::LatestRelease;
 use mando_server::{AppState, Shared};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tower::ServiceExt;
 
 /// The port a test server serves on. The route reports the server's own port, and a
@@ -98,6 +99,54 @@ fn healthy() -> Facts {
         discovery: Ok(()),
         firewall: PortAccess::NoFirewall,
         autostart: None,
+        published: Ok(format!("v{}", mando_server::VERSION)),
+    }
+}
+
+/// A published-version probe that answers what a test states, and counts the runs.
+///
+/// The real probe asks GitHub through `curl`; the panel's checks are driven through
+/// this one so no test in this repository leaves the machine.
+#[derive(Debug)]
+struct Reported {
+    answer: Result<String, String>,
+    asked: Mutex<u32>,
+}
+
+impl Reported {
+    fn new(answer: Result<String, String>) -> Self {
+        Self {
+            answer,
+            asked: Mutex::new(0),
+        }
+    }
+
+    fn asked(&self) -> u32 {
+        *self.asked.lock().expect("the ask count")
+    }
+}
+
+impl LatestRelease for Reported {
+    fn latest(&self) -> Result<String, String> {
+        *self.asked.lock().expect("the ask count") += 1;
+        self.answer.clone()
+    }
+}
+
+/// A published-version probe that takes its time to answer, which is what a stalled
+/// network looks like from the report's side.
+#[derive(Debug)]
+struct Slow {
+    delay: Duration,
+}
+
+impl LatestRelease for Slow {
+    fn latest(&self) -> Result<String, String> {
+        std::thread::sleep(self.delay);
+        Err(format!(
+            "«curl» no respondió en {} s",
+            self.delay.as_secs_f32()
+        ))
     }
 }
 
@@ -106,24 +155,29 @@ fn router(source: Arc<dyn Source>) -> (axum::Router, Shared) {
     mando_server::router_with_state(AppState::new("test", PORT).with_diagnostics_source(source))
 }
 
+/// One `GET /api/diagnostics`, exactly as the panel sends it.
+async fn ask(app: &axum::Router) -> Value {
+    let request = Request::builder()
+        .uri("/api/diagnostics")
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
 /// One `GET /api/diagnostics`, waiting for a finished report.
 ///
 /// The route never makes a request wait for the checks: the first call starts the
 /// run and answers `running`, and this asks again until the answer is `ready`, which
 /// is exactly what the panel does.
 async fn diagnose(app: &axum::Router) -> Value {
-    let deadline = std::time::Instant::now() + TIMEOUT;
+    let deadline = Instant::now() + TIMEOUT;
     loop {
-        let request = Request::builder()
-            .uri("/api/diagnostics")
-            .body(Body::empty())
-            .unwrap();
-        let response = app.clone().oneshot(request).await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
-            .await
-            .unwrap();
-        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        let body = ask(app).await;
         if body["state"] == "ready" {
             return body;
         }
@@ -132,7 +186,7 @@ async fn diagnose(app: &axum::Router) -> Value {
             "the route answers running or ready and nothing else: {body}"
         );
         assert!(
-            std::time::Instant::now() < deadline,
+            Instant::now() < deadline,
             "the checks never finished: {body}"
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -167,6 +221,87 @@ async fn the_route_answers_the_very_checks_the_terminal_prints() {
     assert!(
         body["checks"][0]["detail"].as_str().is_some(),
         "every check carries its sentence: {body}"
+    );
+}
+
+#[tokio::test]
+async fn the_published_version_is_reported_by_both_renderers() {
+    // Red environment: the check added to the dialog and not to the terminal, or the
+    // reverse. The report a user pastes when asking for help would then disagree with
+    // what the dialog is showing — the one thing the shared module exists to prevent.
+    let mut facts = healthy();
+    facts.published = Ok("v9.9.9".to_owned());
+    let (app, _shared) = router(Arc::new(Stated::new(facts.clone())));
+    let body = diagnose(&app).await;
+
+    let checks = diagnostics::report(&facts);
+    assert_eq!(
+        body["checks"].as_array().map(Vec::len),
+        Some(8),
+        "the published version is a check like the others: {body}"
+    );
+    assert_eq!(body["checks"][7]["name"], "versión", "{body}");
+    assert_eq!(body["checks"][7]["outcome"], "warn", "{body}");
+    assert!(
+        body["checks"][7]["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("9.9.9")),
+        "the check names the published version: {body}"
+    );
+    assert_eq!(
+        body["text"].as_str(),
+        Some(diagnostics::render_text(&checks).as_str()),
+        "the terminal's text carries the same eighth check"
+    );
+    assert_eq!(
+        body["text"]
+            .as_str()
+            .map(|text| text.lines().filter(|line| line.starts_with('[')).count()),
+        Some(8),
+        "one line per check in the pasted report: {body}"
+    );
+    assert_eq!(
+        body["text"]
+            .as_str()
+            .map(|text| text.ends_with(diagnostics::READY)),
+        Some(true),
+        "an available update is news, not a blocking check: {body}"
+    );
+}
+
+#[tokio::test]
+async fn a_stalled_release_probe_never_holds_the_panel_request() {
+    // Red environment: ask GitHub inside the request. A settings dialog on a machine
+    // whose proxy eats the connection would sit there until the socket gave up, and
+    // the point of the route is that nobody waits for the checks.
+    let release = Arc::new(Slow {
+        delay: Duration::from_millis(1500),
+    });
+    let source: Arc<dyn Source> = Arc::new(diagnostics::Host::with_release(
+        Arc::new(Scripted::default()),
+        Arc::clone(&release) as Arc<dyn LatestRelease>,
+    ));
+    let (app, _shared) = router(source);
+
+    let started = Instant::now();
+    let first = ask(&app).await;
+    let answered = started.elapsed();
+    assert_eq!(first["state"], "running", "{first}");
+    assert!(
+        answered < Duration::from_millis(500),
+        "the request must answer before the check answers, and it took {answered:?}"
+    );
+
+    // The run still finishes, and the slow answer lands where the panel looks.
+    let body = diagnose(&app).await;
+    assert_eq!(body["checks"][7]["name"], "versión", "{body}");
+    assert_eq!(body["checks"][7]["outcome"], "warn", "{body}");
+    assert_eq!(
+        body["text"]
+            .as_str()
+            .map(|text| text.ends_with(diagnostics::READY)),
+        Some(true),
+        "a machine without an answer is still a machine Mando runs on: {body}"
     );
 }
 
@@ -213,8 +348,10 @@ async fn the_panel_path_asks_read_only_questions_and_never_escalates() {
         "ufw status",
         Answer::succeeded("Status: active\n\nTo   Action   From\n22/tcp   ALLOW   Anywhere\n"),
     ));
-    let source: Arc<dyn Source> = Arc::new(diagnostics::Host::new(
-        Arc::clone(&machine) as Arc<dyn Machine>
+    let release = Arc::new(Reported::new(Ok("v0.2.0".to_owned())));
+    let source: Arc<dyn Source> = Arc::new(diagnostics::Host::with_release(
+        Arc::clone(&machine) as Arc<dyn Machine>,
+        Arc::clone(&release) as Arc<dyn LatestRelease>,
     ));
     let (app, _shared) = router(source);
     let body = diagnose(&app).await;
@@ -222,12 +359,17 @@ async fn the_panel_path_asks_read_only_questions_and_never_escalates() {
     assert_eq!(body["state"], "ready", "{body}");
     assert_eq!(
         body["checks"].as_array().map(Vec::len),
-        Some(7),
+        Some(8),
         "the panel shows every check the terminal prints: {body}"
     );
     // The port check is about the server's own port, so no test ever binds it.
     assert_eq!(body["checks"][4]["detail"], "7411 en uso por este servidor");
     assert_eq!(body["checks"][5]["outcome"], "fail", "{body}");
+    // The published version is the eighth and last, and asking about it is one
+    // question, asked once by the run the panel started.
+    assert_eq!(body["checks"][7]["name"], "versión", "{body}");
+    assert_eq!(body["checks"][7]["outcome"], "warn", "{body}");
+    assert_eq!(release.asked(), 1, "one run, one question");
 
     let calls = machine.calls();
     for call in &calls {
@@ -274,6 +416,43 @@ fn the_checks_module_cannot_start_a_process() {
     assert!(
         !UINPUT_DEVICE.is_empty(),
         "the device node is one constant for the whole program"
+    );
+}
+
+#[test]
+fn the_release_probe_runs_two_clients_and_nothing_else() {
+    // Red environment: turn the one program the panel's diagnosis runs into something
+    // that writes (`-o file`, `--data`, a POST) or into a third program. The probe is
+    // the only place the checks leave this machine, so it is pinned here: two named
+    // clients, one `Command::new`, and an endpoint that is https — a question asked in
+    // the clear is a question a proxy can answer for us.
+    let source = include_str!("../src/update.rs");
+    let production = source
+        .split("#[cfg(test)]")
+        .next()
+        .expect("the file has a production part");
+    assert!(
+        production.contains(r#"const CURL: &str = "curl";"#),
+        "the first client is curl"
+    );
+    assert!(
+        production.contains(r#"const WGET: &str = "wget";"#),
+        "the second client is wget"
+    );
+    assert_eq!(
+        production.matches("Command::new(").count(),
+        1,
+        "one spawn, one program argument, so no other program can be named"
+    );
+    assert!(
+        mando_server::update::default_endpoint().starts_with("https://"),
+        "the published version is asked over TLS: {}",
+        mando_server::update::default_endpoint()
+    );
+    // And the module that holds the verdicts still runs no program at all.
+    assert!(
+        !include_str!("../src/diagnostics.rs").contains("Command::new"),
+        "the checks stay a file that runs nothing"
     );
 }
 

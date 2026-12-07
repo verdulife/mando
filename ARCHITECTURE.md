@@ -403,7 +403,7 @@ included) reads it from disk, so editing a file needs no rebuild.
 
 ```
 mando [serve] [--port|-p <PORT>]        # default subcommand, env MANDO_PORT
-mando doctor                            # seven checks, non-zero if one blocks
+mando doctor                            # eight checks, non-zero if one blocks
 mando doctor --fix-udev [--dry-run]     # install the udev rule + module file
 mando doctor --fix-firewall [--dry-run] # allow the port in the active firewall
 mando doctor --probe-pad                # real pad, created and destroyed
@@ -412,8 +412,9 @@ mando doctor --probe-pad                # real pad, created and destroyed
 `doctor` checks, in this order: the `uinput` kernel module, `/dev/uinput`,
 whether the current user can write it, discovery through Avahi (2 s deadline,
 `WARN` when missing), whether the HTTP port is free (`WARN` when taken), the
-firewall (`FAIL` when it blocks the port) and the autostart state. Blocking
-failures exit non-zero with the exact fix in Spanish.
+firewall (`FAIL` when it blocks the port), the autostart state, and whether a
+newer Mando is published. Blocking failures exit non-zero with the exact fix in
+Spanish.
 
 ### One set of checks, two renderers
 
@@ -425,11 +426,15 @@ use all three:
 
 - `observe(probe)` runs the probes and returns `Facts`: whether the module is
   loaded, whether the node exists, why it cannot be opened for writing, what
-  Avahi answered, whether the port could be bound, what the firewall does with it
-  and the two autostart paths. Nothing in it writes, and it starts no process of
-  its own: the only programs it asks for are the read-only queries of
-  `crate::firewall`.
-- `report(&facts)` turns facts into the seven checks — name, outcome, sentence.
+  Avahi answered, whether the port could be bound, what the firewall does with it,
+  the two autostart paths, and the last published release tag (or why it could
+  not be read). Nothing in it writes, and it starts no process of its own: the
+  only programs it asks for are the read-only queries of `crate::firewall`. The
+  published version is the exception to "this machine", and it is why
+  `crate::update` is a module of its own — reading that answer runs `curl` or
+  `wget` with read-only arguments, and the checks module stays a module that runs
+  no program.
+- `report(&facts)` turns facts into the eight checks — name, outcome, sentence.
   This is the single place a verdict exists.
 - `render_text(&checks)` and `render_lines(&checks)` print them the way the
   terminal prints them. `GET /api/diagnostics` serves both the checks and that
@@ -457,6 +462,34 @@ answers without touching the machine, which is what keeps that poll from startin
 one run per poll; a modal reopened later gets a fresh one. The panel gives up
 after fifteen seconds and says so, so a wedged probe can never leave the dialog
 spinning.
+
+### The one check that leaves the machine
+
+The published-version check asks
+`https://api.github.com/repos/verdulife/mando/releases/latest` — the repository
+`install.sh` downloads from, compared against the installer by a test. It is
+unauthenticated and read-only: one `GET`, one `tag_name`. Nothing in this
+workspace speaks TLS, so the question goes through `curl` (or `wget`), the same
+two programs the installer already needs; carrying a TLS stack and a root
+certificate store would be a different product, and one that has to keep its
+trust store current. A machine with neither client answers «no se pudo
+comprobar».
+
+Three outcomes and no failure: «al día», «hay una versión más nueva» (`WARN`, with
+the published version named, because Mando works and the update is the user's
+choice) and «no se pudo comprobar» (`WARN`, with the reason). An offline or
+air-gapped machine must never see a red line here: nothing about it is broken,
+and the installer's gate is a different question.
+
+The attempt gets two seconds end to end — one client, no retries, a deadline in
+`crate::update` that kills the process even if its own `--max-time` would not — so
+`mando doctor` is still a command a user waits for, and the panel route never
+waits at all. Only success is cached: the tag lives for six hours in
+`$XDG_CACHE_HOME/mando/latest-release` (`~/.cache/mando` when the variable is
+unset), which is what makes a program that runs at login ask once instead of
+every session. The file can be deleted without breaking anything; a failure is
+never written, so a laptop that was offline a minute ago recovers on the next run
+instead of being wrong for hours.
 
 ### Reset: two acts, two routes
 

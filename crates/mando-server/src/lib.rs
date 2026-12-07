@@ -14,6 +14,7 @@ pub mod layouts;
 pub mod messages;
 pub mod network;
 pub mod session;
+pub mod update;
 
 use axum::extract::rejection::JsonRejection;
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
@@ -44,6 +45,13 @@ use crate::session::{ClientSummary, Session, SessionManager, clean_name};
 
 /// Port Mando listens on when nothing else is configured.
 pub const DEFAULT_PORT: u16 = 7355;
+
+/// The version this binary reports, and the one the update check compares with.
+///
+/// One literal for the whole program: `mando --version`, `/health`, the panel's
+/// settings footer and the published-version check all name the same string, which
+/// is `[workspace.package] version` because every crate takes it from there.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Layout used for clients that have not chosen one.
 pub const DEFAULT_LAYOUT: &str = config::DEFAULT_LAYOUT;

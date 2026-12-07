@@ -13,7 +13,10 @@ use clap::{Parser, Subcommand};
 use mando_server::{AppState, DEFAULT_PORT};
 use std::net::{Ipv4Addr, SocketAddr};
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The version this binary reports: the same constant the update check compares
+/// with, so the sentence `mando doctor` prints about the published release is about
+/// the version `mando --version` says this is.
+const VERSION: &str = mando_server::VERSION;
 
 #[derive(Debug, Parser)]
 #[command(

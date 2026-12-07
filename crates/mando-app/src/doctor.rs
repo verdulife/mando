@@ -2,11 +2,13 @@
 //!
 //! The checks themselves are not here. `mando doctor` and the panel's settings
 //! dialog read the same ones from the same code, so a machine that passes here
-//! passes there and a sentence that changes changes in both places. What stays in
-//! this file is the part that is only the terminal's: parsing the request, printing
-//! the report, and the two fixes — [`crate::udev::fix`] and
-//! [`crate::firewall::fix`] — which no panel can reach, because a web page able to
-//! write to `/etc` is the one thing this product must not have.
+//! passes there and a sentence that changes changes in both places — including the
+//! eighth one, the published version, which is read by `mando_server::update` and
+//! compared here only through the same `report`. What stays in this file is the part
+//! that is only the terminal's: parsing the request, printing the report, and the two
+//! fixes — [`crate::udev::fix`] and [`crate::firewall::fix`] — which no panel can
+//! reach, because a web page able to write to `/etc` is the one thing this product
+//! must not have.
 
 use anyhow::{Result, bail};
 use mando_server::diagnostics::{self, PortProbe};

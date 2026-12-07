@@ -77,6 +77,7 @@ compartidas, que es lo que hace válida esta afirmación.
 | T32 | Prueba de humo del panel en un navegador real dentro de `cargo xtask ci`: arranca el binario `serve` y un Chromium headless por el protocolo DevTools —tarjeta, pulsación que enciende el dibujo en menos de un segundo, forma de la rejilla con uno y dos mandos, marco 16:9 del editor, componentes reales, marcas de la barra lateral, borrado exacto y `?connect=1`—, descubre el navegador por `MANDO_CHROMIUM`, `PATH` o la caché de Playwright, y añade un workflow que instala Chrome y no permite omitirla en CI | S1 | inline | ✔ L63 |
 | T33 | Diagnóstico y restablecimiento dentro de los ajustes sin dos versiones de la verdad: las siete comprobaciones pasan de `mando doctor` a `mando-server::diagnostics` —`observe`/`report`/`render_text`, una sola función de veredicto y dos renderizadores, con el puerto como único hecho que cada llamador pregunta a su manera—, el panel las pide bajo demanda por `GET /api/diagnostics` (arranca la ejecución y contesta `running`, sin dejar ninguna petición esperando) y copia el texto del terminal tal cual; dos reinicios separados —`POST /api/devices/forget` olvida nombre y layout recordado, `POST /api/settings/reset` restaura además idioma, sonido, vibración y layout por defecto—, ambos con confirmación nativa que nombra la pérdida, ninguno toca un fichero de layout del usuario ni el mando conectado, y los dos quedan escritos de forma atómica o no quedan | S1 | inline | ✔ L64 |
 | T34 | Idioma del servidor y del móvil, y la versión fuera de la hoja de estado: las frases que produce el servidor —el `error` de una ruta, el `notice` de una tarjeta, el saludo que recibe un mando— pasan a `mando-server::messages`, una tabla con una columna por idioma y un `Message` por frase, y se escriben en el idioma guardado en `config.toml` —el mismo que escribe el panel y lee el móvil—, sin que ninguna petición declare uno propio y con `Locale::from_setting` como único sitio donde un valor ausente o desconocido cae en `es-ES`; la app táctil entra en el mismo diccionario (`web/i18n.js`) con las cuatro frases de su estado —lee el idioma guardado antes de definir sus componentes—, y la hoja de datos de la píldora de estado deja de llevar la versión, que solo vive en el pie de los ajustes | S1 | inline | ✔ L65 |
+| T35 | `mando doctor` cumple la última frase del ADR 0004 con una octava comprobación que compara la versión del binario con la última publicada: `https://api.github.com/repos/verdulife/mando/releases/latest`, leída con `curl`/`wget` desde `mando-server::update` (con un solo `Command::new` y argumentos de solo lectura), con dos segundos de plazo que matan al cliente y caché de seis horas en `$XDG_CACHE_HOME/mando/latest-release` que solo guarda el acierto; contesta «al día», «hay una versión más nueva (X)» o «no se pudo comprobar (motivo)», ninguna bloqueante, con el veredicto en `diagnostics::check_update` para que el terminal y el panel digan lo mismo | S1 | inline | ✔ L67 |
 
 ## Log
 
@@ -4928,3 +4929,147 @@ y el diseño queda escrito, 2026-12-07):** tres cosas que L60 dejó a medias.
 - `mando doctor` comparando la versión instalada con la última publicada sigue sin
   existir; ADR 0004 lo declara pendiente y no se ha inventado aquí.
 
+
+**L67 (T35: `mando doctor` dice si hay un Mando más nuevo, 2026-12-10):** la última
+frase que el ADR 0004 prometía y no tenía, en sus propias palabras: «el propio
+`install.sh` actúa como actualizador al reejecutarse; `mando doctor` informa de la
+versión instalada frente a la última publicada». Ahora es la octava comprobación.
+
+- **Dónde pregunta.** `https://api.github.com/repos/verdulife/mando/releases/latest`,
+  sin autenticar y de solo lectura: un `GET`, un `tag_name`. El repositorio es una
+  constante (`update::RELEASE_REPOSITORY`) y `crates/mando-server/tests/update.rs`
+  la compara con el `UPSTREAM_REPOSITORY` de `install.sh`: avisar de una release que
+  el instalador no puede descargar sería peor que callarse. `MANDO_RELEASE_URL`
+  permite apuntar la comprobación a otro sitio —un test, un espejo— y solo se acepta
+  con `http://` o `https://`; un valor inútil se descarta con un aviso y se usa el
+  repositorio.
+- **Cómo pregunta, y por qué con un proceso.** Nada en este workspace habla TLS, y un
+  binario estático que llevara su propia pila TLS y su almacén de certificados raíz
+  sería otro producto, con la obligación de mantenerlo al día. Se pregunta con
+  `curl` y, solo si no está instalado, con `wget`: los dos programas que `install.sh`
+  ya necesita para descargar Mando. Un sistema sin ninguno contesta «no se pudo
+  comprobar», que no es un fallo. El proceso vive en
+  `crates/mando-server/src/update.rs` **precisamente** para que `diagnostics.rs`
+  siga siendo el módulo que no arranca ninguno, y un test lo fija por los dos lados:
+  `diagnostics.rs` no contiene `Command::new`, y `update.rs` tiene exactamente un
+  `Command::new`, dos únicos nombres de programa (`curl`, `wget`), una URL que
+  empieza por `https://` y ningún argumento de escritura (`-o`, `--data`, `-X`,
+  `--upload-file`…).
+- **Las tres respuestas, y ningún rojo.** «Al día: la última versión publicada es
+  X (esta es Y)» (`OK`), «hay una versión más nueva publicada (X); esta es Y, y se
+  actualiza volviendo a ejecutar el instalador o bajando el AppImage nuevo» (`WARN`,
+  porque Mando funciona y la actualización la decide el usuario) y «no se pudo
+  comprobar si hay una versión más nueva (motivo); esta es Y y Mando funciona sin
+  conexión, así que no hay nada que arreglar» (`WARN`). Ninguna es `FAIL`, así que
+  `is_blocking` no cambia y `doctor` no puede salir distinto de cero por esto: sin
+  red, con un DNS roto, con el plazo agotado, con un proxy que se come la petición o
+  con una respuesta que no es la esperada, la máquina no está rota. El cuarto camino
+  —un `tag_name` que no es una versión, como `nightly`— cae en la misma respuesta en
+  vez de inventar una versión a la que actualizarse. Las versiones se comparan por
+  números, no como texto: `0.10.0` es más nueva que `0.9.0`.
+- **El plazo, y quién espera.** Dos segundos para el intento entero: un solo cliente,
+  sin reintentos —reintentar con `wget` tras un `curl` fallido gastaría el
+  presupuesto dos veces y convertiría dos segundos en cuatro en la máquina que
+  importa, la que no tiene ruta—, `--max-time`/`--timeout` en el programa y un plazo
+  propio en `update.rs` que hace `kill` al hijo aunque su bandera no cubriera el
+  atasco (los dos flujos se drenan en su propio hilo, con tope de 64 KiB, para que un
+  cliente charlatán no bloquee la espera). Así `doctor` sigue siendo un comando que
+  se espera, y la ruta del panel no espera nada: las comprobaciones siguen yendo al
+  *blocking pool* y la petición contesta `running`.
+- **La caché, y por qué un programa que arranca al entrar la necesita.** Mando
+  arranca con la sesión, así que sin caché preguntaría a GitHub una vez por sesión y
+  una máquina aislada pagaría el plazo entero en cada entrada para que le dijeran lo
+  que ya sabía. La etiqueta publicada se cree **seis horas** (cuatro preguntas al día
+  como mucho; una respuesta con horas de retraso en el peor caso, y un Mando recién
+  actualizado no se cree nada raro porque su propia versión ya es la publicada) y
+  vive en una línea de `$XDG_CACHE_HOME/mando/latest-release`, o bajo
+  `~/.cache/mando` si la variable no está. Es un fichero que se puede borrar sin
+  romper nada: la siguiente comprobación vuelve a preguntar. Solo se guarda el
+  acierto, nunca el fallo, porque un portátil que estaba sin red hace un minuto es
+  justo el caso que no puede quedarse equivocado durante horas. La escritura es
+  temporal + renombrado con el pid en el nombre temporal, y si falla solo deja una
+  línea de registro: la caché es una economía, nunca un requisito.
+- **Una sola implementación para los dos.** El veredicto se decide en
+  `diagnostics::check_update` a partir de `update::compare`, y `Facts` gana el campo
+  `published: Result<String, String>` (lo observado, como `discovery`), así que el
+  terminal y el panel dicen lo mismo porque es la misma función. La versión de
+  referencia es `mando_server::VERSION` (`[workspace.package] version`), que es
+  también la que imprimen `mando --version` y `/health`: `mando-app` deja de tener su
+  propio `env!("CARGO_PKG_VERSION")` y usa esa constante. La comprobación va la
+  última, después de `autostart`: es la única que es noticia y no requisito, y el
+  orden de las siete anteriores no se mueve.
+- **Los tests, y qué pone rojo a cada uno (observado revirtiendo el mecanismo y
+  restaurando a mano).** En `update.rs`, diez unitarios: el endpoint es el del
+  instalador (rojo si la constante cambia y el test del instalador no); un
+  `MANDO_RELEASE_URL` inútil no sustituye al repositorio (rojo aceptando
+  `api.github.com` o `ftp://`); los clientes no llevan ningún argumento de escritura
+  (rojo añadiendo `-o`); las versiones se comparan por números (rojo comparando
+  texto: «left: Some((1, 0, 0)), right: None» fue justo el fallo del primer borrador
+  con `v1.x.0`); las tres respuestas salen de una sola comparación; un cuerpo sin
+  `tag_name` no es una versión; la caché se resuelve por XDG; una etiqueta guardada
+  se sirve sin preguntar (rojo si la caché se escribe y no se lee); una ventana de
+  cero no reutiliza nada (rojo con la ventana decorativa); y sin caché se pregunta y
+  el fallo no se guarda. En `diagnostics.rs`, tres unitarios: al día es `OK` y nombra
+  la versión; una más nueva es `WARN` y nombra la publicada; un plazo agotado, un
+  `404` y un portal cautivo son el mismo `WARN` con su motivo y ninguno bloquea.
+  `tests/update.rs` (5): el repositorio coincide con `install.sh` (rojo en un fork),
+  una respuesta real por el cliente real se guarda (rojo sin caché), una respuesta
+  mal formada no se guarda (rojo guardando el fallo), un endpoint atascado se corta
+  en el plazo —medido con `Instant`, presupuesto de 200 ms, tope de 2 s— (rojo sin
+  plazo propio: el test se colgaría) y la comparación por números. `tests/diagnostics.rs`
+  (8, tres nuevos): la octava fila en el panel y en el texto que se copia, idéntica a
+  `report(&facts)` y terminando en `READY` aunque haya versión nueva (rojo con un
+  segundo veredicto detrás de la ruta, o con la comprobación añadida solo al panel);
+  un sondeo de versión atascado (1500 ms) no retrasa la petición —contesta `running`
+  en menos de 500 ms y el informe llega después— (rojo con la comprobación dentro de
+  la petición); y la sonda solo ejecuta dos clientes de solo lectura sobre una URL
+  `https` (rojo con un tercer programa, con un `Command::new` de más o con un
+  endpoint en claro). `panel_browser.rs` sube de siete a **ocho** filas pintadas.
+  `crates/mando-app/tests/update_check.rs` (3, nuevo) usa el binario de verdad con
+  `MANDO_RELEASE_URL` en un stub de loopback: una versión nueva es la última línea,
+  es `[WARN]` y no hay ningún `[FAIL] versión` (rojo si la actualización bloquea);
+  sin red la línea dice «no se pudo comprobar» y no se guarda nada (rojo cacheando el
+  fallo); y la segunda ejecución se contesta desde la caché con el stub contando sus
+  conexiones (rojo preguntando en cada arranque).
+- **Verificación.** `cargo run -p xtask -- ci` en verde con **477 tests en 36 líneas
+  `test result`** (L66: 453 en 34), 0 fallos: 141 unitarios de `mando-server` (eran
+  128: diez de `update`, tres de `diagnostics`), 8 de `tests/diagnostics.rs` (eran 5),
+  5 del `tests/update.rs` nuevo, 3 del `update_check.rs` nuevo y `panel_browser` con
+  sus 5 igual. `fmt --all --check` y `clippy --workspace --all-targets -- -D
+  warnings` limpios, sin `#[allow]` nuevo y sin `unsafe`.
+- **La suite no sale a la red, y se comprobó de dos maneras.** Primero con dos
+  envoltorios de `curl` y `wget` en el `PATH` que registran la URL de cada llamada y
+  luego ejecutan el cliente real: `cargo test --workspace --no-fail-fast` en verde
+  (477/0) y el registro entero apunta a `127.0.0.1` —los stubs de `tests/update.rs`,
+  de `update_check.rs` y el puerto cerrado del panel—; ni una sola petición a
+  `api.github.com`, que es lo que el panel usaría si nadie lo apuntara a otro sitio.
+  Después, la suite entera dentro de `unshare -rn` (sin red, solo loopback):
+  457 pasan y 20 fallan, y los veinte son por ser **root** dentro del espacio de
+  nombres —el instalador se niega a ejecutarse como root, `uninstall` espera pedir
+  privilegios, y dos tests de guardado se apoyan en que un directorio de solo lectura
+  no se puede escribir, cosa que root ignora—, ninguno por red. Es un artefacto de
+  la prueba, no del cambio: fuera del espacio de nombres pasan.
+- **El binario estático sigue siendo estático.** `cargo build --release --target
+  x86_64-unknown-linux-musl -p mando-app` con el toolchain de `~/.rustup` y
+  `CARGO_TARGET_DIR` fuera del árbol: 12 116 376 bytes, `file` dice `static-pie
+  linked` y `ldd` dice `statically linked`. Con `HOME`/`XDG_*` temporales y
+  `MANDO_RELEASE_URL` en un puerto cerrado, `doctor --port 7613` imprime las **ocho**
+  líneas y la última es `[WARN] versión: no se pudo comprobar … «curl» terminó con
+  exit status: 7: curl: (7) Failed to connect …`; sale con 1 por el `FAIL` de
+  cortafuegos que ya existía (L64), no por la versión. Contra un stub de loopback que
+  publica `v0.9.9`, la línea es `[WARN] versión: hay una versión más nueva publicada
+  (v0.9.9); esta es 0.1.0 …`, el fichero `latest-release` aparece con `v0.9.9`, y una
+  segunda ejecución con el stub ya parado sigue contestando `v0.9.9` desde la caché.
+- **CSS y caché.** `web/styles.css` no cambia: regenerado con el motor fijado
+  (`4.3.5`) en un fichero fuera del árbol y `cmp` lo dio idéntico byte a byte, así
+  que no hay nada que commitear por ese lado. `CACHE_NAME` no sube porque ningún
+  fichero servido cambia: el panel pinta una fila más sin tocar `admin.html` ni
+  `i18n.js`, y el test del navegador lo comprueba sobre las ocho pintadas.
+- **Lo que no se prueba aquí.** La respuesta real de GitHub: forma exacta del cuerpo,
+  límite de peticiones sin autenticar y comportamiento a través de un proxy de
+  verdad. Nada se ha publicado nunca —no hay tag ni release—, así que «hay una
+  versión más nueva» solo se ha visto contra un stub y «al día» solo con la versión
+  del binario contra sí misma; la primera release real será la primera vez que la
+  comprobación lea un `tag_name` publicado de verdad. El temporal de esta tarea vive
+  en `/tmp/mando-L67-*` (incluido el `CARGO_TARGET_DIR` musl) y se deja en su sitio,
+  como pedía el encargo.

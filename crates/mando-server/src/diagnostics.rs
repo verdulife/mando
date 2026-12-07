@@ -15,12 +15,19 @@
 //! reachable only from a terminal. A panel able to run them would be a web page that
 //! can write to `/etc`, which is the one thing this product must not have.
 //!
+//! One check does leave the machine: the published-version one asks GitHub whether a
+//! newer Mando exists. It is the reason [`crate::update`] is a module of its own —
+//! reading that answer runs a TLS client, and this file stays a file that runs no
+//! program. What the answer becomes is still decided here, by [`check_update`], so
+//! the terminal and the panel print the same three sentences.
+//!
 //! The port is the one check whose *fact* differs between the two callers, and it
 //! has to: a machine that is not serving asks whether it could bind the port, and
 //! the server already holds it. [`PortProbe`] says which of the two is being asked,
 //! so the verdict function stays single.
 
 use crate::firewall::{self, Machine, PortAccess};
+use crate::update::{self, LatestRelease, ReleaseProbe, Standing};
 use serde::Serialize;
 use std::io;
 use std::net::TcpListener;
@@ -31,6 +38,9 @@ use tracing::warn;
 
 /// The node the virtual pad backend needs.
 pub const UINPUT_DEVICE: &str = "/dev/uinput";
+
+/// The name the published-version check carries in both renderers.
+pub const UPDATE_CHECK: &str = "versión";
 
 /// The sysfs entry that exists while the `uinput` module is loaded.
 const UINPUT_MODULE: &str = "/sys/module/uinput";
@@ -150,6 +160,13 @@ pub struct Facts {
     pub firewall: PortAccess,
     /// The autostart mechanisms found, or [`None`] when the home is unknown.
     pub autostart: Option<Autostart>,
+    /// The last published release tag, or why it could not be read.
+    ///
+    /// Read by [`crate::update::ReleaseProbe`], which is the one probe of this
+    /// report that leaves the machine. It is an observation like the rest: the
+    /// comparison with [`crate::VERSION`] happens in [`report`], once, so the
+    /// terminal and the panel cannot disagree about it.
+    pub published: Result<String, String>,
 }
 
 /// The two mechanisms that can start Mando at login, and whether they are on this
@@ -205,13 +222,19 @@ pub fn device_writable() -> io::Result<()> {
 /// Observes this machine.
 ///
 /// Blocking by design, and bounded: the discovery daemon gets
-/// [`DISCOVERY_TIMEOUT`], the firewall queries answer in milliseconds or are reported
-/// as unreadable, and everything else is a file open. A caller inside an async
-/// runtime must keep it off the reactor — the panel's route runs it on the blocking
-/// pool.
+/// [`DISCOVERY_TIMEOUT`], the published-version check gets
+/// [`crate::update::UPDATE_TIMEOUT`], the firewall queries answer in milliseconds or
+/// are reported as unreadable, and everything else is a file open. A caller inside
+/// an async runtime must keep it off the reactor — the panel's route runs it on the
+/// blocking pool.
 #[must_use]
 pub fn observe(probe: PortProbe) -> Facts {
-    observe_with(probe, &firewall::System, autostart_state())
+    observe_with(
+        probe,
+        &firewall::System,
+        autostart_state(),
+        &ReleaseProbe::system(),
+    )
 }
 
 /// [`observe`] with the parts a test or an embedder states instead of reading.
@@ -220,6 +243,7 @@ pub fn observe_with(
     probe: PortProbe,
     machine: &dyn Machine,
     autostart: Option<Autostart>,
+    release: &dyn LatestRelease,
 ) -> Facts {
     let port = probe.port();
     Facts {
@@ -237,6 +261,7 @@ pub fn observe_with(
         discovery: probe_discovery(),
         firewall: firewall::probe(machine, port),
         autostart,
+        published: release.latest(),
     }
 }
 
@@ -266,7 +291,7 @@ fn probe_discovery() -> Result<(), String> {
 ///
 /// The order is the terminal's and the panel's at once: the pad backend first
 /// because it is what makes Mando Mando, then the things a phone needs, then the two
-/// conveniences.
+/// conveniences, and last the one check that is news rather than a requirement.
 #[must_use]
 pub fn report(facts: &Facts) -> Vec<Check> {
     vec![
@@ -277,6 +302,7 @@ pub fn report(facts: &Facts) -> Vec<Check> {
         check_port(facts.port, &facts.port_state),
         firewall_check(facts.port, &facts.firewall),
         autostart_check(facts.autostart.as_ref()),
+        check_update(&facts.published),
     ]
 }
 
@@ -460,6 +486,44 @@ fn firewall_check(port: u16, access: &PortAccess) -> Check {
     }
 }
 
+/// The published-version check: news, never a requirement.
+///
+/// The three outcomes are "al día", "hay una versión más nueva" and "no se pudo
+/// comprobar". None of them is [`Outcome::Fail`], and that is the whole point of the
+/// check: a machine with no network, a DNS failure, a timeout, a proxy that eats the
+/// request or an answer nobody understands is not a machine with a problem, so an
+/// air-gapped computer must never see a red line here — nor an exit code — for
+/// being offline.
+///
+/// A newer release is [`Outcome::Warn`] for the same reason: Mando works, and what
+/// is missing is an update the user chooses to run.
+fn check_update(published: &Result<String, String>) -> Check {
+    let current = crate::VERSION;
+    match update::compare(current, published) {
+        Standing::UpToDate { latest } => Check {
+            name: UPDATE_CHECK,
+            outcome: Outcome::Ok,
+            detail: format!("al día: la última versión publicada es {latest} (esta es {current})"),
+        },
+        Standing::Newer { latest } => Check {
+            name: UPDATE_CHECK,
+            outcome: Outcome::Warn,
+            detail: format!(
+                "hay una versión más nueva publicada ({latest}); esta es {current}, y se \
+                 actualiza volviendo a ejecutar el instalador o bajando el AppImage nuevo"
+            ),
+        },
+        Standing::Unknown { reason } => Check {
+            name: UPDATE_CHECK,
+            outcome: Outcome::Warn,
+            detail: format!(
+                "no se pudo comprobar si hay una versión más nueva ({reason}); esta es \
+                 {current} y Mando funciona sin conexión, así que no hay nada que arreglar"
+            ),
+        },
+    }
+}
+
 fn autostart_check(state: Option<&Autostart>) -> Check {
     let Some(state) = state else {
         return Check {
@@ -535,19 +599,36 @@ pub trait Source: std::fmt::Debug + Send + Sync {
 #[derive(Debug, Clone)]
 pub struct Host {
     machine: Arc<dyn Machine>,
+    release: Arc<dyn LatestRelease>,
 }
 
 impl Host {
-    /// The real machine, asking `machine` about the firewall.
+    /// The real machine: `machine` answers about the firewall and the shipped
+    /// release probe asks the repository.
     #[must_use]
-    pub const fn new(machine: Arc<dyn Machine>) -> Self {
-        Self { machine }
+    pub fn new(machine: Arc<dyn Machine>) -> Self {
+        Self {
+            machine,
+            release: Arc::new(ReleaseProbe::system()),
+        }
+    }
+
+    /// [`Host::new`] with the published-version probe stated instead of the real
+    /// one, so a test never reaches the network.
+    #[must_use]
+    pub fn with_release(machine: Arc<dyn Machine>, release: Arc<dyn LatestRelease>) -> Self {
+        Self { machine, release }
     }
 }
 
 impl Source for Host {
     fn observe(&self, probe: PortProbe) -> Facts {
-        observe_with(probe, self.machine.as_ref(), autostart_state())
+        observe_with(
+            probe,
+            self.machine.as_ref(),
+            autostart_state(),
+            self.release.as_ref(),
+        )
     }
 }
 
@@ -1001,6 +1082,82 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_published_version_check_says_when_the_binary_is_the_latest() {
+        // Red if the working case stops being OK: a user on the newest release would
+        // read a warning that is not one, and the check would be noise in every
+        // report that is otherwise clean.
+        let check = check_update(&Ok(format!("v{}", crate::VERSION)));
+        assert_eq!(check.name, UPDATE_CHECK);
+        assert_eq!(check.outcome, Outcome::Ok, "{}", check.detail);
+        assert!(check.detail.contains("al día"), "{}", check.detail);
+        assert!(
+            check.detail.contains(crate::VERSION),
+            "the check must name the version this binary is: {}",
+            check.detail
+        );
+        assert!(!is_blocking(std::slice::from_ref(&check)));
+    }
+
+    #[test]
+    fn a_newer_published_version_is_a_warning_that_names_it() {
+        // Red if a newer release is reported as a failure — `doctor` would exit
+        // non-zero and the installer's gate would refuse a machine that works — or as
+        // being up to date, which hides the update this check exists for.
+        let check = check_update(&Ok("v0.2.0".to_owned()));
+        assert_eq!(check.name, UPDATE_CHECK);
+        assert_eq!(check.outcome, Outcome::Warn, "{}", check.detail);
+        assert!(check.detail.contains("0.2.0"), "{}", check.detail);
+        assert!(
+            check.detail.contains("instalador"),
+            "the check must say how to update: {}",
+            check.detail
+        );
+        assert!(
+            !is_blocking(std::slice::from_ref(&check)),
+            "an available update never blocks Mando"
+        );
+    }
+
+    #[test]
+    fn a_timeout_and_a_malformed_answer_both_land_in_unknown() {
+        // Red environment: an offline machine or a captive portal turning the check
+        // red. Nothing about the machine is broken in either case, so both answers
+        // are the same warning, and neither makes `doctor` fail.
+        for reason in [
+            "«curl» no respondió en 2 s".to_owned(),
+            crate::update::tag_from_body(r#"{"message": "Not Found"}"#)
+                .expect_err("a 404 carries no release"),
+            crate::update::tag_from_body("<html>portal</html>")
+                .expect_err("a captive portal is not an answer"),
+        ] {
+            let check = check_update(&Err(reason.clone()));
+            assert_eq!(check.name, UPDATE_CHECK);
+            assert_eq!(check.outcome, Outcome::Warn, "{}", check.detail);
+            assert!(
+                check.detail.contains("no se pudo comprobar"),
+                "{}",
+                check.detail
+            );
+            assert!(check.detail.contains(&reason), "{}", check.detail);
+            assert!(
+                check.detail.contains("sin conexión"),
+                "the user must be told that being offline costs nothing: {}",
+                check.detail
+            );
+            assert!(!is_blocking(std::slice::from_ref(&check)));
+        }
+
+        // A published tag nobody can compare is the third way into the same answer.
+        let unreadable = check_update(&Ok("nightly".to_owned()));
+        assert_eq!(unreadable.outcome, Outcome::Warn, "{}", unreadable.detail);
+        assert!(
+            unreadable.detail.contains("no se pudo comprobar"),
+            "{}",
+            unreadable.detail
+        );
+    }
+
     /// Facts of a machine that can run Mando, with the port held by whoever asks.
     fn healthy_facts(port: u16) -> Facts {
         Facts {
@@ -1012,6 +1169,7 @@ mod tests {
             discovery: Ok(()),
             firewall: PortAccess::NoFirewall,
             autostart: None,
+            published: Ok(format!("v{}", crate::VERSION)),
         }
     }
 

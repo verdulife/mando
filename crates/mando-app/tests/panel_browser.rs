@@ -144,6 +144,12 @@ impl Scratch {
 
     /// The environment of a session with no bus and no desktop, so no test writes
     /// to the real user's configuration and none depends on a tray.
+    ///
+    /// `MANDO_RELEASE_URL` points the published-version check at a closed loopback
+    /// port: the panel's diagnosis runs the real checks, and this suite must not ask
+    /// GitHub. A closed port answers at once, so the eighth row is the "no se pudo
+    /// comprobar" sentence on every machine, with or without a network — which is
+    /// also what an offline user reads.
     fn command(&self) -> Command {
         let mut command = Command::new(binary());
         command
@@ -153,10 +159,12 @@ impl Scratch {
             .env("HOME", self.join("home"))
             .env("XDG_CONFIG_HOME", self.join("config"))
             .env("XDG_DATA_HOME", self.join("data"))
+            .env("XDG_CACHE_HOME", self.join("cache"))
             .env("XDG_RUNTIME_DIR", self.join("runtime"))
+            .env("MANDO_RELEASE_URL", "http://127.0.0.1:1/releases/latest")
             .env("MANDO_LOG", "info")
             .env_remove("DBUS_SESSION_BUS_ADDRESS");
-        for directory in ["home", "config", "data", "runtime"] {
+        for directory in ["home", "config", "data", "cache", "runtime"] {
             fs::create_dir_all(self.join(directory)).expect("create the scratch session");
         }
         command
@@ -1078,7 +1086,7 @@ fn assert_diagnosis_paints_the_served_checks(page: &mut Cdp) {
         .and_then(Value::as_array)
         .expect("the diagnosis rows")
         .clone();
-    assert_eq!(rows.len(), 7, "the panel must show every check: {painted}");
+    assert_eq!(rows.len(), 8, "the panel must show every check: {painted}");
     assert_eq!(
         painted.get("copyDisabled").and_then(Value::as_bool),
         Some(false),

@@ -72,9 +72,23 @@ cargo run -p mando-app -- doctor --probe-pad
   `0`; a port held by anything else keeps the old `no se pudo servir en` error.
   The answer is `/health` (`status` plus `protocol`), asked only after a bind on
   the same wildcard address failed with `AddrInUse`.
-- `doctor` prints seven checks (`uinput` module, `/dev/uinput`, write permission,
-  Avahi discovery, port free, firewall, autostart) and exits non-zero when a
-  blocking one fails. It installs nothing.
+- `doctor` prints eight checks (`uinput` module, `/dev/uinput`, write permission,
+  Avahi discovery, port free, firewall, autostart, published version) and exits
+  non-zero when a blocking one fails. It installs nothing.
+- The eighth check is the only one that leaves the machine: it asks GitHub
+  (`https://api.github.com/repos/verdulife/mando/releases/latest`, over TLS
+  through `curl`, or `wget`) whether a newer Mando is published. It answers
+  «al día», «hay una versión más nueva» or «no se pudo comprobar», and none of
+  the three is blocking: no network, a DNS failure, a timeout, a proxy that eats
+  the request or an answer nobody understands is a warning at most, because
+  nothing about an offline machine is broken. `MANDO_RELEASE_URL` points it
+  elsewhere, for a test or a mirror. `--max-time`/`--timeout` bound the client and
+  `mando_server::update` kills it at two seconds anyway, so `doctor` never waits
+  longer than that and a panel request never waits at all. A successful answer is
+  cached for six hours in `$XDG_CACHE_HOME/mando/latest-release` (`~/.cache`
+  when unset): it is the reason a login costs one question and an air-gapped
+  machine does not pay the timeout at every login. Deleting that file is safe.
+  Failures are never cached, so reconnecting answers on the next run.
 - The checks are not in `mando-app`: they are
   `crates/mando-server/src/diagnostics.rs`, and `mando doctor` and the panel's
   `GET /api/diagnostics` use the same `observe`/`report`/`render_text`. Never add
@@ -82,7 +96,10 @@ cargo run -p mando-app -- doctor --probe-pad
   anything: `--fix-udev` and `--fix-firewall` stay behind the command line, and
   `diagnostics.rs` starts no process of its own. The port is the one fact the two
   callers state differently (`PortProbe::Free` when nobody is serving,
-  `PortProbe::Served` inside the server).
+  `PortProbe::Served` inside the server). The published-version probe lives in
+  `crates/mando-server/src/update.rs` precisely so this stays true: it is the one
+  place a program is run, it runs only `curl`/`wget` with read-only arguments, and
+  a test pins both facts.
 - The panel asks for the diagnosis on demand and the route answers `running`
   while the checks run on the blocking pool, so a slow probe never holds a
   request open: the section says «Comprobando…» and asks again. A report younger

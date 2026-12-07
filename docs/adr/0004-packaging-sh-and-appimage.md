@@ -48,9 +48,10 @@ con comprobaciones. Se descartan `.rpm` y `.tar.zst`.
 - Sin gestor de paquetes no hay actualizaciones automáticas: el propio
   `install.sh` actúa como actualizador al reejecutarse. La segunda mitad de esta
   frase —que `mando doctor` informa de la versión instalada frente a la última
-  publicada— **no existe**: `doctor` imprime siete comprobaciones del entorno y la
-  versión instalada la enseñan `mando --version` y el panel. Queda pendiente; está
-  anotado en las notas de T31.
+  publicada— **no existía** cuando se escribió esto: `doctor` imprimía siete
+  comprobaciones del entorno y la versión instalada la enseñaban `mando --version`
+  y el panel. Quedó anotado en las notas de T31 y se entregó en T35 (notas al
+  final de este documento), como octava comprobación.
 
 ## Notas de implementación (T11)
 
@@ -192,12 +193,69 @@ Las dos deudas que este ADR arrastraba desde la decisión 5 y desde su contexto.
   kernel y la arquitectura, y la detección de distro no existe ni hace falta
   porque el binario es estático (S7). Y decía que «termina ejecutando `mando
   doctor`»: termina con `mando doctor --probe-pad`, que es la puerta funcional y
-  no las siete comprobaciones. Se corrigen aquí en vez de en silencio, como pedía
+  no las comprobaciones del entorno. Se corrigen aquí en vez de en silencio, como pedía
   el registro (entradas 12 y 13 de T11).
-- **Lo que este ADR sigue prometiendo y todavía no existe.** Que `mando doctor`
-  informe de la versión instalada frente a la última publicada (consecuencias):
-  `doctor` imprime las siete comprobaciones y nada más. Y las tres líneas del
-  contexto siguen sin verificarse: el workflow de release nunca se ha ejecutado en
-  GitHub, ningún tag se ha publicado y ningún artefacto se ha descargado nunca;
-  el binario musl estático se ha construido y arrancado en la máquina de
-  desarrollo (L61, L62), no en CI.
+- **Lo que este ADR sigue prometiendo y todavía no existe.** Esa promesa ya no
+  está pendiente: que `mando doctor` informe de la versión instalada frente a la
+  última publicada (consecuencias) se entregó en T35 y está abajo. Lo que sigue sin
+  verificarse son las tres líneas del contexto: el workflow de release nunca se ha
+  ejecutado en GitHub, ningún tag se ha publicado y ningún artefacto se ha
+  descargado nunca; el binario musl estático se ha construido y arrancado en la
+  máquina de desarrollo (L61, L62), no en CI.
+
+## Notas de implementación (T35): `doctor` dice si hay un Mando más nuevo
+
+La segunda mitad de la frase de las consecuencias —«el propio `install.sh` actúa
+como actualizador al reejecutarse; `mando doctor` informa de la versión instalada
+frente a la última publicada»— era la única promesa de este ADR sin código detrás.
+Ahora es la octava comprobación.
+
+- **Dónde pregunta.** `https://api.github.com/repos/verdulife/mando/releases/latest`,
+  sin autenticar y de solo lectura: un `GET`, un `tag_name`. El repositorio es
+  `update::RELEASE_REPOSITORY` y lo compara un test con el `UPSTREAM_REPOSITORY`
+  del instalador, porque avisar de una release que `install.sh` no puede descargar
+  sería peor que callarse. `MANDO_RELEASE_URL` permite apuntarlo a otro sitio (un
+  test, un espejo) y solo acepta `http://` o `https://`.
+- **Cómo pregunta, y por qué así.** Nada en este workspace habla TLS, y un binario
+  estático que lleve su propia pila TLS y su almacén de certificados raíz es otro
+  producto, con la obligación de mantenerlo al día. Se pregunta con `curl` —o
+  `wget`, si el primero no está— que son los dos programas que `install.sh` ya
+  necesita para descargar Mando. Un sistema sin ninguno de los dos contesta «no se
+  pudo comprobar», que no es un fallo. El proceso vive en
+  `crates/mando-server/src/update.rs` justo para que `diagnostics.rs` siga sin
+  arrancar ninguno: un test fija que solo hay un `Command::new`, que los dos
+  clientes son esos dos y que la URL es `https`.
+- **Tres respuestas y ningún rojo.** «Al día: la última versión publicada es X
+  (esta es Y)», «hay una versión más nueva publicada (X)» —`WARN`, porque Mando
+  funciona y la actualización la decide el usuario— y «no se pudo comprobar
+  (motivo)» —`WARN`, con el motivo y con la frase que dice que sin conexión no hay
+  nada que arreglar—. Ninguna es `FAIL`: sin red, con un DNS roto, con un plazo
+  agotado, con un proxy que se come la petición o con una respuesta que no es la
+  esperada, la máquina no está rota y `doctor` no puede salir distinto de cero por
+  esto. Una etiqueta que no se puede leer como versión («nightly») cae en la misma
+  respuesta en vez de inventar una versión a la que actualizarse.
+- **El plazo, y quién espera.** Dos segundos para el intento entero: un solo
+  cliente, sin reintentos —reintentar con `wget` después de un `curl` fallido
+  gastaría el presupuesto dos veces y convertiría dos segundos en cuatro en la
+  máquina que importa, la que no tiene ruta—, `--max-time`/`--timeout` en el
+  programa y un plazo propio en `update.rs` que lo mata aunque su bandera no
+  cubriera el atasco. Así `doctor` sigue siendo un comando que se espera, y la
+  ruta del panel no espera nada: las comprobaciones siguen yendo al *blocking
+  pool* y la petición contesta `running`.
+- **La caché, y por qué un programa que arranca al entrar la necesita.** Mando
+  arranca con la sesión, así que sin caché preguntaría a GitHub una vez por
+  sesión, y una máquina aislada pagaría el plazo entero en cada entrada para que
+  le dijeran lo que ya sabía. La etiqueta publicada se cree durante seis horas
+  (cuatro preguntas al día como mucho, una respuesta con horas de retraso en el
+  peor caso) y vive en una línea de `$XDG_CACHE_HOME/mando/latest-release`, o bajo
+  `~/.cache/mando` si la variable no está. Borrar ese fichero no rompe nada: la
+  siguiente comprobación vuelve a preguntar. Solo se guarda el acierto; un fallo
+  no se escribe nunca, porque un portátil que estaba sin red hace un minuto es
+  justo el caso que no puede quedarse equivocado durante horas. La escritura es
+  temporal + renombrado, y si falla solo deja una línea de registro: la caché es
+  una economía, nunca un requisito.
+- **Una sola implementación para los dos.** La frase y el veredicto se deciden en
+  `diagnostics::check_update` a partir de `update::compare`, así que el terminal y
+  el panel dicen lo mismo porque es la misma función. La versión de referencia es
+  `mando_server::VERSION` (`[workspace.package] version`), que es también la que
+  imprimen `mando --version` y `/health`: un número, un dueño.
