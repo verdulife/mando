@@ -69,5 +69,27 @@ jobs:
           test -x "$MANDO_CHROMIUM"
           "$MANDO_CHROMIUM" --version
 
-      - name: Run the checks (fmt, clippy -D warnings, every test)
-        run: cargo run -p xtask -- ci
+      # Each package gets its own step and its own hard limit. A run once sat in the
+      # single combined step for over three hours without saying which test it was, so
+      # the log could not answer the only question that mattered. With the steps split,
+      # a timeout names the package, and `--nocapture` leaves the last test it reached
+      # in the log even when the process is killed.
+      - name: Format
+        run: timeout --signal=KILL 300 cargo fmt --all --check
+
+      - name: Clippy
+        run: timeout --signal=KILL 1800 cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test the domain and the pad backend
+        run: timeout --signal=KILL 900 cargo test -p mando-core -p mando-input -- --nocapture
+
+      - name: Test the server
+        run: timeout --signal=KILL 900 cargo test -p mando-server -- --nocapture
+
+      - name: Test the app, the installer and the panel in a browser
+        # `MANDO_RELEASE_URL` keeps the version check off the network: the suite must
+        # pass with no network at all, and a runner that answers slowly there must not
+        # turn into a flaky gate.
+        env:
+          MANDO_RELEASE_URL: http://127.0.0.1:9/mando-ci-closed-port
+        run: timeout --signal=KILL 900 cargo test -p mando-app -- --nocapture
