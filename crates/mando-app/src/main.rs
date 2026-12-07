@@ -6,6 +6,7 @@ mod instance;
 mod local;
 mod tray;
 mod udev;
+mod uninstall;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -55,6 +56,22 @@ enum Command {
         #[arg(long, env = "MANDO_PORT", default_value_t = DEFAULT_PORT)]
         port: u16,
     },
+    /// Deshace lo que instaló el instalador: el binario, la regla de udev, el
+    /// fichero del módulo y la entrada de autostart. No borra tu configuración
+    /// salvo con «--purge».
+    Uninstall {
+        /// Desinstala una instalación escalonada: toma las cuatro rutas de este
+        /// directorio en vez de las del sistema.
+        #[arg(long, value_name = "DIR")]
+        prefix: Option<std::path::PathBuf>,
+        /// Borra también tu configuración y los layouts que hayas creado. Antes
+        /// de borrarlos, dice exactamente lo que se pierde.
+        #[arg(long)]
+        purge: bool,
+        /// Imprime lo que se borraría y no toca nada.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 fn main() -> Result<()> {
@@ -77,6 +94,15 @@ fn main() -> Result<()> {
             dry_run,
             probe_pad,
             port,
+        }),
+        Command::Uninstall {
+            prefix,
+            purge,
+            dry_run,
+        } => uninstall::run(&uninstall::Request {
+            prefix,
+            purge,
+            dry_run,
         }),
     }
 }

@@ -84,6 +84,12 @@ hará cuando se publique, no como algo ya probado en la tuya.
 - La vibración que pida un juego llega al móvil.
 - Los mandos no se quedan con botones pulsados al desconectar: al cerrarse el
   dispositivo, el kernel suelta todo solo.
+- Tu configuración se migra sola: `~/.config/mando/config.toml` lleva su propia
+  versión, y un fichero de una versión anterior se reescribe **una vez**, al
+  cargarlo, en la forma actual, sin perder nada —nombres de dispositivos, layouts
+  recordados, idioma, sonido, vibración y el layout por defecto—, dejando la copia
+  de lo anterior en `config.toml.v1.bak` al lado. Un fichero ilegible o corrupto no
+  impide arrancar: se usan los valores por defecto y el registro lo dice.
 
 ### Qué hará el instalador
 
@@ -108,9 +114,19 @@ Un único archivo, `mando-installer.sh`, sin configuración técnica:
   `mando doctor` cuando lo ejecutes tú.
 - **Qué conserva:** tu configuración de `~/.config/mando` no se toca nunca.
   Reejecutarlo es la forma de actualizar.
+- **Cómo se deshace:** `mando uninstall` borra las cuatro rutas que escribe el
+  instalador —el binario, la regla de udev, el fichero del módulo y la entrada de
+  autostart— y **conserva** tu configuración. Si hay un Mando en marcha, le pide
+  que se detenga (la misma salida que «Salir») antes de tocar nada; pide
+  privilegios una sola vez y solo para las rutas que los necesitan; no toca ningún
+  otro fichero; y si Mando no está instalado lo dice y termina bien. Para borrar
+  también tu configuración: `mando uninstall --purge`, que antes de borrarla dice
+  exactamente lo que se pierde (nombres, layouts recordados, idioma, sonido,
+  vibración, layout por defecto y los layouts que hayas creado).
 - **Requisitos:** Linux x86_64, `udevadm`, `curl` o `wget`, `sha256sum`, y `pkexec`
   (paquete `polkit`) o `sudo`.
-- **Qué no hace:** no añade actualizaciones automáticas ni un desinstalador.
+- **Qué no hace:** no añade actualizaciones automáticas; reejecutarlo es la forma
+  de actualizar, y `mando uninstall` la de deshacer.
 
 Cuando se publique, se usará así:
 
@@ -141,6 +157,9 @@ cargo run -p mando-app -- doctor    # ¿puede este equipo crear mandos?
 - El puerto se cambia con `--port` (o `MANDO_PORT`): `cargo run -p mando-app -- --port 7400`.
 - `mando doctor --fix-udev` instala la regla de udev si falta; `--probe-pad` hace la
   prueba funcional del mando (crea uno real y lo destruye).
+- `mando uninstall` deshace lo que instaló el instalador (con `--prefix DIR`, la
+  instalación escalonada de ese directorio; con `--purge`, también tu
+  configuración) y `--dry-run` enseña lo que borraría sin tocar nada.
 - Los estilos se generan con `web/build-css.sh` (CLI de Tailwind fijada en
   `.css-engine/`). No se usa Bun para eso.
 - Para empaquetar: `bash install.sh --version vX.Y.Z --dry-run` enseña el plan del

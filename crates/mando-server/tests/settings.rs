@@ -470,10 +470,17 @@ async fn a_file_written_before_these_keys_existed_still_serves_the_defaults() {
     assert_eq!(settings["vibrationEnabled"], true);
     assert_eq!(settings["defaultLayout"], "racing");
 
-    // The file is not rewritten just because the server started.
+    // The file of an older install is migrated once, on load, and what it held is
+    // kept beside it. Red environment: rewrite it in place with no backup and the
+    // first start after an upgrade is the only chance to read the previous values;
+    // rewrite it on every start and the backup stops being the original.
     assert_eq!(
         server.config_contents(),
-        "default_layout = \"racing\"\n\n[devices]\nabc = \"shooter\"\n"
+        format!(
+            "version = {}\ndefault_layout = \"racing\"\nlanguage = \"es-ES\"\n\
+             sound_enabled = true\nvibration_enabled = true\n\n[devices]\nabc = \"shooter\"\n",
+            mando_server::config::CURRENT_VERSION
+        )
     );
 }
 

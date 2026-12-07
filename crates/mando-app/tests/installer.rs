@@ -670,6 +670,40 @@ fn the_installer_refuses_to_run_as_root() {
 }
 
 #[test]
+fn the_summary_says_how_to_undo_the_installation() {
+    // Red environment: drop the hint and the only way to undo a one-line install is
+    // a README nobody reopens. The uninstall lives in the binary, not in this
+    // script, so the summary is what has to say so — and it has to say the staged
+    // form when the installation is staged, or the instructions undo the machine's
+    // own paths instead of the prefix the user asked for.
+    let scratch = Scratch::new("uninstall-hint");
+    scratch.prepare();
+    let (binary, sums) = fake_binary(&scratch, "#!/bin/sh\nexit 0\n");
+    let prefix = scratch.join("prefix");
+    let args = staged_args(&prefix, &binary, &sums);
+
+    let output = run_installer(&scratch, &as_args(&args));
+    let report = stdout(&output);
+    assert!(output.status.success(), "{report}\n{}", stderr(&output));
+    assert!(
+        report.contains(&format!("mando uninstall --prefix {}", prefix.display())),
+        "a staged install must say how to undo itself, pointing at its prefix:\n{report}"
+    );
+
+    // The system install prints the other half, which no test can run: it writes
+    // under /usr/local and /etc. The line is pinned instead.
+    let script = fs::read_to_string(installer()).expect("install.sh is readable");
+    assert!(
+        script.contains("Para deshacerlo: mando uninstall (borra el binario"),
+        "the system summary must name `mando uninstall` and what it removes"
+    );
+    assert!(
+        script.contains("mando uninstall --purge") || script.contains("--purge"),
+        "the user has to be able to find out that --purge exists"
+    );
+}
+
+#[test]
 fn the_usage_matches_how_the_release_asset_is_invoked() {
     // Red environment: going back to `./mando-installer.sh` tells the user to
     // execute a downloaded release asset that has no executable bit.

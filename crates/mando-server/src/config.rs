@@ -34,6 +34,19 @@
 //! reports ([`crate::session::fingerprint`]), never by the user agent itself:
 //! the file is a preferences file, not a log of who connected.
 //!
+//! The file says which shape it is in. Every file written before this build
+//! carries no `version` key at all, and that absence is [`LEGACY_VERSION`]: the
+//! shape with a bare layout per device, or the one where a name and the global
+//! defaults arrived. Reading those with serde defaults was enough while nothing
+//! had to be rewritten — and not enough as soon as a migration has to change a
+//! value, because nothing recorded which values a file already had. A load that
+//! finds an older version rewrites the file in the current shape, atomically, and
+//! keeps what it replaced in a backup beside it ([`backup_path`]); the first
+//! backup of a version is never overwritten, so the original survives every later
+//! start. A file written by a *newer* Mando is read and never rewritten: this
+//! build cannot understand the keys it does not know, and dropping them would be
+//! the one way to lose settings it was never asked about.
+//!
 //! Loading never fails. A missing, empty, unreadable or corrupt file logs one
 //! Spanish warning and falls back to the defaults, because a broken preferences
 //! file must not keep the server from starting.
@@ -57,6 +70,28 @@ use tracing::warn;
 /// Name of the file inside the config directory.
 pub const FILE_NAME: &str = "config.toml";
 
+/// Version of the file format this build writes.
+pub const CURRENT_VERSION: u32 = 2;
+
+/// The version a file without a `version` key was written with.
+///
+/// Both historical shapes carry no version at all: the one whose device entries
+/// were a bare layout string, and the one where a device grew a name and the four
+/// global defaults appeared beside `default_layout`. They are the same version
+/// because nothing distinguishes them in the file and nothing has to: the current
+/// shape parses all of it.
+pub const LEGACY_VERSION: u32 = 1;
+
+/// Where a migrated file keeps the copy of what it replaced.
+///
+/// One backup per source version, named after it, so the next migration does not
+/// overwrite the original with an intermediate result: `config.toml.v1.bak` is
+/// the file this machine had before Mando ever rewrote it.
+#[must_use]
+pub fn backup_path(directory: &Path, version: u32) -> PathBuf {
+    directory.join(format!("{FILE_NAME}.v{version}.bak"))
+}
+
 /// Layout handed to a device the file knows nothing about.
 pub const DEFAULT_LAYOUT: &str = "default";
 
@@ -79,6 +114,12 @@ pub fn supports_language(language: &str) -> bool {
 /// Everything the file holds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Config {
+    /// Version of the file format this file is in.
+    ///
+    /// First field on purpose: the serializer writes the keys in the order they
+    /// are declared, and a version has to be the first thing a human reads.
+    #[serde(default = "legacy_version")]
+    version: u32,
     /// Layout for a device that has none remembered.
     #[serde(default = "default_layout_name")]
     default_layout: String,
@@ -223,6 +264,11 @@ impl DeviceEntry {
     }
 }
 
+/// The version an absent `version` key means.
+const fn legacy_version() -> u32 {
+    LEGACY_VERSION
+}
+
 /// The layout name an absent `default_layout` key means.
 fn default_layout_name() -> String {
     DEFAULT_LAYOUT.to_owned()
@@ -241,6 +287,7 @@ const fn enabled() -> bool {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            version: CURRENT_VERSION,
             default_layout: default_layout_name(),
             language: default_language_name(),
             sound_enabled: enabled(),
@@ -248,6 +295,14 @@ impl Default for Config {
             devices: BTreeMap::new(),
         }
     }
+}
+
+/// What a parsed file said: the settings, and the shape they came from.
+struct Parsed {
+    /// The settings, normalised and in the current shape.
+    config: Config,
+    /// The version the file claimed, [`LEGACY_VERSION`] when it carried none.
+    source_version: u32,
 }
 
 impl Config {
@@ -261,15 +316,25 @@ impl Config {
     /// [`DEFAULT_LANGUAGE`] for the same class of reason: the panel would have no
     /// column to read and would fall back anyway, so the file is not left claiming
     /// a setting that cannot be applied. The rest of the file is kept.
-    fn from_toml(text: &str) -> Result<Self, toml::de::Error> {
+    ///
+    /// In memory the version is always [`CURRENT_VERSION`], whatever the file
+    /// said: a migration whose write fails still leaves the process reading the
+    /// settings it understood, and the version the file claimed only decides
+    /// whether it has to be written back.
+    fn from_toml(text: &str) -> Result<Parsed, toml::de::Error> {
         let mut config: Self = toml::from_str(text)?;
+        let source_version = config.version;
+        config.version = CURRENT_VERSION;
         if config.default_layout.is_empty() {
             config.default_layout = default_layout_name();
         }
         if !supports_language(&config.language) {
             config.language = default_language_name();
         }
-        Ok(config)
+        Ok(Parsed {
+            config,
+            source_version,
+        })
     }
 
     /// Renders the file.
@@ -378,21 +443,37 @@ pub struct AtomicWriter;
 
 impl ConfigWriter for AtomicWriter {
     fn write(&self, directory: &Path, contents: &str) -> io::Result<()> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
         std::fs::create_dir_all(directory)?;
-        let target = directory.join(FILE_NAME);
-        let temporary = directory.join(format!(
-            ".{FILE_NAME}.{}-{}.tmp",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        let written = std::fs::write(&temporary, contents)
-            .and_then(|()| std::fs::rename(&temporary, &target));
-        if written.is_err() {
-            let _ = std::fs::remove_file(&temporary);
-        }
-        written
+        replace(&directory.join(FILE_NAME), contents)
     }
+}
+
+/// Writes `contents` to `path` through a temporary file beside it, renamed into
+/// place.
+///
+/// The same rule as [`AtomicWriter`], applied to the backup a migration writes:
+/// a backup with half of a config file in it is worse than no backup, because the
+/// next migration would keep it as if it were the original.
+fn replace(path: &Path, contents: &str) -> io::Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let name = path.file_name().map_or_else(
+        || FILE_NAME.to_owned(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    let directory = path
+        .parent()
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    let temporary = directory.join(format!(
+        ".{name}.{}-{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let written =
+        std::fs::write(&temporary, contents).and_then(|()| std::fs::rename(&temporary, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    written
 }
 
 /// The config directory, resolved from the environment.
@@ -440,10 +521,19 @@ pub struct ConfigStore {
     directory: Option<PathBuf>,
     config: Config,
     writer: Arc<dyn ConfigWriter>,
+    /// Whether a save may rewrite the file.
+    ///
+    /// False when the file was written by a newer Mando: this build understood
+    /// what it could and must not throw away the keys it did not recognise.
+    writable: bool,
 }
 
 impl ConfigStore {
     /// Loads the file of `directory`, or the defaults when there is none.
+    ///
+    /// A file from an older version is migrated here, before anything reads the
+    /// settings: the rewrite happens once, on load, and every later start finds a
+    /// file it does not have to touch.
     #[must_use]
     pub fn load(directory: Option<PathBuf>) -> Self {
         Self::load_with(directory, Arc::new(AtomicWriter))
@@ -452,16 +542,20 @@ impl ConfigStore {
     /// Loads the file of `directory`, writing through `writer`.
     #[must_use]
     pub fn load_with(directory: Option<PathBuf>, writer: Arc<dyn ConfigWriter>) -> Self {
-        let config = if let Some(directory) = directory.as_deref() {
-            read(directory)
+        let loaded = if let Some(directory) = directory.as_deref() {
+            read(directory, writer.as_ref())
         } else {
             warn!("sin directorio de configuración: se usan los valores por defecto");
-            Config::default()
+            LoadedFile {
+                config: Config::default(),
+                writable: true,
+            }
         };
         Self {
             directory,
-            config,
+            config: loaded.config,
             writer,
+            writable: loaded.writable,
         }
     }
 
@@ -657,10 +751,25 @@ impl ConfigStore {
     }
 
     /// Writes the in-memory settings, when the environment named a file.
+    ///
+    /// A file written by a newer Mando is never rewritten, and the attempt is an
+    /// error rather than a silent success: the caller has to be able to say that
+    /// the change was not stored instead of promising a setting the file does not
+    /// hold.
     fn save(&self) -> io::Result<()> {
         let Some(directory) = self.directory.clone() else {
             return Ok(());
         };
+        if !self.writable {
+            warn!(
+                path = %directory.join(FILE_NAME).display(),
+                "la configuración la escribió una versión más nueva de Mando: no se reescribe"
+            );
+            return Err(io::Error::other(
+                "la configuración la escribió una versión más nueva de Mando: no se reescribe, \
+                 para no perder los ajustes que esta versión no entiende",
+            ));
+        }
         let contents = self
             .config
             .to_toml()
@@ -669,11 +778,25 @@ impl ConfigStore {
     }
 }
 
-/// Reads and validates the file of `directory`.
+/// What [`read`] decided: the settings to run with, and whether the file may be
+/// written again.
+struct LoadedFile {
+    config: Config,
+    writable: bool,
+}
+
+/// Reads and validates the file of `directory`, migrating it when it is old.
 ///
 /// Every failure mode logs exactly one warning and returns the defaults: this is
-/// the only place the server decides that a broken file is survivable.
-fn read(directory: &Path) -> Config {
+/// the only place the server decides that a broken file is survivable. A file
+/// that parses but is not in the current shape is rewritten in place through
+/// `writer`, after its previous contents have been kept as a backup; a failure of
+/// that write is a warning, not a reason to refuse to start.
+fn read(directory: &Path, writer: &dyn ConfigWriter) -> LoadedFile {
+    let defaults = LoadedFile {
+        config: Config::default(),
+        writable: true,
+    };
     let path = directory.join(FILE_NAME);
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
@@ -682,7 +805,7 @@ fn read(directory: &Path) -> Config {
                 path = %path.display(),
                 "no hay configuración guardada: se usan los valores por defecto"
             );
-            return Config::default();
+            return defaults;
         }
         Err(error) => {
             warn!(
@@ -690,7 +813,7 @@ fn read(directory: &Path) -> Config {
                 %error,
                 "configuración ilegible: se usan los valores por defecto"
             );
-            return Config::default();
+            return defaults;
         }
     };
     if text.trim().is_empty() {
@@ -698,18 +821,92 @@ fn read(directory: &Path) -> Config {
             path = %path.display(),
             "configuración vacía: se usan los valores por defecto"
         );
-        return Config::default();
+        return defaults;
     }
     match Config::from_toml(&text) {
-        Ok(config) => config,
+        Ok(parsed) => {
+            if parsed.source_version > CURRENT_VERSION {
+                warn!(
+                    path = %path.display(),
+                    version = parsed.source_version,
+                    "la configuración la escribió una versión más nueva de Mando: se lee, pero no se reescribe"
+                );
+                return LoadedFile {
+                    config: parsed.config,
+                    writable: false,
+                };
+            }
+            if parsed.source_version < CURRENT_VERSION {
+                migrate(
+                    directory,
+                    &text,
+                    parsed.source_version,
+                    &parsed.config,
+                    writer,
+                );
+            }
+            LoadedFile {
+                config: parsed.config,
+                writable: true,
+            }
+        }
         Err(error) => {
             warn!(
                 path = %path.display(),
                 %error,
                 "configuración ilegible: se usan los valores por defecto"
             );
-            Config::default()
+            defaults
         }
+    }
+}
+
+/// Rewrites a file from an older version in the current shape, keeping a backup.
+///
+/// The backup comes first and it is what makes the rewrite safe to attempt: the
+/// previous file is exactly what the user had, and a failed rewrite leaves it in
+/// place. The first backup of a version is never replaced, so a second start that
+/// finds a file the first one could not write still points at the original.
+fn migrate(
+    directory: &Path,
+    original: &str,
+    source_version: u32,
+    config: &Config,
+    writer: &dyn ConfigWriter,
+) {
+    let backup = backup_path(directory, source_version);
+    if !backup.exists()
+        && let Err(error) = replace(&backup, original)
+    {
+        warn!(
+            path = %backup.display(),
+            %error,
+            "no se pudo guardar la copia de la configuración anterior: no se migra el archivo"
+        );
+        return;
+    }
+    let contents = match config.to_toml() {
+        Ok(contents) => contents,
+        Err(error) => {
+            warn!(
+                %error,
+                "no se pudo escribir la configuración migrada: se usa en memoria y el archivo sigue como estaba"
+            );
+            return;
+        }
+    };
+    match writer.write(directory, &contents) {
+        Ok(()) => tracing::info!(
+            path = %backup.display(),
+            from = source_version,
+            to = CURRENT_VERSION,
+            "configuración migrada: la copia de la versión anterior queda en ese archivo"
+        ),
+        Err(error) => warn!(
+            path = %directory.join(FILE_NAME).display(),
+            %error,
+            "no se pudo escribir la configuración migrada: se usa en memoria y el archivo sigue como estaba"
+        ),
     }
 }
 
@@ -1245,7 +1442,8 @@ mod tests {
         // them to `false`) and this file either fails to load or hands a new device
         // a silent, still pad.
         let scratch = Scratch::new();
-        scratch.write("default_layout = \"racing\"\n\n[devices]\nabc = \"shooter\"\n");
+        let original = "default_layout = \"racing\"\n\n[devices]\nabc = \"shooter\"\n";
+        scratch.write(original);
 
         let store = ConfigStore::load(Some(scratch.path.clone()));
 
@@ -1255,11 +1453,22 @@ mod tests {
         assert_eq!(store.default_layout(), "racing");
         assert_eq!(store.layout_for("abc"), Some("shooter"));
 
-        // The file is not rewritten on load: an install that never opens the panel
-        // keeps the file it had.
+        // The file of an older install is migrated once, and what it held is kept
+        // beside it: a load that dropped the previous contents would turn the first
+        // start after an upgrade into the only chance to read them.
+        let migrated = scratch.contents();
+        assert!(
+            migrated.contains(&format!("version = {CURRENT_VERSION}")),
+            "the migrated file must say which shape it is in: {migrated}"
+        );
+        assert!(
+            migrated.contains("abc = \"shooter\""),
+            "a device without a name keeps the short form: {migrated}"
+        );
         assert_eq!(
-            scratch.contents(),
-            "default_layout = \"racing\"\n\n[devices]\nabc = \"shooter\"\n"
+            std::fs::read_to_string(backup_path(&scratch.path, LEGACY_VERSION))
+                .expect("the previous file is kept as a backup"),
+            original
         );
     }
 

@@ -252,10 +252,18 @@ library that opened its own socket would collide on the first install.
 `$XDG_CONFIG_HOME/mando/config.toml`, falling back to `~/.config/mando/config.toml`:
 
 ```toml
+version = 2
 default_layout = "default"
+language = "es-ES"
+sound_enabled = true
+vibration_enabled = true
 
 [devices]
 "3f2a91c0d4e5b607" = "racing"
+
+[devices."8a1c55d0e29b7f34"]
+layout = "shooter"
+name = "Salón"
 ```
 
 - `default_layout` is what a device with no memory gets. It is validated against
@@ -272,6 +280,40 @@ default_layout = "default"
   warning and yields the defaults. Saving writes a temporary file next to the
   target and renames it into place, so a crash leaves the old file or the new
   one, never half of each.
+
+### The file carries its version, and an old one migrates itself
+
+The shape changed twice before anything recorded it: a device entry went from a
+bare layout string to a table that can hold a name, and the four global defaults
+arrived beside `default_layout`. Serde defaults were enough to *read* all of that
+and not enough to rewrite it, because nothing in a file said which values it
+already had. So the file has a version: `version = 2` is what this build writes,
+and a file with no `version` key at all is version `1` — both historical shapes,
+which the current parser reads and the current writer normalises.
+
+On load, a file whose version is older is migrated in place, before anything reads
+the settings:
+
+1. The previous file is copied to `config.toml.v<from>.bak` beside it. The first
+   backup of a version is never overwritten, so `config.toml.v1.bak` is what the
+   machine had before Mando ever rewrote it, not the intermediate result of the
+   last start. If the backup cannot be written, the migration does not happen at
+   all: nothing is rewritten without a copy of what it replaced.
+2. The settings are serialised in the current shape and written through the same
+   rename-into-place every save uses, so a crash leaves the old file or the new
+   one and the next start migrates again.
+3. The migration is one `INFO` naming the backup, and the file is not touched
+   again: a second load finds a file already in the current shape.
+
+Nothing is lost on the way: names, remembered layouts, language, sound, vibration
+and the layout default all survive, and a value the current build normalises on
+read — an empty `default_layout`, a language the dictionary cannot speak — is
+written normalised, which is what the version stamp is for.
+
+A file written by a **newer** Mando is read and never rewritten: it keeps the keys
+this build does not know, the version key included, and a save is refused with a
+warning instead of downgrading the file and dropping them. A corrupt file is still
+what it always was — one Spanish warning, the defaults, and the server starts.
 
 ## Layout catalogue
 
@@ -537,6 +579,42 @@ Paths: `/usr/local/bin/mando`, `/etc/udev/rules.d/60-mando-uinput.rules`,
 `udevadm` or `systemctl`; `--dry-run` prints the plan. Re-running is safe:
 `~/.config/mando` is never touched.
 
+### Undoing it: `mando uninstall`
+
+ADR 0004, decision 5, promises it in the binary, and that is where it lives
+(`crates/mando-app/src/uninstall.rs`): `mando uninstall` removes exactly the four
+paths above and nothing else — no directory, no wildcard, no remembered path.
+`--prefix DIR` takes the four from `DIR`, which is the only way a test can run it
+without touching the machine's `/etc` and `/usr/local`.
+
+- **A running server is asked to stop first.** The processes whose
+  `/proc/<pid>/exe` is this exact binary — `mando uninstall` itself excluded —
+  receive `SIGTERM` through the system's `kill` (the workspace forbids `unsafe`,
+  so there is no `kill(2)` of its own and a dependency for one signal is a worse
+  trade than the program every Linux carries). `SIGTERM` is the signal `serve`
+  already handles: it withdraws `mando.local` and exits `0`. Nothing is `SIGKILL`ed; a server that ignores the
+  request is named in the summary and the run continues, because unlinking a
+  running binary is harmless on Linux.
+- **Privileges once, and only where they are needed.** Each target is removed
+  directly first, so an uninstall run as root asks for nothing and a staged
+  install in the user's own tree asks for nothing. The paths that answer `EACCES`
+  are collected into **one** `pkexec` (preferred) or `sudo` invocation of
+  `rm -f` — the same wrapper and the same single request `install.sh` makes.
+- **The user's data is not the installer's.** `~/.config/mando` and
+  `$XDG_DATA_HOME/mando/layouts` are kept, and listed as kept. `--purge` removes
+  them together with the tray icon the server published, after printing what that
+  costs: the device names, the remembered layouts, the language, sound, vibration,
+  the layout default and the layouts the user created.
+- **Idempotent, and honest about a machine with nothing installed.** A missing
+  target is not an error, and a run where nothing existed says so and exits `0`.
+  Anything that is still there afterwards — a directory where a file should be, a
+  path that needed privileges no wrapper could ask for — is reported and makes the
+  command exit non-zero.
+
+What it does not do: `udevadm control --reload-rules`. The rule stops applying at
+the next reload or reboot, and the summary says so; the command's contract is the
+files the installer wrote, and one `rm` per file is the whole of it.
+
 `scripts/build-appimage.sh` assembles an AppDir (binary in `usr/bin/mando`,
 `AppRun`, `.desktop`, icon rendered from `assets/icon.svg` with `rsvg-convert` or
 ImageMagick) and calls `appimagetool`. It refuses a binary that is not
@@ -551,14 +629,16 @@ valid on Ubuntu, Debian, Arch and Fedora: no shared libraries, nothing for the
 distribution to resolve.
 
 **Not verified on CI yet.** The workflow has never been executed on GitHub's
-runners, the static musl build has never been produced, no tag has ever been
+runners, CI has never produced the static musl build, no tag has ever been
 released and no artifact has ever been published. What was proven on a
-development machine (task log L58) is every part that does not need the musl
-toolchain: the AppDir and AppImage assembly from a debug binary with
-`--allow-dynamic`, the `AppRun` forwarding both a subcommand and the inserted
-`serve`, the baked installer resolving its tag, a staged install from a local
-`--binary`/`--sums` with the real probe, and the checksum refusing a tampered
-binary and an incomplete `SHA256SUMS`.
+development machine (task log L58, L61, L62) is every part that does not need the
+musl toolchain, plus the static build itself: the AppDir and AppImage assembly
+from a debug binary with `--allow-dynamic`, the `AppRun` forwarding both a
+subcommand and the inserted `serve`, the baked installer resolving its tag, a
+staged install from a local `--binary`/`--sums` with the real probe, the checksum
+refusing a tampered binary and an incomplete `SHA256SUMS`, and a
+`x86_64-unknown-linux-musl` binary that `file` calls `static-pie linked` and that
+serves.
 There has been no install on a clean machine.
 
 ## Data flow
@@ -608,11 +688,14 @@ frontend copy in `src/public/` is frozen rather than maintained.
   without a graphical session, the ACL never lands and `--fix-udev` says so,
   pointing at the `input` group instead.
 - The force-feedback loop costs 250 wakeups per second per idle pad, by design.
-- Tailwind's automatic source detection is disabled (`source(none)`) and
-  `web/styles-input.css` lists the files it may scan, so a word in a Markdown
-  file or a Rust comment can no longer change the committed `web/styles.css`.
-  The constraint that replaces it: a class used in a file the list does not name
-  will not be generated, so a new frontend file has to be added there.
+- Tailwind's source detection stays automatic on purpose, so it scans the whole
+  repository. `source(none)` plus an explicit file list was measured in this tree
+  and dropped fifteen utilities the frontend really generates, because
+  `web/layout-builder.js` builds elements and classes through strings and those
+  never appear literally in a scanned file. The accepted consequence is the other
+  direction: a new word in a comment, a document or a test can add a utility, so
+  regenerating `web/styles.css` after such an edit is part of the change, and
+  `git diff --stat web/styles.css` is the check.
 - The AppImage reuses `mando doctor --fix-udev` for privileges, so the AppImage
   and the installer share one code path for permissions.
 - Installing does not add automatic updates: re-running the installer is the

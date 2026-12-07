@@ -118,12 +118,24 @@ async fn a_broken_config_file_and_a_shadowing_layout_are_reported_in_spanish() {
 /// back to the defaults.
 ///
 /// Red environment: let the parse error propagate and the server never starts; warn
-/// per field instead of per file and the counts are two.
+/// per field instead of per file and the counts are two; make a corrupt file that
+/// carries a `version` key a fatal "unknown shape" instead of a broken file and the
+/// machine refuses to start because one line of TOML is wrong.
 fn broken_config_files_warn_once(captured: &Captured) {
     captured.clear();
     let corrupt = Scratch::new();
     corrupt.write("config.toml", "default_layout = [esto no es toml");
     let store = ConfigStore::load(Some(corrupt.path.clone()));
+    assert_eq!(store.default_layout(), "default");
+    captured.assert_one_warning("configuración ilegible");
+
+    captured.clear();
+    let corrupt_versioned = Scratch::new();
+    corrupt_versioned.write(
+        "config.toml",
+        "version = 2\ndefault_layout = [esto no es toml\n",
+    );
+    let store = ConfigStore::load(Some(corrupt_versioned.path.clone()));
     assert_eq!(store.default_layout(), "default");
     captured.assert_one_warning("configuración ilegible");
 

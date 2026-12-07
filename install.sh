@@ -32,6 +32,10 @@
 # Reejecutarlo es seguro: actualiza el binario y las unidades, y nunca toca
 # ~/.config/mando (la configuración y los layouts del usuario se conservan).
 #
+# Para deshacerlo, el binario que instala sabe hacerlo: «mando uninstall» borra las
+# cuatro rutas de arriba y conserva ~/.config/mando; «mando uninstall --purge» la
+# borra también, después de decir lo que se pierde.
+#
 # El activo publicado no lleva permiso de ejecución: invócalo con «bash
 # mando-installer.sh», no con «./mando-installer.sh».
 #
@@ -114,6 +118,10 @@ no pasa.
 Si hay un ufw o un firewalld activo, permite el puerto 7355 (el que sirve Mando)
 con una sola regla. No instala ni desactiva ningún cortafuegos y no toca reglas
 que no sean suyas.
+
+Para deshacerlo, el binario instalado sabe hacerlo: «mando uninstall» borra todo lo
+que este script escribe y conserva tu configuración; «mando uninstall --purge» la
+borra también, diciendo antes lo que se pierde.
 
 El archivo descargado del release no lleva permiso de ejecución: invócalo con
 «bash mando-installer.sh». No lo ejecutes como root; pide la contraseña solo
@@ -649,6 +657,11 @@ summary() {
         say "El servidor arranca al entrar en el escritorio por la entrada XDG de autostart, sin root, y solo por ella: no se instala ninguna unidad de systemd, así que no puede arrancar dos veces."
     fi
     say "Tu configuración de ~/.config/mando no se ha tocado."
+    if [ "$STAGED" -eq 1 ]; then
+        say "Para deshacerlo: mando uninstall --prefix $(quote "$PREFIX") (borra esas cuatro rutas bajo el prefijo y no toca nada más)."
+    else
+        say "Para deshacerlo: mando uninstall (borra el binario, la regla de udev, el fichero del módulo y la entrada de autostart; tu configuración se conserva salvo que añadas --purge)."
+    fi
     firewall_summary
 }
 

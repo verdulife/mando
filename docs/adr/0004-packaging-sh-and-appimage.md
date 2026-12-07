@@ -17,9 +17,11 @@ con comprobaciones. Se descartan `.rpm` y `.tar.zst`.
    distro; un binario estático no tiene dependencias compartidas que resolver,
    así que `.deb` y `.rpm` dejan de aportar nada.
 2. **Dos artefactos publicados por release:**
-   - `mando-installer.sh` — detecta distro y arquitectura, verifica el SHA-256,
-     instala el binario, la regla udev, el módulo en `modules-load.d` y la
-     entrada XDG de autostart, recarga udev y termina ejecutando `mando doctor`.
+   - `mando-installer.sh` — comprueba el kernel y la arquitectura (Linux x86_64;
+     el binario estático es justo lo que hace innecesaria una detección de
+     distro), verifica el SHA-256, instala el binario, la regla udev, el módulo en
+     `modules-load.d` y la entrada XDG de autostart, recarga udev y termina
+     ejecutando la prueba funcional, `mando doctor --probe-pad`.
    - `mando.AppImage` — comodidad sin instalar. No puede instalar la regla udev
      por sí solo, así que en el primer arranque reutiliza la misma ruta
      `mando doctor --fix-udev` que el instalador.
@@ -44,8 +46,11 @@ con comprobaciones. Se descartan `.rpm` y `.tar.zst`.
 - Si más adelante se quisiera aparecer en un centro de software, `dist` puede
   volver a generar `.deb`/`.rpm` desde la misma configuración sin rediseñar nada.
 - Sin gestor de paquetes no hay actualizaciones automáticas: el propio
-  `install.sh` actúa como actualizador al reejecutarse, y `mando doctor` informa
-  de la versión instalada frente a la última publicada.
+  `install.sh` actúa como actualizador al reejecutarse. La segunda mitad de esta
+  frase —que `mando doctor` informa de la versión instalada frente a la última
+  publicada— **no existe**: `doctor` imprime siete comprobaciones del entorno y la
+  versión instalada la enseñan `mando --version` y el panel. Queda pendiente; está
+  anotado en las notas de T31.
 
 ## Notas de implementación (T11)
 
@@ -125,5 +130,74 @@ con comprobaciones. Se descartan `.rpm` y `.tar.zst`.
   Las descargas llevan tiempos acotados (`--max-time`/`--timeout`, reintentos
   limitados) para que una conexión colgada no deje el instalador esperando para
   siempre.
-- **`mando uninstall`** queda fuera de T11: revolvería configuración de usuario
-  y decisiones de conservación (`--purge`) que merecen su propia tarea.
+- **`mando uninstall`** quedó fuera de T11 a propósito: deshacer la instalación
+  toca configuración de usuario y decisiones de conservación (`--purge`) que
+  merecían su propia tarea. La tarea llegó (T31); ver el apartado siguiente, que
+  también corrige dos frases de este ADR que nunca fueron verdad.
+
+## Notas de implementación (T31): deshacer, y una configuración que se migra sola
+
+Las dos deudas que este ADR arrastraba desde la decisión 5 y desde su contexto.
+
+- **`mando uninstall` existe, y en el sitio donde se prometió: en el binario.** No
+  es un modo del instalador, es un subcomando. Borra **exactamente** las cuatro
+  rutas que escribe la nota de T11 —el binario, la regla de udev, el fichero del
+  módulo y la entrada XDG— y nada más: ni un directorio, ni un comodín, ni una
+  ruta recordada. Con `--prefix DIR` toma las cuatro de `DIR`, que es como se
+  deshace una instalación escalonada y la única forma de probarlo sin tocar
+  `/etc` ni `/usr/local`.
+- **Para un Mando en marcha, primero se le pide que se salga.** Se buscan los
+  procesos cuyo `/proc/<pid>/exe` es ese binario exacto —el propio `mando
+  uninstall` excluido— y se les manda `SIGTERM`, que es la ruta que `serve` ya
+  maneja: retira `mando.local` y sale con 0. Nunca `SIGKILL`; un servidor que no
+  atiende la petición se nombra en el resumen y la desinstalación sigue, porque
+  desenlazar un binario en ejecución no rompe nada en Linux.
+- **Una sola elevación, y solo para lo que la necesita.** Primero se borra
+  directamente, así que un `uninstall` ejecutado como root no pide nada y una
+  instalación escalonada en un directorio del usuario tampoco. Las rutas que
+  contestan `EACCES` se acumulan en **una** invocación de `pkexec` (preferido) o
+  `sudo` con `rm -f`: el mismo envoltorio y la misma petición única que hace
+  `install.sh`.
+- **Lo que es del usuario no es del instalador.** `~/.config/mando` y
+  `$XDG_DATA_HOME/mando/layouts` se conservan y se listan como conservados.
+  `--purge` los borra junto al icono que publicó la bandeja, después de imprimir
+  lo que eso cuesta: nombres de dispositivos, layouts recordados, idioma, sonido,
+  vibración, layout por defecto y los layouts creados en el panel.
+- **Idempotente, y sincero con una máquina donde no hay nada.** Una ruta que no
+  está no es un error; una ejecución en la que no había nada lo dice y sale con 0.
+  Lo que siga ahí después —un directorio donde debería haber un fichero, una ruta
+  que necesitaba privilegios que ningún envoltorio pudo pedir— se reporta y hace
+  que el comando salga distinto de cero.
+- **Lo que no hace: `udevadm control --reload-rules`.** La regla deja de aplicarse
+  al siguiente recargado o al reiniciar, y el resumen lo dice. El contrato del
+  comando son los ficheros del instalador, y un `rm` por fichero es todo él.
+- **La configuración dice en qué forma está.** `config.toml` lleva ahora
+  `version = 2`; un fichero sin `version` es la versión 1, que es la forma de las
+  dos etapas históricas (el layout suelto por dispositivo y, después, el nombre en
+  una tabla con los cuatro valores por defecto globales al lado). Al cargar, un
+  fichero de versión anterior se reescribe **una vez** en la forma actual, después
+  de copiar el anterior a `config.toml.v<versión>.bak` al lado —la primera copia de
+  una versión no se sobrescribe nunca— y con el mismo renombrado atómico que usa
+  cualquier guardado, así que un corte deja el fichero viejo o el nuevo y el
+  siguiente arranque vuelve a migrar. Si la copia no se puede escribir, no se
+  migra: nada se reescribe sin la copia de lo que sustituye. La migración es un
+  `INFO` que nombra el fichero de la copia. No se pierde nada: nombres, layouts
+  recordados, idioma, sonido, vibración y el layout por defecto. Un fichero
+  escrito por un Mando **más nuevo** se lee y no se reescribe nunca (el guardado
+  se rechaza con un aviso, en vez de degradarlo y perder las claves que esta
+  versión no conoce), y uno ilegible o corrupto sigue siendo lo que era: un aviso
+  en español, los valores por defecto y el servidor arrancando.
+- **Dos frases de este ADR que nunca fueron verdad, y que ahora se corrigen.** La
+  decisión 2 decía que el instalador «detecta distro y arquitectura»: comprueba el
+  kernel y la arquitectura, y la detección de distro no existe ni hace falta
+  porque el binario es estático (S7). Y decía que «termina ejecutando `mando
+  doctor`»: termina con `mando doctor --probe-pad`, que es la puerta funcional y
+  no las siete comprobaciones. Se corrigen aquí en vez de en silencio, como pedía
+  el registro (entradas 12 y 13 de T11).
+- **Lo que este ADR sigue prometiendo y todavía no existe.** Que `mando doctor`
+  informe de la versión instalada frente a la última publicada (consecuencias):
+  `doctor` imprime las siete comprobaciones y nada más. Y las tres líneas del
+  contexto siguen sin verificarse: el workflow de release nunca se ha ejecutado en
+  GitHub, ningún tag se ha publicado y ningún artefacto se ha descargado nunca;
+  el binario musl estático se ha construido y arrancado en la máquina de
+  desarrollo (L61, L62), no en CI.
