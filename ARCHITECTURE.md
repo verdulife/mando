@@ -354,8 +354,34 @@ Xbox pad plugged in cannot make it pass.
 Two user artifacts, both built by `.github/workflows/release-rust.yml` on a `v*`
 tag: `mando-installer.sh` and `mando.AppImage`. The same release also publishes
 `mando-x86_64` (the static binary) and `SHA256SUMS`, because the installer
-downloads and verifies them, plus a build-provenance attestation over the three
-published files (binary, AppImage and installer).
+downloads and verifies them, plus a build-provenance attestation over those four
+published files — `SHA256SUMS` included, since it is what the installer checks
+the binary against.
+
+The workflow also runs on demand (`workflow_dispatch`, with the tag as an input).
+A manual run does everything a tag run does — toolchain, `/dev/uinput` plumbing,
+checks, static build, AppImage, baked installer, checksums — and stops before the
+attestation and the upload, leaving the four files as a workflow-run artifact.
+The release is therefore never the first execution of the release path.
+
+Two scripts belong to that path and are tested by
+`crates/mando-app/tests/release.rs`:
+
+- `scripts/check-release-version.sh` compares the tag with the version the built
+  binary reports and stops the release when they differ. The tag is what the
+  installer puts in the download path and what the AppImage stamps; the version
+  comes from `[workspace.package] version`, which is what `mando --version` and
+  the panel print.
+- `scripts/bake-installer.sh` writes `dist/mando-installer.sh` and rewrites only
+  the `readonly BAKED_VERSION=` line of `install.sh`. It compares that line with a
+  placeholder inside `resolve_version`, so a substitution over the whole file
+  rewrites both and the published installer stops saying it does not know which
+  version to install; the script refuses a tag that is not `v<semver>`, refuses
+  to leave the placeholder behind and checks the result parses.
+
+`sha256sum --check --strict` runs over the generated `SHA256SUMS` before anything
+is uploaded, so a truncated or renamed artifact fails the release instead of
+publishing the rest of it.
 
 `install.sh` (published as `mando-installer.sh` with its version baked in) does,
 in order:
@@ -396,8 +422,15 @@ The static `x86_64-unknown-linux-musl` binary is what makes a single script
 valid on Ubuntu, Debian, Arch and Fedora: no shared libraries, nothing for the
 distribution to resolve.
 
-**Not verified yet.** The workflow has never been executed, the static musl build
-has never been produced, no tag exists and no artifact has ever been published.
+**Not verified on CI yet.** The workflow has never been executed on GitHub's
+runners, the static musl build has never been produced, no tag has ever been
+released and no artifact has ever been published. What was proven on a
+development machine (task log L58) is every part that does not need the musl
+toolchain: the AppDir and AppImage assembly from a debug binary with
+`--allow-dynamic`, the `AppRun` forwarding both a subcommand and the inserted
+`serve`, the baked installer resolving its tag, a staged install from a local
+`--binary`/`--sums` with the real probe, and the checksum refusing a tampered
+binary and an incomplete `SHA256SUMS`.
 There has been no install on a clean machine.
 
 ## Data flow

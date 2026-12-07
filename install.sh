@@ -73,7 +73,11 @@ readonly DEFAULT_PREFIX="/usr/local"
 # `the_installer_opens_the_port_the_server_serves_on` compara los dos: si algún
 # día dejan de coincidir, el instalador abriría un puerto que nadie escucha.
 readonly SERVE_PORT="7355"
-# El workflow de release sustituye este marcador por la etiqueta publicada.
+# El paso de release sustituye la etiqueta publicada en esta línea, y solo en
+# esta: `scripts/bake-installer.sh`. Es la única aparición del marcador en el
+# archivo, para que el paso compruebe que no queda ninguna: si una sustitución
+# se aplicara también a la comparación de `resolve_version`, el instalador
+# publicado se pararía diciendo que no sabe qué versión instalar.
 readonly BAKED_VERSION="@MANDO_VERSION@"
 
 PREFIX=""
@@ -255,7 +259,10 @@ resolve_version() {
         VERSION="$MANDO_VERSION"
         return
     fi
-    if [ "$BAKED_VERSION" != "@MANDO_VERSION@" ]; then
+    if [ -n "$BAKED_VERSION" ] && [ "${BAKED_VERSION#@}" = "$BAKED_VERSION" ]; then
+        # Sin sustituir, el marcador empieza por «@»; una etiqueta publicada, por
+        # «v». Comparar contra el marcador no sirve: el propio paso de release
+        # lo sustituiría también aquí y el instalador se quedaría sin versión.
         VERSION="$BAKED_VERSION"
         return
     fi

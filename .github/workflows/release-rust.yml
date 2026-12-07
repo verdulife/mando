@@ -5,6 +5,10 @@
 # The frozen Bun app keeps its own workflow in `release.yml`; that file is not
 # touched. Both workflows attach files to the same GitHub release.
 #
+# Two ways in, on purpose: a `v*` tag publishes, and `workflow_dispatch` runs the
+# same path with the tag as an input and stops before the attestation and the
+# upload. The release must never be the first execution of the release path.
+#
 # Everything privileged here is CI plumbing for the test runner, which has no
 # logind seat: the real installer uses the uaccess rule that `packaging/` ships.
 
@@ -14,6 +18,12 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build as if it had been pushed (v<major>.<minor>.<patch>); nothing is attested or published'
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -23,6 +33,9 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   TARGET: x86_64-unknown-linux-musl
+  # `inputs.tag` is empty on a tag push, so the pushed tag wins there; a manual
+  # run has no tag of its own and takes the one it was given.
+  MANDO_TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
   release:
@@ -72,6 +85,13 @@ jobs:
           mkdir -p dist
           install -m 0755 "target/$TARGET/release/mando" dist/mando-x86_64
 
+      - name: Check the tag is the version the binary reports
+        # The installer bakes the tag into its download path, the AppImage stamps
+        # it, and the binary prints the manifest version. Drift between the two
+        # publishes a `v0.2.0` asset whose binary says `0.1.0`.
+        run: |
+          scripts/check-release-version.sh --tag "$MANDO_TAG" --binary dist/mando-x86_64
+
       - name: Verify the binary has no shared libraries
         run: |
           file dist/mando-x86_64
@@ -91,34 +111,48 @@ jobs:
         run: |
           scripts/build-appimage.sh \
             --binary dist/mando-x86_64 \
-            --version "$GITHUB_REF_NAME" \
+            --version "$MANDO_TAG" \
             --output dist/mando.AppImage
 
       - name: Build the installer with its version baked in
         run: |
-          sed "s|@MANDO_VERSION@|${GITHUB_REF_NAME}|g" install.sh > dist/mando-installer.sh
-          chmod +x dist/mando-installer.sh
-          if grep -q '@MANDO_VERSION@' dist/mando-installer.sh; then
-            echo "the installer still carries the version placeholder" >&2
-            exit 1
-          fi
-          bash -n dist/mando-installer.sh
+          scripts/bake-installer.sh --version "$MANDO_TAG" --output dist/mando-installer.sh
 
       - name: Generate SHA256SUMS
         run: |
           cd dist
           sha256sum mando-x86_64 mando.AppImage mando-installer.sh > SHA256SUMS
           cat SHA256SUMS
+          sha256sum --check --strict SHA256SUMS
+
+      - name: Keep the artifacts of a manual run
+        # A dispatch publishes nothing, so the only evidence left is the run
+        # itself: download these to try the installer and the AppImage by hand.
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: mando-release-${{ inputs.tag }}
+          path: |
+            dist/mando-installer.sh
+            dist/mando.AppImage
+            dist/mando-x86_64
+            dist/SHA256SUMS
+          if-no-files-found: error
 
       - name: Attest the build provenance
+        if: github.event_name == 'push'
         uses: actions/attest-build-provenance@v2
         with:
+          # Every file the release publishes, SHA256SUMS included: it is what the
+          # installer verifies the binary against, so it is part of the chain.
           subject-path: |
-            dist/mando-x86_64
-            dist/mando.AppImage
             dist/mando-installer.sh
+            dist/mando.AppImage
+            dist/mando-x86_64
+            dist/SHA256SUMS
 
       - name: Publish the release assets
+        if: github.event_name == 'push'
         uses: softprops/action-gh-release@v2
         with:
           # Notes are not regenerated here: the Bun workflow owns them, and two
@@ -128,3 +162,6 @@ jobs:
             dist/mando.AppImage
             dist/mando-x86_64
             dist/SHA256SUMS
+          # A missing or renamed artifact must fail the release instead of
+          # publishing the rest of it.
+          fail_on_unmatched_files: true

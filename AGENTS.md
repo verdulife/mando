@@ -25,8 +25,9 @@ it is what users download today. What it must not gain is new behaviour.
 
 Do not claim the Rust line is released, downloadable from GitHub Releases, or
 verified on a clean machine. None of that has happened: the release workflow has
-only been read, never executed, and the static `x86_64-unknown-linux-musl`
-binary has never been built.
+only been read, never executed — a `workflow_dispatch` entry point exists so it
+can be run by hand before a tag, and it has not been run either — and the static
+`x86_64-unknown-linux-musl` binary has never been built.
 
 ## Commands that exist
 
@@ -64,6 +65,17 @@ cargo run -p mando-app -- doctor --probe-pad
 - `scripts/build-appimage.sh --binary … --version … --output …` assembles the
   AppDir and calls `appimagetool`. It refuses a dynamically linked binary unless
   `--allow-dynamic` is passed, which is for a local smoke test only.
+- `scripts/bake-installer.sh --version vX.Y.Z --output dist/mando-installer.sh`
+  writes the published installer, rewriting only the `readonly BAKED_VERSION=`
+  line of `install.sh`. Never bake the version with an inline `sed` over the
+  whole file: the placeholder also appears in `resolve_version`, and rewriting
+  it publishes an installer that refuses to run.
+- `scripts/check-release-version.sh --tag vX.Y.Z --binary FILE` fails when the
+  tag is not the version the binary reports (`[workspace.package] version`). The
+  release runs it before the AppImage.
+- `crates/mando-app/tests/release.rs` pins the two scripts above and the
+  agreement between `.github/workflows/release-rust.yml` and `install.sh` on the
+  artifact names.
 
 ### Bun (legacy, still what the release ships)
 
@@ -75,7 +87,10 @@ bun run build:css  # PostCSS + Tailwind v4, src/public/styles.css
 ```
 
 Pushing a `v*` tag runs **both** workflows: `release.yml` builds `mando.exe` and
-`release-rust.yml` builds the Linux artifacts.
+`release-rust.yml` builds the Linux artifacts. `release-rust.yml` also runs on
+`workflow_dispatch` with the tag as an input; that run builds everything and
+stops before the attestation and the upload, so the release path can be exercised
+by hand without publishing anything.
 
 ## Repository layout
 
@@ -95,6 +110,7 @@ packaging/         60-mando-uinput.rules, mando-uinput.conf (the only copies)
 install.sh         single-file installer for Linux x86_64
 scripts/
   build-appimage.sh, appimage/AppRun
+  bake-installer.sh, check-release-version.sh
 docs/adr/          ADR 0001-0004, the accepted decisions
 odd/tasks/         rust-linux-migration.md: specs, tasks, and the log
 .github/workflows/ release.yml (Bun), release-rust.yml (Rust)

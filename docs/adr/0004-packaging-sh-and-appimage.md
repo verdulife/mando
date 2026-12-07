@@ -53,7 +53,24 @@ con comprobaciones. Se descartan `.rpm` y `.tar.zst`.
   `mando-installer.sh` y `mando.AppImage`. El release publica además
   `mando-x86_64` (el mismo binario estático) y `SHA256SUMS`, porque el
   instalador los descarga y verifica; sin ellos no puede cumplir S6. La
-  attestation de procedencia cubre los tres ejecutables y el propio instalador.
+  attestation de procedencia cubre los cuatro ficheros publicados, `SHA256SUMS`
+  incluido: es lo que el instalador compara con el binario, así que forma parte
+  de la cadena que el usuario comprueba. La lista de ficheros publicados, la de
+  la attestation y la del paso de sumas son la misma y la compara un test.
+- **La etiqueta manda, y se comprueba.** `scripts/check-release-version.sh`
+  para el release si la etiqueta no es la versión que imprime el binario
+  (`[workspace.package] version`, que es lo que enseñan el panel y `mando
+  --version`): si no, `v0.2.0` publica un instalador que descarga un binario
+  `v0.2.0` que dice `0.1.0`, y nada más se entera. La etiqueta se hornea en el
+  instalador con `scripts/bake-installer.sh`, que reescribe **solo** la línea
+  `readonly BAKED_VERSION=`; una sustitución sobre el archivo entero reescribe
+  también el marcador con el que `resolve_version` compara esa línea, y el
+  instalador publicado se para diciendo que no sabe qué versión instalar.
+- **A mano antes que en un tag.** El workflow también se lanza con
+  `workflow_dispatch` y la etiqueta como entrada: construye lo mismo y se para
+  antes de la attestation y del `upload`, dejando los cuatro ficheros como
+  artefacto de la ejecución. El primer tag no es la primera ejecución del camino
+  de release.
 - **Rutas de instalación.** El instalador escribe el binario en
   `/usr/local/bin/mando`, la regla en `/etc/udev/rules.d/60-mando-uinput.rules`,
   el módulo en `/etc/modules-load.d/mando-uinput.conf`, la unidad de usuario en

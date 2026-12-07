@@ -70,6 +70,7 @@ compartidas, que es lo que hace válida esta afirmación.
 | T25 | Ajustes globales y del panel: un diccionario de dos idiomas (es-ES por defecto y en) que traduce entero el panel, sonido, vibración y layout como valores por defecto globales en `config.toml` servidos por una sola ruta `/api/settings`, y el modal de ajustes con la marca y la versión en su pie —la cabecera deja de llevarla— | S1 | inline | ✔ L55 |
 | T26 | Guardar un layout abierto del catálogo reescribe su entrada en vez de crear otra con un nombre derivado: la identidad viaja en la ruta (`PUT /api/layouts/{id}`), el nombre es dato y renombrar no mueve la identidad | S1 | inline | ✔ L56 |
 | T27 | El cortafuegos deja de ser la razón silenciosa por la que un móvil no conecta: el instalador abre el puerto que sirve Mando cuando hay uno activo (ufw o firewalld, de forma idempotente), `mando doctor` lo comprueba y `--fix-firewall` lo abre, y el modal de ajustes enseña el puerto y el estado —solo lectura, sin escalar privilegios— con el comando para copiar | S1 | inline | ✔ L57 |
+| T28 | El camino de release deja de ser un archivo que nadie ha ejecutado: se audita contra los ficheros reales (nombres de los cuatro activos en los cuatro pasos, destino musl estático, versión de la etiqueta frente a la del binario, alcance de la attestation), se arregla el horneado de la versión que publicaba un instalador que se negaba a instalar, se añade `workflow_dispatch` que construye sin publicar, y se prueba en local todo lo que no necesita musl: AppImage real desde un binario debug, reenvío de `serve`/`doctor` en su `AppRun`, instalador horneado, instalación escalonada sin red y rechazo de una suma incorrecta | S1, S3, S6, S7 | inline | ✔ L58 |
 
 ## Log
 
@@ -4295,3 +4296,158 @@ piezas y no una.
   que el camino real que lo produce (0640, el modo de serie de Ubuntu) no se ha
   visto en vivo. (4) El instalador completo con `pkexec` tampoco: sus tests usan
   stubs, y el bloque real se ejecuta como root en la máquina del usuario.
+
+**L58 (T28: el camino de release, auditado contra el árbol y probado en local,
+2026-12-07):** `.github/workflows/release-rust.yml` era el único fichero del
+producto que nadie había ejecutado, y el producto es precisamente lo que ese
+fichero publica. Se ha leído entero contra los ficheros reales: los cuatro pasos
+que nombran activos (construcción, sumas, attestation, subida), el destino musl,
+la versión y los comandos. Aparecieron un defecto que habría publicado un
+instalador que se niega a instalar, tres huecos de verificación y ninguna forma de
+ejecutar el camino sin etiquetar.
+
+- **El defecto, reproducido con el mecanismo que había.** El paso «Build the
+  installer with its version baked in» hacía `sed "s|@MANDO_VERSION@|${GITHUB_REF_NAME}|g"`
+  sobre `install.sh` entero. Ese marcador aparecía dos veces: en
+  `readonly BAKED_VERSION="@MANDO_VERSION@"` y en la comparación de
+  `resolve_version` (`if [ "$BAKED_VERSION" != "@MANDO_VERSION@" ]`). La
+  sustitución global reescribía las dos, así que el instalador publicado quedaba
+  con `BAKED_VERSION="v0.2.0"` comparándose contra `"v0.2.0"`: la condición era
+  falsa y caía en el `die`. Observado en este equipo con la orden exacta del
+  workflow sobre el árbol base:
+  `sed "s|@MANDO_VERSION@|v0.2.0|g" install.sh > baked.sh; bash baked.sh --dry-run`
+  → `mando-installer: error: no sé qué versión instalar: usa el instalador
+  publicado en el release o pasa «--version vX.Y.Z»`, salida 1, sin descargar
+  nada. Los otros tres activos estaban perfectos: el release habría publicado un
+  binario correcto, un `SHA256SUMS` correcto, una attestation correcta y un
+  instalador inservible, y el único `grep '@MANDO_VERSION@'` del workflow habría
+  dicho que todo estaba bien. Un tag real habría sido el primer aviso.
+- **El arreglo, en un solo sitio y comprobado.** La sustitución vive ahora en
+  `scripts/bake-installer.sh`: reescribe **solo** la línea
+  `readonly BAKED_VERSION=` (`sed "s|^readonly BAKED_VERSION=.*|…|"`), exige que
+  la etiqueta tenga forma `v<major>.<minor>.<patch>` (con pre-release o build),
+  falla si el resultado conserva el marcador o no lleva la etiqueta, y comprueba
+  `bash -n` antes de escribir. `install.sh` deja de comparar contra el marcador y
+  lo reconoce por su prefijo: sin sustituir empieza por `@`, una etiqueta
+  publicada empieza por `v`, así que el marcador aparece una sola vez en el
+  archivo y una sustitución futura que lo tocara también fallaría en vez de
+  publicar el defecto otra vez.
+- **Los huecos de verificación, cerrados.** (1) *Nadie comparaba la etiqueta con
+  la versión del binario.* La etiqueta es la que va en la ruta de descarga y en
+  `X-AppImage-Version`, y la versión sale de `[workspace.package] version`
+  (`env!("CARGO_PKG_VERSION")`, lo que enseñan el panel y `mando --version`): hoy
+  el workspace dice `0.1.0` y el repositorio tiene `v0.1.0-beta` y `v0.2.0-beta`,
+  así que un tag habría publicado un `v0.2.0` cuyo binario dice `0.1.0`.
+  `scripts/check-release-version.sh` ejecuta el binario recién construido y para
+  el release nombrando las dos versiones y el fichero que hay que cambiar; corre
+  antes de la AppImage, sobre el activo que se publica. (2) *La attestation no
+  cubría `SHA256SUMS`*, que es justo lo que el instalador compara con el binario;
+  ahora cubre los cuatro ficheros publicados, y un test exige que la lista de la
+  attestation y la de la subida sean la misma. (3) *Nadie comprobaba las sumas
+  generadas*: se añade `sha256sum --check --strict SHA256SUMS`, y
+  `fail_on_unmatched_files: true` para que un activo renombrado no publique el
+  resto del release en silencio.
+- **A mano antes que en un tag.** `workflow_dispatch` con la etiqueta como
+  entrada obligatoria; `MANDO_TAG: ${{ inputs.tag || github.ref_name }}` deja que
+  un tag empujado use su propia referencia. Una ejecución manual hace lo mismo
+  —toolchain, `/dev/uinput`, `xtask ci`, binario estático, comprobación de
+  versión, AppImage, instalador horneado, sumas— y se para antes de la
+  attestation y de la subida (`if: github.event_name == 'push'`), dejando los
+  cuatro ficheros como artefacto de la ejecución (`actions/upload-artifact@v4`).
+- **Auditoría: lo que ya estaba bien.** `bash -n install.sh scripts/*.sh
+  scripts/appimage/AppRun` pasa con los dos scripts nuevos (el glob del workflow
+  los recoge solo). `cargo run -p xtask -- ci` es el gate y existe. El destino es
+  `x86_64-unknown-linux-musl` con `musl-gcc` como CC y linker, `install -m 0755
+  target/$TARGET/release/mando dist/mando-x86_64`, y `file … | grep -q 'statically
+  linked'` lo exige; `scripts/build-appimage.sh` sin `--allow-dynamic` se niega
+  además a envolver un binario dinámico (ADR 0004). Los nombres coinciden uno a
+  uno: `dist/mando-x86_64` (el `ASSET` que descarga `install.sh`),
+  `dist/SHA256SUMS`, `dist/mando.AppImage`, `dist/mando-installer.sh`. La URL de
+  `appimagetool` del workflow responde (descargada aquí con el mismo `curl`).
+  El `chmod +x dist/mando-installer.sh` es cosmético y así está documentado: el
+  activo publicado se invoca con `bash`.
+- **La prueba local, con un binario debug y sin toolchain musl.** Todo en
+  directorios `mktemp -d` fuera del árbol.
+  - *AppImage de verdad.* `appimagetool` (continuous) descargado y extraído como
+    hace CI, y `scripts/build-appimage.sh --allow-dynamic --binary
+    target/debug/mando --version v0.1.0 --output …` produce un AppImage de 29 MB.
+    El propio AppImage (FUSE, sin extraer) ejecuta `doctor` y da las seis
+    comprobaciones en verde. El `AppRun` que lleva dentro reenvía un subcomando
+    tal cual: `AppRun doctor --port 7400` ejecuta `doctor` (si hubiera insertado
+    `serve`, clap habría contestado con código 2), y `AppRun --port 7401` y el
+    AppImage con `--port 7402` arrancan el servidor («Mando 0.1.0 —
+    http://localhost:7401/»); los dos procesos se mataron por PID exacto y los
+    puertos quedaron libres.
+  - *Instalador horneado.* `scripts/bake-installer.sh --version v0.1.0` y el
+    resultado, sin `--version` y sin `MANDO_VERSION`, imprime «Mando v0.1.0 —
+    instalador para Linux x86_64» y descarga de
+    `…/releases/download/v0.1.0/mando-x86_64`. Antes del arreglo ese mismo
+    comando moría con «no sé qué versión instalar».
+  - *`--dry-run`.* Con `--prefix`, trece pasos: plataforma, descarga (las dos
+    URLs con la etiqueta), verificación SHA-256 antes de instalar, binario, regla
+    udev, módulo, `modprobe`/`udevadm` omitidos, cortafuegos omitido, unidad,
+    recarga omitida, `doctor --probe-pad`, autostart y resumen. No escribió nada
+    fuera de `TMPDIR` y no ejecutó nada.
+  - *Instalación escalonada sin red.* `--prefix` + `--binary` + `--sums` contra
+    el artefacto local, con un `PATH` sin `curl` ni `wget` (solo
+    coreutils/awk/bash), para que una descarga ni siquiera fuera posible.
+    SHA-256 correcto, y escribió cinco ficheros bajo el prefijo: `bin/mando`
+    (127 MB, 0755), `etc/udev/rules.d/60-mando-uinput.rules`,
+    `etc/modules-load.d/mando-uinput.conf`, `etc/systemd/user/mando.service`
+    (`ExecStart="<prefijo>/bin/mando" serve`) y
+    `etc/xdg/autostart/mando.desktop`. La prueba funcional pasó de verdad, con
+    mando real: `[OK  ] mando de prueba creado: Microsoft X-Box 360 pad
+    (045e:028e:0114 …)`, el kernel aceptó botón y eje, y el mando se destruyó.
+    Nada se escribió en `HOME` ni en `~/.config`.
+  - *Suma incorrecta.* Un byte añadido al binario contra el `SHA256SUMS` bueno:
+    `error: el SHA-256 de mando-x86_64 no coincide con SHA256SUMS (esperado
+    241d44…, obtenido 977cd0…): el archivo está corrupto o manipulado y la
+    instalación se cancela`, salida 1 y el prefijo **no existe**. Un
+    `SHA256SUMS` sin la línea del binario se rechaza igual (`no contiene la suma
+    SHA-256 de mando-x86_64`), y tampoco escribió nada.
+- **Tests nuevos y qué los pone rojos.** Nueve en
+  `crates/mando-app/tests/release.rs`, con el rojo observado antes de los
+  arreglos. `the_baked_installer_resolves_the_tag_it_was_baked_with` llama al
+  script real de horneado y ejecuta el resultado sin `--version`: con el `sed -g`
+  anterior el test falla con «the baked installer must resolve its own tag: … no
+  sé qué versión instalar». `the_bake_refuses_anything_that_is_not_a_release_tag`
+  (cuatro etiquetas imposibles y una vacía, sin dejar fichero),
+  `the_version_gate_matches_the_tag_against_the_binary` (coincide, discrepa,
+  pre-release contra estable, y un binario que no contesta),
+  `the_unbaked_installer_refuses_to_guess_its_version` (lo preservado: el script
+  del árbol sigue parándose), `the_release_publishes_the_files_the_installer_downloads`
+  (el nombre sale de `install.sh`, no se teclea dos veces),
+  `the_attestation_covers_exactly_the_files_the_release_publishes`,
+  `the_workflow_can_be_run_by_hand_without_publishing`,
+  `the_release_never_allows_a_dynamic_binary` y
+  `the_installer_is_baked_through_the_script_that_is_tested`. Los 16 del
+  instalador y los 5 de la AppImage siguen verdes sin tocarlos.
+- **Verificación.** `cargo run -p xtask -- ci` en verde con **354 tests** (26
+  binarios): 34 unitarios de `mando-app`, 9 de release, 5 de AppImage, 16 del
+  instalador, 1 de `probe_pad`, 24 de `mando-core`, 24 unitarios de
+  `mando-input`, 9 de `uinput`, 106 unitarios de `mando-server`, 12 de panel, 36
+  de estáticos, 8 de descubrimiento, 3 de la ruta del cortafuegos, 3 de `health`,
+  15 de layouts, 3 de logo, 2 de mandos, 3 de rumble, 9 de ajustes globales, 6 de
+  estado, 1 de avisos y 25 de WebSocket; `fmt --all --check` y
+  `clippy --workspace --all-targets -- -D warnings` limpios, sin `#[allow]` nuevo
+  y sin `unsafe`. Los 9 nuevos son los de arriba; los 345 anteriores siguen
+  verdes. El YAML del workflow parsea (PyYAML: dos disparadores, dieciséis pasos)
+  y `bash -n` pasa en los tres scripts de release. La hoja
+  `web/styles.css` no se mueve por las palabras nuevas de los documentos:
+  regenerada con el motor fijado a un fichero temporal da el mismo
+  `sha256=fae1b939f9a1325ee7c9ec9e720de526ed16c6c8987c81dabfda25097a552172`.
+- **Lo que no se ha podido verificar aquí, y qué haría falta.** (1) El workflow
+  en sí: no hay rustup ni toolchain musl en este equipo y no se instalan, así que
+  el binario estático, el `--locked` del target musl, `Swatinem/rust-cache`,
+  `modprobe uinput` + `chmod 0666 /dev/uinput` en el runner,
+  `attest-build-provenance` y `softprops/action-gh-release` siguen sin
+  ejecutarse. Se verifica con una ejecución de `workflow_dispatch` en GitHub
+  (construye todo y no publica) y después con un tag de prueba. (2) La carrera
+  entre `release.yml` (Bun) y este workflow sobre el mismo release: los dos
+  adjuntan ficheros al release de la etiqueta y no se puede observar sin
+  publicar. (3) La etiqueta de verdad: hoy `[workspace.package] version` es
+  `0.1.0`, así que el primer tag debe ser `v0.1.0` o subir el workspace con él;
+  la comprobación nueva lo para en vez de publicar la discrepancia. (4) El
+  AppImage publicado será estático; el que se ha probado aquí lleva el binario
+  debug y por eso se pasó `--allow-dynamic`, que el workflow no usa (un test lo
+  exige).
