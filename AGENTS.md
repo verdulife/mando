@@ -59,9 +59,27 @@ cargo run -p mando-app -- doctor --probe-pad
 - `serve` is the default subcommand, so `cargo run -p mando-app -- --port 7400`
   works too. `--port`/`-p` defaults to `7355`, and `MANDO_PORT` does the same.
   `MANDO_LOG` filters tracing (`info` when unset).
-- `doctor` prints five checks (`uinput` module, `/dev/uinput`, write permission,
-  Avahi discovery, port free) and exits non-zero when a blocking one fails.
-  It installs nothing.
+- `serve` shows a `StatusNotifierItem` (`ksni` over `zbus`, no GTK and no Qt) with
+  three entries: `Abrir el panel` (`xdg-open <url>/admin`, silent when there is
+  no opener), `Estado` (how many pads are connected) and `Salir` (the same
+  graceful shutdown a signal runs). A session with no bus, no
+  `org.kde.StatusNotifierWatcher` or no `xdg-open` costs one `WARN`/`INFO` line
+  and nothing else: the tray is never a requirement, and
+  `crates/mando-app/tests/second_instance.rs` starts a server on a session with
+  no bus to prove it.
+- A second `serve` on a port another **Mando of this protocol version** already
+  serves prints one Spanish sentence naming `http://localhost:<port>/` and exits
+  `0`; a port held by anything else keeps the old `no se pudo servir en` error.
+  The answer is `/health` (`status` plus `protocol`), asked only after a bind on
+  the same wildcard address failed with `AddrInUse`.
+- `doctor` prints seven checks (`uinput` module, `/dev/uinput`, write permission,
+  Avahi discovery, port free, firewall, autostart) and exits non-zero when a
+  blocking one fails. It installs nothing.
+- `doctor`'s `autostart` check reports the truth about login startup: one XDG
+  entry (OK), nothing (WARN), both the XDG entry and a `systemd --user` unit
+  (WARN, with the command that removes the extra one), a unit that nothing
+  switches on (WARN), or a home it cannot resolve (WARN). It never deletes
+  anything.
 - `doctor --fix-udev` writes `packaging/60-mando-uinput.rules` and
   `packaging/mando-uinput.conf` (embedded into the binary), running each command
   through `pkexec` (preferred) or `sudo`, then reloads udev and waits for the
@@ -111,7 +129,7 @@ crates/
   mando-core/      domain only: wire protocol, layout-code to pad mapping
   mando-input/     VirtualPad/PadFactory traits, NullPad, Linux uinput backend, probe
   mando-server/    axum router, sessions, layouts, config, Avahi discovery, assets
-  mando-app/       the `mando` binary: CLI, doctor, udev fix
+  mando-app/       the `mando` binary: CLI, doctor, udev fix, tray, second-instance check
 xtask/             cargo xtask ci|test|fmt
 web/               frontend served by the Rust server (embedded)
   layouts/         9 layout JSONs + diccionario.js
@@ -184,6 +202,17 @@ src/               frozen Bun server + its copy of the frontend in src/public/
   that sheet afterwards is part of the change. `crates/mando-server/build.rs`
   fails the build if `web/node_modules` exists, because that tree would be
   embedded.
+- **One autostart mechanism, and it is the XDG entry.** `install.sh` writes
+  `~/.config/autostart/mando.desktop` and **no** `systemd --user` unit: two
+  mechanisms start Mando twice at login. The entry wins because it is what every
+  desktop and every distro honours without a service manager, it needs no
+  `enable` step, and it inherits the session environment the tray icon needs. Do
+  not add a unit back; if one has to exist for supervision, it must be mutually
+  exclusive with the entry at runtime and the installer has to say so.
+- **The tray never gates the server.** `crates/mando-app/src/tray.rs` treats a
+  missing session bus, a missing watcher and a missing `xdg-open` as log lines.
+  Anything that makes `serve` fail because the icon cannot be drawn is a
+  regression.
 - **Integration tests need a real `/dev/uinput`.** `crates/mando-input/tests/uinput.rs`
   and `crates/mando-app/tests/probe_pad.rs` create and destroy real pads and fail
   with the exact fix on a machine without a writable node. The rest — sessions,

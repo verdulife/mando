@@ -2,6 +2,9 @@
 
 mod doctor;
 mod firewall;
+mod instance;
+mod local;
+mod tray;
 mod udev;
 
 use anyhow::Result;
@@ -80,21 +83,38 @@ fn main() -> Result<()> {
 
 fn serve(port: u16) -> Result<()> {
     init_tracing();
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(run(port))
+}
+
+/// Serves until the process is asked to stop, or says why it will not.
+async fn run(port: u16) -> Result<()> {
     let addr = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
+    // A port another Mando already serves is not a failure: what the user asked
+    // for is running. Anything else on the port keeps the transport error below.
+    if instance::occupant(port).await == instance::Occupant::Mando {
+        println!("{}", instance::already_running(port));
+        return Ok(());
+    }
     println!("Mando {VERSION} — http://localhost:{port}/");
     // The real pad backend is installed here, not in `AppState::new`: a server
     // built by a test keeps its deterministic, device-free default. When this
     // platform has no backend, or the machine cannot create one, the server
     // falls back to no pads and keeps serving the webapp.
     let state = AppState::new(VERSION, port).with_pad_factory(mando_input::platform_factory());
-    if let Err(error) = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .and_then(|runtime| runtime.block_on(mando_server::serve(state, addr)))
-    {
-        anyhow::bail!("no se pudo servir en {addr}: {error}");
-    }
-    Ok(())
+    // The tray stops the server through this handle, so "Salir" runs the same
+    // shutdown path a signal runs: the graceful one that withdraws `mando.local`.
+    // `quit` stays owned here as well: a tray that could not start drops its clone,
+    // and a notification nobody sent must never stop the server.
+    let quit = std::sync::Arc::new(tokio::sync::Notify::new());
+    let _tray = tray::start(port, std::sync::Arc::clone(&quit)).await;
+    mando_server::serve_until(state, addr, async move {
+        quit.notified().await;
+    })
+    .await
+    .map_err(|error| anyhow::anyhow!("no se pudo servir en {addr}: {error}"))
 }
 
 fn init_tracing() {

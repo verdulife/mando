@@ -15,16 +15,19 @@
 #      con privilegios. Si no hay ninguno activo lo dice y sigue. Nunca instala
 #      un cortafuegos, nunca desactiva uno y nunca toca una regla que no sea
 #      suya. Reejecutarlo no añade una segunda regla.
-#   6. Instala una unidad systemd --user, sin root.
-#   7. Ejecuta «mando doctor --probe-pad»: crea un mando real, lo usa y lo
+#   6. Ejecuta «mando doctor --probe-pad»: crea un mando real, lo usa y lo
 #      destruye. Si la prueba no pasa, la instalación falla con el diagnóstico
 #      en español que imprime el propio binario y no se registra ningún
 #      autostart.
-#   8. Solo si la prueba pasa, instala la entrada XDG de autostart, para que el
-#      servidor arranque al entrar en el escritorio sin root.
+#   7. Solo si la prueba pasa, instala la entrada XDG de autostart, para que el
+#      servidor arranque al entrar en el escritorio sin root. Es el único
+#      mecanismo de arranque que se instala: no se escribe ninguna unidad de
+#      systemd, porque dos mecanismos arrancan Mando dos veces al entrar en el
+#      escritorio. El «por qué» está en ARCHITECTURE.md, en el apartado de
+#      empaquetado.
 #
-# No se puede ejecutar como root: la unidad de usuario y el autostart irían al
-# home de root y la prueba funcional comprobaría el usuario equivocado.
+# No se puede ejecutar como root: la entrada de autostart iría al home de root y
+# la prueba funcional comprobaría el usuario equivocado.
 #
 # Reejecutarlo es seguro: actualiza el binario y las unidades, y nunca toca
 # ~/.config/mando (la configuración y los layouts del usuario se conservan).
@@ -34,10 +37,9 @@
 #
 # Modos:
 #   --prefix DIR   Instalación escalonada: escribe bin/, etc/udev,
-#                  etc/modules-load.d, etc/systemd/user y etc/xdg/autostart bajo
-#                  DIR; no pide privilegios y no ejecuta modprobe, udevadm ni
-#                  systemctl. Es la forma de empaquetar y de probar el
-#                  instalador sin root.
+#                  etc/modules-load.d y etc/xdg/autostart bajo DIR; no pide
+#                  privilegios y no ejecuta modprobe ni udevadm. Es la forma de
+#                  empaquetar y de probar el instalador sin root.
 #   --dry-run      Imprime cada paso planificado y no descarga, escribe ni
 #                  ejecuta nada.
 #
@@ -89,7 +91,6 @@ STEP=0
 BIN_PATH=""
 RULES_PATH=""
 MODULE_PATH=""
-UNIT_PATH=""
 AUTOSTART_PATH=""
 STAGED=0
 ESCALATION=""
@@ -104,9 +105,11 @@ usage() {
     cat <<'USAGE'
 Uso: bash mando-installer.sh [opciones]
 
-Instala Mando en Linux x86_64: binario estático, regla udev, módulo uinput,
-unidad systemd --user y, si la prueba funcional pasa, autostart. Termina con
-«mando doctor --probe-pad» y falla si la prueba no pasa.
+Instala Mando en Linux x86_64: binario estático, regla udev, módulo uinput y,
+si la prueba funcional pasa, la entrada XDG de autostart —el único mecanismo de
+arranque que instala, para que el servidor no pueda arrancar dos veces al entrar
+en el escritorio—. Termina con «mando doctor --probe-pad» y falla si la prueba
+no pasa.
 
 Si hay un ufw o un firewalld activo, permite el puerto 7355 (el que sirve Mando)
 con una sola regla. No instala ni desactiva ningún cortafuegos y no toca reglas
@@ -241,7 +244,7 @@ check_platform() {
 
 refuse_root() {
     if [ "$(id -u)" -eq 0 ]; then
-        die "no ejecutes el instalador como root: la unidad de usuario y el autostart se escribirían en el home de root y la prueba funcional comprobaría el usuario equivocado; ejecútalo con tu usuario normal y te pedirá la contraseña solo cuando haga falta"
+        die "no ejecutes el instalador como root: la entrada de autostart se escribiría en el home de root y la prueba funcional comprobaría el usuario equivocado; ejecútalo con tu usuario normal y te pedirá la contraseña solo cuando haga falta"
     fi
 }
 
@@ -276,14 +279,12 @@ choose_paths() {
         BIN_PATH="$PREFIX/bin/$PROGRAM"
         RULES_PATH="$PREFIX/etc/udev/rules.d/$RULES_NAME"
         MODULE_PATH="$PREFIX/etc/modules-load.d/$MODULE_NAME"
-        UNIT_PATH="$PREFIX/etc/systemd/user/$PROGRAM.service"
         AUTOSTART_PATH="$PREFIX/etc/xdg/autostart/$PROGRAM.desktop"
         STAGED=1
     else
         BIN_PATH="$DEFAULT_PREFIX/bin/$PROGRAM"
         RULES_PATH="/etc/udev/rules.d/$RULES_NAME"
         MODULE_PATH="/etc/modules-load.d/$MODULE_NAME"
-        UNIT_PATH="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$PROGRAM.service"
         AUTOSTART_PATH="${XDG_CONFIG_HOME:-$HOME/.config}/autostart/$PROGRAM.desktop"
         STAGED=0
     fi
@@ -392,23 +393,6 @@ module_content() {
     cat <<'MANDO_MODULE'
 uinput
 MANDO_MODULE
-}
-
-unit_content() {
-    cat <<MANDO_UNIT
-[Unit]
-Description=Mando: mandos Xbox 360 virtuales sobre Wi-Fi
-Documentation=https://github.com/verdulife/mando
-
-[Service]
-Type=simple
-ExecStart="$BIN_PATH" serve
-Restart=on-failure
-RestartSec=2
-
-[Install]
-WantedBy=default.target
-MANDO_UNIT
 }
 
 autostart_content() {
@@ -630,36 +614,11 @@ write_file() {
     say "   escrito: $target"
 }
 
-install_unit() {
-    step "instalar la unidad systemd --user en $UNIT_PATH"
-    cmd "escribir $UNIT_PATH"
-    if [ "$DRY_RUN" -eq 0 ]; then
-        write_file "$UNIT_PATH" "$(unit_content)"
-    fi
-}
-
 install_autostart() {
     step "instalar la entrada de autostart en $AUTOSTART_PATH"
     cmd "escribir $AUTOSTART_PATH"
     if [ "$DRY_RUN" -eq 0 ]; then
         write_file "$AUTOSTART_PATH" "$(autostart_content)"
-    fi
-}
-
-reload_user_services() {
-    step "recargar el gestor de servicios del usuario"
-    if [ "$STAGED" -eq 1 ]; then
-        note "omitido: instalación escalonada, no se toca el sistema"
-        return
-    fi
-    if [ "$DRY_RUN" -eq 1 ]; then
-        cmd "systemctl --user daemon-reload"
-        return
-    fi
-    if command -v systemctl >/dev/null 2>&1 && systemctl --user daemon-reload 2>/dev/null; then
-        say "   unidad de usuario registrada (para gestionarlo con systemd: systemctl --user enable --now mando.service)"
-    else
-        warn "no hay un gestor systemd --user: la unidad queda instalada sin registrar"
     fi
 }
 
@@ -687,7 +646,7 @@ summary() {
     if [ "$STAGED" -eq 1 ]; then
         say "Modo escalonado: no se ha registrado ninguna entrada de autostart, así que el servidor no arrancará solo; nada se ha escrito fuera de $PREFIX."
     else
-        say "El servidor arranca al entrar en el escritorio por la entrada de autostart, sin root."
+        say "El servidor arranca al entrar en el escritorio por la entrada XDG de autostart, sin root, y solo por ella: no se instala ninguna unidad de systemd, así que no puede arrancar dos veces."
     fi
     say "Tu configuración de ~/.config/mando no se ha tocado."
     firewall_summary
@@ -732,8 +691,6 @@ main() {
     load_and_reload
     open_firewall
     apply_root
-    install_unit
-    reload_user_services
     run_probe
     install_autostart
     summary

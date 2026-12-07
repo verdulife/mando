@@ -25,6 +25,7 @@ use mando_core::{ClientMessage, ServerMessage, parse_client_message};
 use mando_input::{NullFactory, PadFactory};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -1372,7 +1373,26 @@ fn apply_client_message(shared: &Shared, player_id: u8, message: ClientMessage) 
 ///
 /// Returns the bind or accept error from the underlying listener.
 pub async fn serve(state: AppState, addr: SocketAddr) -> std::io::Result<()> {
-    serve_with_discovery(state, addr, &discovery::Avahi::new()).await
+    serve_until(state, addr, std::future::pending()).await
+}
+
+/// Binds `addr`, publishes `mando.local` through Avahi and serves until the
+/// process is asked to stop or `stop` resolves.
+///
+/// `stop` is how a supervisor inside the process — the desktop tray's "Salir" —
+/// reaches the graceful shutdown a signal reaches: the same path that withdraws
+/// the published name. `SIGTERM`, `SIGINT` and `stop` are one shutdown, whichever
+/// arrives first.
+///
+/// # Errors
+///
+/// Returns the bind or accept error from the underlying listener. A discovery
+/// failure is not an error: the server runs with the IP and QR path alone.
+pub async fn serve_until<S>(state: AppState, addr: SocketAddr, stop: S) -> std::io::Result<()>
+where
+    S: Future<Output = ()> + Send + 'static,
+{
+    serve_with_discovery_until(state, addr, &discovery::Avahi::new(), stop).await
 }
 
 /// Binds `addr`, publishes `mando.local` through `publisher` and serves until
@@ -1387,6 +1407,19 @@ pub async fn serve_with_discovery(
     addr: SocketAddr,
     publisher: &dyn Publisher,
 ) -> std::io::Result<()> {
+    serve_with_discovery_until(state, addr, publisher, std::future::pending()).await
+}
+
+/// [`serve_with_discovery`] with an in-process stop signal.
+async fn serve_with_discovery_until<S>(
+    state: AppState,
+    addr: SocketAddr,
+    publisher: &dyn Publisher,
+    stop: S,
+) -> std::io::Result<()>
+where
+    S: Future<Output = ()> + Send + 'static,
+{
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let local = listener.local_addr()?;
     let (router, _shared, publication) = router_with_discovery(state, publisher).await;
@@ -1395,7 +1428,12 @@ pub async fn serve_with_discovery(
         listener,
         router.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
+    .with_graceful_shutdown(async move {
+        tokio::select! {
+            () = shutdown_signal() => {}
+            () = stop => {}
+        }
+    })
     .await?;
 
     if let Some(publication) = publication {

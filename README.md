@@ -91,9 +91,10 @@ Un único archivo, `mando-installer.sh`, sin configuración técnica:
 
 - **Qué instala:** el binario en `/usr/local/bin/mando`, la regla de udev que da
   acceso a `/dev/uinput` sin añadir a nadie a ningún grupo, el fichero que hace que
-  el módulo `uinput` se cargue al arrancar, una unidad `systemd --user` para quien
-  quiera gestionarlo con `systemctl`, y una entrada de autostart para que el
-  servidor arranque al entrar en el escritorio.
+  el módulo `uinput` se cargue al arrancar, y una **sola** entrada de autostart
+  (`/etc/xdg/autostart/mando.desktop`) para que el servidor arranque al entrar en el
+  escritorio. No instala además una unidad `systemd --user`: serían dos mecanismos
+  para lo mismo y el servidor podría arrancar dos veces.
 - **Qué te pide:** tu contraseña **una sola vez**, con `pkexec` o `sudo`, y solo
   para los pasos que la necesitan. No se ejecuta como root: si lo lanzas con
   `sudo`, se para y te pide que lo ejecutes con tu usuario normal.
@@ -102,8 +103,9 @@ Un único archivo, `mando-installer.sh`, sin configuración técnica:
   identidad de Xbox 360, escribe un botón y un eje, lo destruye y falla si el
   dispositivo sobrevive o si el kernel rechaza un evento. Si esa prueba falla, la
   instalación falla con el diagnóstico delante y **no** deja el autostart
-  registrado. Las cinco comprobaciones del entorno (módulo `uinput`, `/dev/uinput`,
-  permisos, Avahi y puerto libre) las imprime `mando doctor` cuando lo ejecutes tú.
+  registrado. Las siete comprobaciones del entorno (módulo `uinput`, `/dev/uinput`,
+  permisos, Avahi, puerto libre, cortafuegos y autostart) las imprime
+  `mando doctor` cuando lo ejecutes tú.
 - **Qué conserva:** tu configuración de `~/.config/mando` no se toca nunca.
   Reejecutarlo es la forma de actualizar.
 - **Requisitos:** Linux x86_64, `udevadm`, `curl` o `wget`, `sha256sum`, y `pkexec`

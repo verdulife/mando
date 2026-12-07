@@ -291,18 +291,6 @@ fn assert_installed_tree(prefix: &Path, source: &Path) {
             .expect("the shipped module file is readable")
     );
 
-    let unit = fs::read_to_string(prefix.join("etc/systemd/user/mando.service"))
-        .expect("the user unit is installed");
-    assert!(
-        unit.contains(&format!(
-            "ExecStart=\"{}/bin/mando\" serve",
-            prefix.display()
-        )),
-        "{unit}"
-    );
-    assert!(unit.contains("WantedBy=default.target"), "{unit}");
-    assert!(unit.contains("Restart=on-failure"), "{unit}");
-
     let autostart = fs::read_to_string(prefix.join("etc/xdg/autostart/mando.desktop"))
         .expect("the autostart entry is installed");
     assert!(
@@ -312,6 +300,15 @@ fn assert_installed_tree(prefix: &Path, source: &Path) {
     assert!(
         autostart.contains("X-GNOME-Autostart-enabled=true"),
         "{autostart}"
+    );
+
+    // One mechanism starts Mando at login, and it is the XDG entry. Red
+    // environment: writing the `systemd --user` unit again — the behaviour this
+    // change removed — puts a second mechanism on the machine and fails here.
+    assert!(
+        !prefix.join("etc/systemd/user/mando.service").exists(),
+        "a second autostart mechanism must not be installed: {}",
+        prefix.join("etc/systemd/user/mando.service").display()
     );
 }
 
@@ -357,16 +354,16 @@ fn the_dry_run_prints_every_step_and_executes_nothing() {
     ] {
         assert!(report.contains(expected), "missing «{expected}»:\n{report}");
     }
-    for path in [
-        scratch.join("config/systemd/user/mando.service"),
-        scratch.join("config/autostart/mando.desktop"),
-    ] {
-        assert!(
-            report.contains(&path.display().to_string()),
-            "missing «{}»:\n{report}",
-            path.display()
-        );
-    }
+    let entry = scratch.join("config/autostart/mando.desktop");
+    assert!(
+        report.contains(&entry.display().to_string()),
+        "missing «{}»:\n{report}",
+        entry.display()
+    );
+    assert!(
+        !report.contains("systemd/user"),
+        "the plan must not install a second autostart mechanism:\n{report}"
+    );
 
     assert!(
         !scratch.executable_log().exists(),
@@ -463,6 +460,35 @@ fn a_prefix_install_writes_the_expected_tree_and_runs_the_gate() {
         snapshot(&scratch.join("home")).len(),
         0,
         "a staged install must not touch the real home"
+    );
+}
+
+#[test]
+fn exactly_one_autostart_mechanism_is_installed() {
+    // Red environment: restoring the `systemd --user` unit beside the XDG entry
+    // (the behaviour this task removes) puts two mechanisms on the machine, and
+    // at login both start Mando; a summary that still mentions the unit lies
+    // about what was installed even when only one file exists.
+    let scratch = Scratch::new("one-autostart");
+    scratch.prepare();
+    let (binary, sums) = fake_binary(&scratch, "#!/bin/sh\nexit 0\n");
+    let prefix = scratch.join("prefix");
+    let args = staged_args(&prefix, &binary, &sums);
+
+    let output = run_installer(&scratch, &as_args(&args));
+    let report = stdout(&output);
+    assert!(output.status.success(), "{report}\n{}", stderr(&output));
+
+    let entry = prefix.join("etc/xdg/autostart/mando.desktop");
+    assert!(entry.is_file(), "the XDG entry must be installed: {report}");
+    assert!(
+        !prefix.join("etc/systemd/user/mando.service").exists(),
+        "the systemd --user unit must be gone: {} still exists",
+        prefix.join("etc/systemd/user/mando.service").display()
+    );
+    assert!(
+        !report.contains("systemd/user") && !report.contains("mando.service"),
+        "the summary must not describe a unit it does not install:\n{report}"
     );
 }
 

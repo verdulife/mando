@@ -18,8 +18,8 @@ con comprobaciones. Se descartan `.rpm` y `.tar.zst`.
    así que `.deb` y `.rpm` dejan de aportar nada.
 2. **Dos artefactos publicados por release:**
    - `mando-installer.sh` — detecta distro y arquitectura, verifica el SHA-256,
-     instala el binario, la regla udev, el módulo en `modules-load.d` y la unidad
-     `systemd --user`, recarga udev y termina ejecutando `mando doctor`.
+     instala el binario, la regla udev, el módulo en `modules-load.d` y la
+     entrada XDG de autostart, recarga udev y termina ejecutando `mando doctor`.
    - `mando.AppImage` — comodidad sin instalar. No puede instalar la regla udev
      por sí solo, así que en el primer arranque reutiliza la misma ruta
      `mando doctor --fix-udev` que el instalador.
@@ -73,21 +73,20 @@ con comprobaciones. Se descartan `.rpm` y `.tar.zst`.
   de release.
 - **Rutas de instalación.** El instalador escribe el binario en
   `/usr/local/bin/mando`, la regla en `/etc/udev/rules.d/60-mando-uinput.rules`,
-  el módulo en `/etc/modules-load.d/mando-uinput.conf`, la unidad de usuario en
-  `~/.config/systemd/user/mando.service` y la entrada XDG en
+  el módulo en `/etc/modules-load.d/mando-uinput.conf` y la entrada XDG en
   `~/.config/autostart/mando.desktop`. `--prefix DIR` es una instalación
-  escalonada: las cinco rutas se escriben bajo `DIR` (`DIR/bin`, `DIR/etc/…`) y
-  no se ejecutan `modprobe`, `udevadm` ni `systemctl`. Sirve para empaquetar y
-  para probar el instalador sin root.
+  escalonada: las cuatro rutas se escriben bajo `DIR` (`DIR/bin`, `DIR/etc/…`) y
+  no se ejecutan `modprobe` ni `udevadm`. Sirve para empaquetar y para probar el
+  instalador sin root.
 - **Una sola elevación.** Los pasos de root (binario, regla, módulo, `modprobe`
   y las dos llamadas a `udevadm`) se acumulan y se ejecutan en un único
-  `pkexec sh -c` o `sudo sh -c`. La unidad, el autostart y la prueba funcional
+  `pkexec sh -c` o `sudo sh -c`. La entrada de autostart y la prueba funcional
   corren como el usuario; en una instalación escalonada no se pide nada.
-- **Nunca se ejecuta como root.** Con uid 0 la unidad y el autostart irían al
-  home de root y la prueba funcional comprobaría el usuario equivocado, así que
-  el instalador se para antes de escribir nada con un mensaje en español que
-  pide ejecutarlo con el usuario normal y dejar que pida la contraseña solo para
-  los pasos que la necesitan.
+- **Nunca se ejecuta como root.** Con uid 0 la entrada de autostart iría al home
+  de root y la prueba funcional comprobaría el usuario equivocado, así que el
+  instalador se para antes de escribir nada con un mensaje en español que pide
+  ejecutarlo con el usuario normal y dejar que pida la contraseña solo para los
+  pasos que la necesitan.
 - **Puerta funcional.** `mando doctor --probe-pad` crea un mando por la fábrica
   real, espera su identidad en `/sys/class/input`, escribe el botón A y el eje X,
   lo destruye y falla si el dispositivo sobrevive o si el kernel rechaza un
@@ -98,10 +97,17 @@ con comprobaciones. Se descartan `.rpm` y `.tar.zst`.
   de que la prueba funcional pase: un gate fallido no deja una máquina armada
   para arrancar un servidor sin mandos. El resumen de una instalación escalonada
   no dice que el servidor arranque solo, porque no registra autostart.
-- **Arranque al entrar.** La unidad de usuario se instala para quien quiera
-  gestionar Mando con `systemctl --user enable --now mando.service`; el
-  instalador no la habilita para no arrancar dos servidores. El arranque
-  automático lo da la entrada XDG de autostart, que no pide root.
+- **Arranque al entrar, con un solo mecanismo (T29).** El instalador escribe la
+  entrada XDG **y ninguna unidad de `systemd --user`**. Antes escribía las dos y
+  no activaba la unidad: una máquina que parecía armada dos veces estaba armada
+  una, y quien ejecutara `systemctl --user enable --now mando.service` —lo que
+  el propio resumen sugería— arrancaba dos servidores al entrar. La entrada XDG
+  gana porque la honra cualquier escritorio y existe en cualquier distro (S7),
+  porque no tiene paso de `enable` con el que quedarse a medias, y porque hereda
+  el entorno de la sesión, que es justo lo que necesita el icono de la bandeja.
+  Lo que se pierde es `Restart=on-failure`; lo que se gana es que no puede
+  arrancar dos veces. `mando doctor` informa del estado real —instalada, sin
+  instalar o instalada dos veces— y no borra nada.
 - **AppImage.** `scripts/build-appimage.sh` monta el AppDir (binario en
   `usr/bin/mando`, `AppRun`, `.desktop`, icono renderizado de `assets/icon.svg`)
   y llama a `appimagetool`. El `AppRun` comprueba `/dev/uinput` antes de

@@ -71,6 +71,7 @@ compartidas, que es lo que hace válida esta afirmación.
 | T26 | Guardar un layout abierto del catálogo reescribe su entrada en vez de crear otra con un nombre derivado: la identidad viaja en la ruta (`PUT /api/layouts/{id}`), el nombre es dato y renombrar no mueve la identidad | S1 | inline | ✔ L56 |
 | T27 | El cortafuegos deja de ser la razón silenciosa por la que un móvil no conecta: el instalador abre el puerto que sirve Mando cuando hay uno activo (ufw o firewalld, de forma idempotente), `mando doctor` lo comprueba y `--fix-firewall` lo abre, y el modal de ajustes enseña el puerto y el estado —solo lectura, sin escalar privilegios— con el comando para copiar | S1 | inline | ✔ L57 |
 | T28 | El camino de release deja de ser un archivo que nadie ha ejecutado: se audita contra los ficheros reales (nombres de los cuatro activos en los cuatro pasos, destino musl estático, versión de la etiqueta frente a la del binario, alcance de la attestation), se arregla el horneado de la versión que publicaba un instalador que se negaba a instalar, se añade `workflow_dispatch` que construye sin publicar, y se prueba en local todo lo que no necesita musl: AppImage real desde un binario debug, reenvío de `serve`/`doctor` en su `AppRun`, instalador horneado, instalación escalonada sin red y rechazo de una suma incorrecta | S1, S3, S6, S7 | inline | ✔ L58 |
+| T29 | Presencia en el escritorio: icono de bandeja (`ksni` sobre `zbus`, sin GTK ni Qt) con `Abrir el panel`, `Estado` y `Salir`, cuya ausencia solo deja una línea de registro; un único mecanismo de arranque —la entrada XDG, sin unidad de `systemd --user`— con `mando doctor` informando de instalar una, ninguna o dos; y una segunda instancia que reconoce a Mando por `/health` y su versión de protocolo, dice en una frase dónde está el servidor que ya corre y sale con 0 | S1 | inline | ✔ L59 |
 
 ## Log
 
@@ -4451,3 +4452,151 @@ ejecutar el camino sin etiquetar.
   AppImage publicado será estático; el que se ha probado aquí lleva el binario
   debug y por eso se pasó `--allow-dynamic`, que el workflow no usa (un test lo
   exige).
+
+**L59 (T29: bandeja, un solo arranque automático y una segunda instancia que se
+explica, 2026-12-07):** Mando ya tiene presencia en el escritorio, pero la
+presencia no puede costar el servidor. Tres piezas pequeñas, y las tres con la
+misma regla: si el escritorio no las puede sostener, se escribe una línea de
+registro y `serve` sigue sirviendo.
+
+- **El icono.** `ksni 0.3.8` con sus rasgos por defecto (Tokio) y `zbus`, que ya
+  estaba en el árbol por el descubrimiento: la bandeja es un `StatusNotifierItem`
+  por D-Bus, sin GTK, sin Qt y sin biblioteca C que enlace, que es lo que permite
+  que el binario musl siga siendo estático. Sus dependencias normales son
+  `zbus`, `serde`, `futures-util`, `arc-swap`, `crossbeam-queue` y `pastey`; `gtk4`,
+  `image`, `chrono`, `ashpd` y `smol` son `dev-dependencies` de `ksni` y no entran
+  en nuestro binario. El menú tiene tres entradas: `Abrir el panel`
+  (`xdg-open http://localhost:<puerto>/admin`, y si no hay abridor, una línea
+  `DEBUG` y nada más), `Estado` («ningún mando conectado», «1 mando conectado»,
+  «N mandos conectados», leído de `activeControllers` en `/api/status`, que es el
+  mismo documento que lee el panel, refrescado cada 2 s y solo actualizado cuando
+  el número cambia) y `Salir`.
+- **Cómo se detecta que no hay bandeja, y las dos formas que tiene.** Con bus de
+  sesión pero sin `org.kde.StatusNotifierWatcher` (un WM pelado, un GNOME sin la
+  extensión) el item se crea con `assume_sni_available(true)` y la ausencia llega
+  por el callback `watcher_offline` del propio `ksni`: una línea `INFO` y el item
+  se queda esperando a que el vigilante aparezca, que es exactamente lo que pasa
+  cuando el shell arranca un segundo después que la sesión. Sin bus de sesión
+  (ejecución sin escritorio, `ssh`) `spawn()` devuelve error: una línea `WARN` con
+  el error de D-Bus y el servidor sigue. Ninguna de las dos es un fallo.
+- **`Salir` y el defecto que encontró el test.** El primer diseño pasaba un
+  `oneshot::Sender` a la bandeja para que `Salir` parase el servidor. El test de
+  «sesión sin bandeja» falló con `Connection refused` en las 200 peticiones a
+  `/health`: al no poder arrancar la bandeja, el `Sender` se destruía, el
+  `Receiver` se resolvía con `Err`, el `select!` del apagado ordenado se daba por
+  terminado y el servidor moría a los 10 ms de arrancar. La solución es un
+  `tokio::sync::Notify` del que `main` guarda su propio `Arc`: una notificación
+  sin receptor no resuelve nada, y `notify_one` deja el permiso para el
+  `notified()` que llega después. `serve_until` espera `SIGTERM`, `SIGINT` o esa
+  notificación —un solo apagado ordenado, el que retira `mando.local` de Avahi— y
+  `Salir` sale con 0.
+- **Un solo arranque automático, y gana la entrada XDG.** El instalador escribía
+  la unidad `systemd --user` **y** la entrada XDG. No activaba la unidad, así que
+  la máquina que parecía armada dos veces estaba armada una; pero el resumen
+  invitaba a `systemctl --user enable --now mando.service`, y quien lo hiciera
+  arrancaba dos servidores al entrar. Ahora se escribe solo
+  `~/.config/autostart/mando.desktop`: lo honra cualquier escritorio y existe en
+  cualquier distro (S7 no habla de systemd), no tiene paso de `enable` con el que
+  quedarse a medias, y hereda el entorno de la sesión, que es justo lo que
+  necesita el icono. Se pierde `Restart=on-failure`; se gana que no puede arrancar
+  dos veces. La unidad que dejó el instalador anterior **no se borra**: `doctor`
+  la reporta y dice cómo quitarla.
+- **`doctor` dice la verdad del arranque automático.** Séptima comprobación,
+  `autostart`, con cuatro estados observables: una entrada XDG (`OK`), nada
+  (`WARN`, con el instalador como arreglo), la entrada y la unidad (`WARN`,
+  «instalada dos veces» y el comando exacto que retira el arranque de más), y una
+  unidad que nada activa (`WARN`, «instalada, pero sin activar»). Sin `HOME` ni
+  `XDG_CONFIG_HOME` no adivina: `WARN` «no se pudo comprobar». No borra ficheros
+  del usuario.
+- **La segunda instancia.** Antes de imprimir nada, `serve` pregunta por el bind
+  que va a usar, a la misma dirección comodín que `serve` (loopback y LAN se
+  comportan igual). Solo un `AddrInUse` lleva a preguntar `/health` en
+  `127.0.0.1:<puerto>` con deadline de 900 ms y sin crate de cliente HTTP: una
+  petición `Connection: close`, una lectura hasta el final y `serde_json` sobre el
+  cuerpo. La respuesta tiene que decir `status: ok` **y** esta versión de
+  protocolo. Entonces imprime, y solo esto, y sale con 0:
+
+  ```
+  Mando ya está en marcha en http://localhost:7355/: no hace falta arrancarlo otra vez.
+  ```
+
+  Cualquier otra cosa —otro programa, otra versión de protocolo, un `404`, ninguna
+  respuesta— deja el error de siempre, que ahí sí es correcto:
+  `Error: no se pudo servir en 0.0.0.0:7355: Address already in use (os error 98)`,
+  salida 1.
+- **Tests nuevos y qué los pone rojos.** Veintitrés.
+  `crates/mando-app/tests/second_instance.rs` (3, contra el binario real en una
+  sesión de mentira: `HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME` y
+  `XDG_RUNTIME_DIR` en un directorio temporal y sin bus):
+  `a_second_instance_says_where_the_first_one_is_and_exits_zero` (rojo observado:
+  «a second instance must exit 0: … Error: no se pudo servir en 0.0.0.0:41603:
+  Address already in use»),
+  `a_port_taken_by_another_program_keeps_the_error_it_always_printed` (verde
+  desde el principio: es el comportamiento preservado) y
+  `the_server_serves_on_a_session_that_has_no_tray` (rojo observado: «the server
+  must serve without a tray», porque el `Sender` destruido apagaba el servidor; es
+  también el caso «puerto libre → arranca»).
+  En `crates/mando-app/tests/installer.rs`,
+  `exactly_one_autostart_mechanism_is_installed` (rojo: «the systemd --user unit
+  must be gone: …/etc/systemd/user/mando.service still exists») y el árbol
+  instalado, que ahora exige la entrada y la ausencia de la unidad (rojo en
+  `a_prefix_install_writes_the_expected_tree_and_runs_the_gate` y en el plan de
+  `--dry-run`). En `doctor.rs`, cinco sobre el estado del arranque automático
+  (una entrada, nada, dos mecanismos, unidad sin activar, home ilegible): los
+  cinco rojos con un `autostart_check` que devolvía un `Ok` de relleno. En
+  `instance.rs`, cinco de clasificación (libre, Mando de este protocolo, otro
+  protocolo, otro programa, puerto mudo) y la frase; en `local.rs`, cuatro del
+  cliente sin crate (cuerpo de `/health`, `activeControllers`, respuesta que no es
+  200, puerto sin nadie) —estos dos módulos son nuevos, así que su rojo es el
+  fallo que el test del binario ya enseña, y cada uno lleva escrito qué entorno lo
+  pone rojo—; y en `tray.rs`, cuatro (la línea de `Estado` en sus tres formas, que
+  dos clics en `Salir` no rompan nada, el búfer ARGB del icono de reserva y las
+  tres entradas del menú).
+- **El binario estático, ahora sí construido.** L58 dejó escrito que en este
+  equipo «no hay rustup ni toolchain musl». Lo hay: `~/.cargo/bin/rustup` con
+  `stable` y el destino `x86_64-unknown-linux-musl` instalado. Con la dependencia
+  nueva,
+  `PATH="$HOME/.cargo/bin:$PATH" cargo build --release --target x86_64-unknown-linux-musl -p mando-app`
+  termina en 19,8 s y produce
+  `target/x86_64-unknown-linux-musl/release/mando`: **11 593 384 bytes**,
+  `file` dice `ELF 64-bit LSB pie executable, x86-64, … static-pie linked`, `ldd`
+  dice `statically linked`, y `--version` contesta `mando 0.1.0`. Ese mismo
+  binario ejecuta `doctor --probe-pad` de verdad (`[OK  ] mando de prueba creado:
+  Microsoft X-Box 360 pad (045e:028e:0114 bus 03) en /sys/devices/virtual/input/input107`,
+  botón A y eje X aceptados, mando destruido) y `serve --port 7492`: `/health`
+  contesta `{"status":"ok","version":"0.1.0","port":7492,"protocol":1}`, la
+  segunda instancia imprime la frase y sale con 0, y sin bus de sesión la bandeja
+  deja `sin bandeja del escritorio: el servidor sigue sirviendo sin icono
+  error=D-Bus connection error: I/O error: No such file or directory`. Los dos
+  procesos se mataron por PID exacto.
+- **El icono, observado en una sesión de verdad.** Con el bus de sesión de este
+  escritorio, el binario musl registra el item:
+  `gdbus call --session --dest org.kde.StatusNotifierWatcher …RegisteredStatusNotifierItems`
+  devuelve `org.kde.StatusNotifierItem-54183-1/StatusNotifierItem` junto a los dos
+  del escritorio, y el registro dice `bandeja del escritorio disponible`. El
+  proceso se paró con `SIGTERM` por PID exacto.
+- **Verificación.** `cargo run -p xtask -- ci` en verde con **379 tests en 27
+  suites** (4 de ellas sin tests: `xtask` y los doc-tests), 0 fallos. Reparto
+  observado: 53 unitarios de `mando-app` (los 34 anteriores más local, instancia,
+  bandeja y los cinco del arranque automático), 7 de AppImage, 17 del instalador,
+  1 de `probe_pad`, 9 de release, 3 de la segunda instancia, 24 de `mando-core`,
+  24 unitarios de `mando-input`, 9 de `uinput`, 106 unitarios de `mando-server`,
+  12 de panel, 36 de estáticos, 8 de descubrimiento, 3 de la ruta del cortafuegos,
+  3 de `health`, 15 de layouts, 3 de logo, 2 de mandos, 3 de rumble, 9 de ajustes
+  globales, 6 de estado, 1 de avisos y 25 de WebSocket. L58 anotó 354 con 5 de
+  AppImage: los 23 nuevos son los de arriba y los 2 de AppImage que hoy cuentan
+  siete no son de este cambio. `fmt --all --check` y
+  `clippy --workspace --all-targets -- -D warnings` limpios, sin `#[allow]` nuevo
+  y sin `unsafe`. La hoja `web/styles.css` no se mueve: las palabras nuevas de los
+  documentos (`fixed`, `static`) ya generaban sus utilidades en la hoja
+  comprometida y `git diff --stat web/` queda vacío.
+- **Lo que no se ha podido verificar aquí.** (1) Un escritorio real dibujando el
+  icono y un clic de verdad en `Abrir el panel`/`Salir`: se ha comprobado el
+  registro en `StatusNotifierWatcher`, no el píxel. (2) La ausencia de vigilante
+  con bus de sesión (WM pelado, GNOME sin extensión) está implementada y su
+  camino es el callback de `ksni`, pero este equipo tiene vigilante. (3) Una
+  máquina que llegue con la unidad del instalador anterior instalada: el estado
+  «dos veces» está cubierto por test con ficheros de mentira, no con una máquina
+  real actualizada. (4) `README.md` sigue describiendo las dos unidades de
+  arranque (líneas 94-95 y 104) y no estaba entre las rutas que este trabajo podía
+  tocar: queda para el siguiente cambio.

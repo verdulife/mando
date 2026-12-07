@@ -325,15 +325,25 @@ included) reads it from disk, so editing a file needs no rebuild.
 
 ```
 mando [serve] [--port|-p <PORT>]        # default subcommand, env MANDO_PORT
-mando doctor                            # five checks, non-zero if one blocks
+mando doctor                            # seven checks, non-zero if one blocks
 mando doctor --fix-udev [--dry-run]     # install the udev rule + module file
+mando doctor --fix-firewall [--dry-run] # allow the port in the active firewall
 mando doctor --probe-pad                # real pad, created and destroyed
 ```
 
 `doctor` checks, in this order: the `uinput` kernel module, `/dev/uinput`,
 whether the current user can write it, discovery through Avahi (2 s deadline,
-`WARN` when missing) and whether the HTTP port is free (`WARN` when taken).
-Blocking failures exit non-zero with the exact fix in Spanish.
+`WARN` when missing), whether the HTTP port is free (`WARN` when taken), the
+firewall (`FAIL` when it blocks the port) and the autostart state. Blocking
+failures exit non-zero with the exact fix in Spanish.
+
+The `autostart` check reports what starts Mando at login, and it is the only
+place that sees a machine with two mechanisms: one XDG entry is `OK`, nothing is
+`WARN` with the installer as the fix, the XDG entry **and** a `systemd --user`
+unit are `WARN` with the command that removes the extra start, a unit that
+nothing switches on is `WARN` because it never runs, and an unresolvable home is
+`WARN` rather than a guess. It reads the same paths `install.sh` writes and
+deletes nothing: the file belongs to the user.
 
 `--fix-udev` decides from one state snapshot and prints the plan before acting:
 the rule and the module file are only written when their installed contents
@@ -348,6 +358,73 @@ factory, waits for its Xbox 360 identity in `/sys/class/input`, writes the A
 button and the X axis, destroys it and fails if the device survives or the kernel
 rejects an event. It compares against the devices that already existed, so a real
 Xbox pad plugged in cannot make it pass.
+
+## Desktop presence
+
+Mando lives on a desktop in three small pieces, and none of them is required for
+the server to work.
+
+**The tray icon.** While `serve` runs it registers a `StatusNotifierItem` through
+`ksni`, which speaks the KDE/freedesktop protocol over `zbus` — the same pure-Rust
+D-Bus stack discovery already uses, so no GTK, no Qt and no C library joins the
+static binary. Its menu is three entries:
+
+- `Abrir el panel` runs `xdg-open http://localhost:<port>/admin`. A session without
+  `xdg-open` (bare TTY, remote shell, minimal WM) is one `DEBUG` line: the address
+  is printed at startup and the panel's QR code is the other way in.
+- `Estado` states how many pads are connected, or that there are none. It comes
+  from `/api/status` (`activeControllers`), the document the admin panel reads, so
+  the tray cannot disagree with the panel. It is refreshed every two seconds and
+  the item is only updated when the number changes.
+- `Salir` notifies a `tokio::sync::Notify` that `serve_until` awaits beside
+  `SIGTERM`/`SIGINT`: one graceful shutdown, whichever arrives first, which is what
+  withdraws `mando.local` from Avahi.
+
+Absence is detected twice, because it has two shapes. A session with no bus makes
+`spawn()` fail (headless run, `ssh` without a session): one `WARN`, and the server
+starts anyway. A bus without `org.kde.StatusNotifierWatcher` (bare WM, GNOME
+without the AppIndicator extension) is reported through the tray's own
+`watcher_offline` callback: one `INFO`, and the item waits for the watcher to
+appear instead of dying. `crates/mando-app/tests/second_instance.rs` starts a real
+server on a session with no bus and requires `/health` to answer, so a tray that
+stops the server is a test failure, not a missing icon.
+
+The quit path is a notification rather than a channel on purpose: dropping a
+channel's sender resolves its receiver, so a tray that could not start would stop
+the server it failed to decorate. `Notify` keeps the wait alive with no permit.
+
+**One autostart mechanism.** `install.sh` writes the XDG entry
+`~/.config/autostart/mando.desktop` and nothing else. It used to write a
+`systemd --user` unit beside it, which the installer did not enable — so the
+machine that looked double-armed was in fact single-armed, and any user who did
+enable the unit got two servers at login. The XDG entry is canonical because:
+
+- every desktop honours it and every distro has it, while a `systemd --user`
+  session is not universal (S7: the script installs on Ubuntu, Debian, Arch);
+- it needs no `enable` step, so there is no half-installed state;
+- it inherits the login session's environment, which is exactly what the tray icon
+  needs, and a user unit's environment is a second thing to get right.
+
+What was given up is `Restart=on-failure`. `doctor`'s `autostart` check reports a
+leftover unit from an older installer rather than deleting it, and the second
+instance's sentence means a double start is harmless even then: the second one
+cannot bind the port and leaves instead of crashing.
+
+**A second instance that explains itself.** Before binding, `serve` asks the
+wildcard bind it is about to use. `AddrInUse` means somebody else holds the port,
+and only then is `/health` requested on `127.0.0.1:<port>` with a 900 ms deadline
+(no HTTP client crate: one `Connection: close`, one read, `serde_json` on the
+body). The answer must say `status: ok` **and** the protocol revision this build
+speaks, in which case Mando prints
+
+```
+Mando ya está en marcha en http://localhost:7355/: no hace falta arrancarlo otra vez.
+```
+
+and exits `0` — nothing failed, the thing the user asked for is running. A foreign
+program, a different protocol revision, a non-200 answer or no answer at all keeps
+the `no se pudo servir en 0.0.0.0:<port>: Address already in use` error, because
+there the port really is somebody else's.
 
 ## Packaging
 
@@ -386,26 +463,24 @@ publishing the rest of it.
 `install.sh` (published as `mando-installer.sh` with its version baked in) does,
 in order:
 
-1. Refuses to run as root — the user unit and the autostart entry would land in
-   root's home. It then checks Linux x86_64, resolves the version, and requires
-   `udevadm` plus one of `pkexec`/`sudo` (except in staged mode).
+1. Refuses to run as root — the autostart entry would land in root's home. It
+   then checks Linux x86_64, resolves the version, and requires `udevadm` plus one
+   of `pkexec`/`sudo` (except in staged mode).
 2. Downloads `mando-x86_64` and `SHA256SUMS` with bounded timeouts, or takes
    `--binary` plus `--sums`, and verifies the SHA-256 before installing anything.
 3. Installs the binary, the udev rule and the module file, all through **one**
    elevation request.
 4. Runs `modprobe uinput`, `udevadm control --reload-rules` and
    `udevadm trigger --name-match=uinput`.
-5. Writes a `systemd --user` unit (it is not enabled: that would start two
-   servers) and reloads the user daemon.
-6. Runs `mando doctor --probe-pad`. A failure aborts the installation with the
+5. Runs `mando doctor --probe-pad`. A failure aborts the installation with the
    binary's own Spanish diagnosis.
-7. Only if the probe passed, writes the XDG autostart entry, so a failed gate
-   never leaves a machine armed to start a pad-less server.
+6. Only if the probe passed, writes the XDG autostart entry, so a failed gate
+   never leaves a machine armed to start a pad-less server. No systemd unit is
+   written: see *Desktop presence* above for why the entry is the only mechanism.
 
 Paths: `/usr/local/bin/mando`, `/etc/udev/rules.d/60-mando-uinput.rules`,
-`/etc/modules-load.d/mando-uinput.conf`,
-`~/.config/systemd/user/mando.service`, `~/.config/autostart/mando.desktop`.
-`--prefix DIR` writes the same five under `DIR` and runs none of `modprobe`,
+`/etc/modules-load.d/mando-uinput.conf`, `~/.config/autostart/mando.desktop`.
+`--prefix DIR` writes the same four under `DIR` and runs none of `modprobe`,
 `udevadm` or `systemctl`; `--dry-run` prints the plan. Re-running is safe:
 `~/.config/mando` is never touched.
 

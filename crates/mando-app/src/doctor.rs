@@ -6,7 +6,7 @@
 use anyhow::{Result, bail};
 use mando_server::firewall::PortAccess;
 use std::net::TcpListener;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// How long `doctor` waits for the discovery daemon before calling it missing.
@@ -181,6 +181,7 @@ fn collect(port: u16) -> Vec<Check> {
         check_mdns(),
         check_port(port),
         check_firewall(port),
+        check_autostart(),
     ]
 }
 
@@ -324,6 +325,105 @@ fn firewall_check(port: u16, access: PortAccess) -> Check {
                 "no se pudo comprobar si {} permite el puerto {port}/tcp ({reason}); si el móvil \
                  no conecta, ejecuta «mando doctor --fix-firewall»",
                 firewall.name()
+            ),
+        },
+    }
+}
+
+fn check_autostart() -> Check {
+    autostart_check(autostart_state().as_ref())
+}
+
+/// The two mechanisms that can start Mando at login, and whether they are on
+/// this machine.
+#[derive(Debug)]
+struct Autostart {
+    /// The XDG autostart entry `install.sh` writes.
+    entry: PathBuf,
+    /// The `systemd --user` unit older installers wrote beside it.
+    unit: PathBuf,
+    entry_installed: bool,
+    unit_installed: bool,
+    /// Whether that unit is switched on: its `default.target.wants` link exists.
+    unit_switched_on: bool,
+}
+
+fn autostart_state() -> Option<Autostart> {
+    let config_home = mando_server::config::directory()?
+        .parent()
+        .map(Path::to_path_buf)?;
+    Some(autostart_at(&config_home))
+}
+
+fn autostart_at(config_home: &Path) -> Autostart {
+    let entry = config_home.join("autostart/mando.desktop");
+    let unit = config_home.join("systemd/user/mando.service");
+    let unit_switch = config_home.join("systemd/user/default.target.wants/mando.service");
+    Autostart {
+        entry_installed: entry.is_file(),
+        unit_installed: unit.is_file(),
+        unit_switched_on: unit_switch.is_file(),
+        entry,
+        unit,
+    }
+}
+
+fn autostart_check(state: Option<&Autostart>) -> Check {
+    let Some(state) = state else {
+        return Check {
+            name: "autostart",
+            outcome: Outcome::Warn,
+            detail:
+                "no se pudo comprobar: ni «XDG_CONFIG_HOME» ni «HOME» están definidos, así que \
+                     no se sabe dónde buscar la entrada de autostart"
+                    .into(),
+        };
+    };
+
+    let entry = state.entry.display();
+    let unit = state.unit.display();
+    // The installer writes one mechanism, the XDG entry. A unit left behind by an
+    // older installer, or a second entry, is reported instead of fixed: the file
+    // is the user's, and deleting somebody else's autostart is not `doctor`'s job.
+    match (state.entry_installed, state.unit_installed) {
+        (true, false) => Check {
+            name: "autostart",
+            outcome: Outcome::Ok,
+            detail: format!(
+                "instalada una sola vez: la entrada XDG de {entry} arranca el servidor al entrar en el escritorio"
+            ),
+        },
+        (false, false) => Check {
+            name: "autostart",
+            outcome: Outcome::Warn,
+            detail: "no instalada: el servidor no arranca solo al entrar en el escritorio; vuelve \
+                     a ejecutar el instalador (o arranca «mando serve» a mano)"
+                .into(),
+        },
+        (true, true) => Check {
+            name: "autostart",
+            outcome: Outcome::Warn,
+            detail: format!(
+                "instalada dos veces: la entrada XDG de {entry} y la unidad systemd --user de \
+                 {unit}, así que dos mecanismos piden arrancar Mando; sobra la unidad, y se \
+                 retira con «systemctl --user disable --now mando.service» y borrando {unit}"
+            ),
+        },
+        (false, true) if state.unit_switched_on => Check {
+            name: "autostart",
+            outcome: Outcome::Ok,
+            detail: format!(
+                "instalada una sola vez, con la unidad systemd --user de {unit}; el instalador \
+                 escribe la entrada XDG de autostart, no esta unidad"
+            ),
+        },
+        (false, true) => Check {
+            name: "autostart",
+            outcome: Outcome::Warn,
+            detail: format!(
+                "instalada, pero sin activar: la unidad {unit} existe y nada la habilita, así \
+                 que el servidor no arranca solo; borra esa unidad y vuelve a ejecutar el \
+                 instalador"
             ),
         },
     }
@@ -595,5 +695,120 @@ mod tests {
         );
         assert!(check.detail.contains("IP"), "{}", check.detail);
         assert!(check.detail.contains("QR"), "{}", check.detail);
+    }
+
+    /// A file the test writes under its own scratch directory.
+    fn install(path: &Path, content: &str) {
+        std::fs::create_dir_all(path.parent().expect("a parent directory"))
+            .expect("create the scratch directory");
+        std::fs::write(path, content).expect("write the scratch file");
+    }
+
+    #[test]
+    fn the_autostart_check_reports_the_single_xdg_entry() {
+        // Red if a machine that does start Mando at login is reported as not
+        // installed — the user reinstalls a working install and, if the second
+        // mechanism came back, arms a second start — or if the answer stops
+        // naming the file the desktop will run.
+        let scratch = Scratch::new("autostart-one");
+        let config = scratch.path.join("config");
+        install(
+            &config.join("autostart/mando.desktop"),
+            "[Desktop Entry]\nExec=/usr/local/bin/mando serve\n",
+        );
+
+        let check = autostart_check(Some(&autostart_at(&config)));
+        assert_eq!(check.name, "autostart");
+        assert_eq!(check.outcome, Outcome::Ok, "{}", check.detail);
+        assert!(
+            check.detail.contains("autostart/mando.desktop"),
+            "the check must name the entry that starts the server: {}",
+            check.detail
+        );
+    }
+
+    #[test]
+    fn the_autostart_check_reports_a_machine_where_nothing_starts_mando() {
+        // Red if an empty machine is reported as installed: the user believes
+        // the server comes up at login and never starts it by hand.
+        let scratch = Scratch::new("autostart-none");
+        let config = scratch.path.join("config");
+        std::fs::create_dir_all(&config).expect("create the scratch directory");
+
+        let check = autostart_check(Some(&autostart_at(&config)));
+        assert_eq!(check.name, "autostart");
+        assert_eq!(check.outcome, Outcome::Warn, "{}", check.detail);
+        assert!(check.detail.contains("no instalada"), "{}", check.detail);
+        assert!(
+            check.detail.contains("instalador"),
+            "the check must say how to fix it: {}",
+            check.detail
+        );
+    }
+
+    #[test]
+    fn the_autostart_check_reports_the_two_mechanisms() {
+        // Red if the leftover unit of the previous installer is counted as the
+        // same mechanism: that machine starts Mando at login twice, and this
+        // report is the only place that says so. Red too if nothing tells the
+        // user which of the two to remove.
+        let scratch = Scratch::new("autostart-two");
+        let config = scratch.path.join("config");
+        install(
+            &config.join("autostart/mando.desktop"),
+            "[Desktop Entry]\nExec=/usr/local/bin/mando serve\n",
+        );
+        install(
+            &config.join("systemd/user/mando.service"),
+            "[Service]\nExecStart=/usr/local/bin/mando serve\n",
+        );
+
+        let check = autostart_check(Some(&autostart_at(&config)));
+        assert_eq!(check.name, "autostart");
+        assert_eq!(check.outcome, Outcome::Warn, "{}", check.detail);
+        assert!(check.detail.contains("dos veces"), "{}", check.detail);
+        assert!(
+            check
+                .detail
+                .contains("systemctl --user disable --now mando.service"),
+            "the check must name the command that removes the extra start: {}",
+            check.detail
+        );
+    }
+
+    #[test]
+    fn the_autostart_check_reports_a_unit_that_nothing_activates() {
+        // Red if a unit without its `default.target.wants` link is reported as a
+        // working autostart: nothing starts it, and the user is told the server
+        // comes up at login when it does not.
+        let scratch = Scratch::new("autostart-dormant");
+        let config = scratch.path.join("config");
+        install(
+            &config.join("systemd/user/mando.service"),
+            "[Service]\nExecStart=/usr/local/bin/mando serve\n",
+        );
+
+        let check = autostart_check(Some(&autostart_at(&config)));
+        assert_eq!(check.name, "autostart");
+        assert_eq!(check.outcome, Outcome::Warn, "{}", check.detail);
+        assert!(
+            check.detail.contains("sin activar"),
+            "the detail must say the unit never runs: {}",
+            check.detail
+        );
+    }
+
+    #[test]
+    fn the_autostart_check_reports_a_home_it_cannot_resolve() {
+        // Red if an unknown home is reported as installed or as not installed:
+        // both make a claim the check never verified.
+        let check = autostart_check(None);
+        assert_eq!(check.name, "autostart");
+        assert_eq!(check.outcome, Outcome::Warn, "{}", check.detail);
+        assert!(
+            check.detail.contains("no se pudo comprobar"),
+            "{}",
+            check.detail
+        );
     }
 }
