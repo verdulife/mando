@@ -5073,3 +5073,19 @@ versión instalada frente a la última publicada». Ahora es la octava comprobac
   comprobación lea un `tag_name` publicado de verdad. El temporal de esta tarea vive
   en `/tmp/mando-L67-*` (incluido el `CARGO_TARGET_DIR` musl) y se deja en su sitio,
   como pedía el encargo.
+
+### L68 — actas sin firma, y por qué se quedan así
+
+Dos actas de revisión siguen sin firmar y no se van a firmar en este clon:
+
+- **T5.2** (`review-eae32f3c666c079a`): la revisión terminó en `escalated` por
+  `downgraded_causal_findings: R3-001 / unverified_location`. El defecto era real y se
+  corrigió en T5.3; lo que faltó fue la localización verificable que la revisión pedía.
+- **T7**: `review start` falló tres veces con `provider-unavailable`,
+  `lineage_created: false`, sin mutación y **sin diagnósticos**. No hay nada que firmar.
+
+El usuario decidió no reportar el defecto al proveedor, y RDD quedó desactivado para
+este clon (`clone-local: off`, global sigue activo). Se deja constancia en lugar de
+inventar una firma: una revisión sin acta es una revisión que no ocurrió, y fingirla
+sería peor que admitirlo.
+
