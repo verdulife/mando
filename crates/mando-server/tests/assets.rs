@@ -283,8 +283,14 @@ async fn admin_header_carries_the_version_and_the_source_pill() {
         "the visible label may be short, so the link names what it opens"
     );
     assert!(
-        tag.contains("rounded-full"),
-        "the source link is a pill, like the status chip"
+        !tag.contains("rounded-full") && !tag.contains("border-panel-border"),
+        "the source link is bare text: the header stopped wearing pills"
+    );
+    // And nothing may put a pill back at runtime: `setServerState` rewrites the
+    // chip's classes on every change, so the markup alone proves nothing.
+    assert!(
+        !body.contains("px-3 py-1.5 bg-panel border border-panel-border rounded-full"),
+        "no script may restore the pill on the status chip"
     );
 
     // The pill is now the last thing in the header, so its extent is its own
