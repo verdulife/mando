@@ -346,6 +346,37 @@ frontend fetches a layout by name and parses the body while it renders:
   (the whole patch is refused with `400`, so sound and vibration are not applied
   behind a layout change that never happened) and a saved layout.
 
+## Panel smoke test
+
+`crates/mando-app/tests/panel_browser.rs` is the only test that needs a browser.
+It starts the real `mando serve` in a scratch session, launches a headless
+Chromium with `--remote-debugging-port=0` and a temporary profile, and talks to
+it over the `DevTools` protocol with a blocking WebSocket client
+(`tungstenite`, a dev-dependency already in the lock through axum). No Node, no
+npm.
+
+It asserts what the page becomes, not what it was served: one card per connected
+pad, a `button_down` sent over `/ws` lighting the drawing within a second, the
+grid's `--cols`/`--rows` resolving to one card filling the grid and two sharing
+a row, the editor's frame measuring 16:9 within a pixel, real components inside
+that grid, the «En uso» mark staying on the device's layout while another one is
+chosen, a deletion removing exactly the selected code, and `/admin?connect=1`
+opening the dialog and consuming the parameter.
+
+Browser discovery is `MANDO_CHROMIUM`, then `chromium`,
+`chromium-browser`, `google-chrome`, `google-chrome-stable` or `chrome` on
+`PATH`, then `~/.cache/ms-playwright/chromium-*/chrome-linux64/chrome`. With no
+browser the test fails with how to provide one; `MANDO_SKIP_BROWSER_TESTS=1`
+skips it locally, and `CI` set together with that opt-out is a deliberate
+failure. Every port comes from the kernel, every process is killed by the handle
+that owns it (Chromium through its own process group), and every wait has a
+timeout, so a hung page fails instead of hanging the suite.
+
+`.github/workflows/ci.yml` runs `cargo run -p xtask -- ci` on every push and pull
+request, installs Google Chrome from its `.deb` (Ubuntu's `chromium-browser` is a
+snap wrapper, not usable in this container) and proves the binary exists
+before the suite runs. `release-rust.yml` does the same for the release gate.
+
 ## Embedded assets
 
 `web/` is compiled into the binary with `rust-embed`; a debug build (tests
@@ -628,11 +659,11 @@ The static `x86_64-unknown-linux-musl` binary is what makes a single script
 valid on Ubuntu, Debian, Arch and Fedora: no shared libraries, nothing for the
 distribution to resolve.
 
-**Not verified on CI yet.** The workflow has never been executed on GitHub's
-runners, CI has never produced the static musl build, no tag has ever been
-released and no artifact has ever been published. What was proven on a
-development machine (task log L58, L61, L62) is every part that does not need the
-musl toolchain, plus the static build itself: the AppDir and AppImage assembly
+**Not verified on CI yet.** Neither `release-rust.yml` nor the new `ci.yml` has
+been executed on GitHub's runners, CI has never produced the static musl build,
+no tag has ever been released and no artifact has ever been published. What was
+proven on a development machine (task log L58, L61, L62, L63) is every part
+that does not need the musl toolchain, plus the static build itself: the AppDir and AppImage assembly
 from a debug binary with `--allow-dynamic`, the `AppRun` forwarding both a
 subcommand and the inserted `serve`, the baked installer resolving its tag, a
 staged install from a local `--binary`/`--sums` with the real probe, the checksum

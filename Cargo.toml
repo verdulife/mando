@@ -27,6 +27,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal
 toml = "1"
 tokio-tungstenite = "0.30"
 tower = { version = "0.5", features = ["util"] }
+tungstenite = "0.30"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 zbus = { version = "5.13", default-features = false, features = ["tokio"] }

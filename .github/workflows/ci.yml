@@ -1,0 +1,69 @@
+# The gate every push and pull request runs: the same
+# `cargo run -p xtask -- ci` a developer runs — fmt, clippy with `-D warnings`
+# and every test, including the panel smoke test that drives a real Chromium.
+#
+# Ubuntu's `chromium-browser` package is a wrapper around a snap, and snaps
+# inside CI containers are a known trap. Google Chrome's `.deb` is a real
+# package, installs its own dependencies from the Ubuntu archive and runs
+# headless; the smoke test passes `--no-sandbox`, which a container needs. The
+# install step ends by proving the binary exists and prints its version, so a
+# broken install fails here instead of turning into a skipped test.
+
+name: CI
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # The panel smoke test fails rather than skips when this is missing, and CI
+  # never sets `MANDO_SKIP_BROWSER_TESTS`.
+  MANDO_CHROMIUM: /usr/bin/google-chrome-stable
+
+jobs:
+  checks:
+    name: fmt, clippy, tests and the panel smoke test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal \
+            --component rustfmt --component clippy
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Make /dev/uinput usable by the runner
+        # GitHub's runner has no logind seat, so the uaccess rule cannot grant
+        # the ACL the installer relies on. This is test-only plumbing: the
+        # functional tests create and destroy real pads and fail, loudly, when
+        # they cannot.
+        run: |
+          sudo modprobe uinput
+          sudo chmod 0666 /dev/uinput
+          printf 'KERNEL=="event*", SUBSYSTEM=="input", MODE="0666"\n' |
+            sudo tee /etc/udev/rules.d/99-mando-ci-input.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --subsystem-match=input
+          ls -l /dev/uinput
+
+      - name: Install Google Chrome for the panel smoke test
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location --retry 3 \
+            --output /tmp/google-chrome.deb \
+            https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends /tmp/google-chrome.deb
+          test -x "$MANDO_CHROMIUM"
+          "$MANDO_CHROMIUM" --version
+
+      - name: Run the checks (fmt, clippy -D warnings, every test)
+        run: cargo run -p xtask -- ci

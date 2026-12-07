@@ -106,6 +106,17 @@ cargo run -p mando-app -- doctor --probe-pad
 - `crates/mando-app/tests/release.rs` pins the two scripts above and the
   agreement between `.github/workflows/release-rust.yml` and `install.sh` on the
   artifact names.
+- `crates/mando-app/tests/panel_browser.rs` is the panel smoke test: it starts
+  the real binary, launches a headless Chromium, drives it over the DevTools
+  protocol with a small WebSocket client and asserts what `/admin` becomes (the
+  card, the press that lights the drawing, the grid shape, the editor's 16:9
+  frame, the sidebar marks, one deletion and `?connect=1`). It needs no Node.
+  Discovery is `MANDO_CHROMIUM`, then a known name on `PATH`, then the Playwright
+  cache; with no browser it fails and says how to provide one. `cargo run -p
+  xtask -- ci` therefore needs a browser; `MANDO_SKIP_BROWSER_TESTS=1` skips the
+  smoke test locally, and setting it under `CI` is an error because CI never
+  skips it. `.github/workflows/ci.yml` installs Google Chrome's `.deb` and points
+  `MANDO_CHROMIUM` at it.
 
 ### Bun (legacy, still what the release ships)
 
@@ -223,7 +234,10 @@ src/               frozen Bun server + its copy of the frontend in src/public/
 
 ## How to verify a change
 
-1. `cargo run -p xtask -- ci` must be green. It is the same gate CI runs.
+1. `cargo run -p xtask -- ci` must be green. It is the same gate CI runs. It
+   now includes the panel smoke test, which needs a Chromium: `MANDO_CHROMIUM`
+   names one, a known name on `PATH` or the Playwright cache is found
+   automatically, and `MANDO_SKIP_BROWSER_TESTS=1` skips it locally.
 2. Tests that touch the pad need `/dev/uinput`; run
    `cargo run -p mando-app -- doctor` first and fix what it reports.
 3. Behaviour that depends on Avahi or on privileges is not proven by a green

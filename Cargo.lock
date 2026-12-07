@@ -803,6 +803,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "tungstenite 0.30.0",
 ]
 
 [[package]]
