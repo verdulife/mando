@@ -24,7 +24,11 @@ pub const RULES_PATH: &str = "/etc/udev/rules.d/60-mando-uinput.rules";
 pub const MODULE_PATH: &str = "/etc/modules-load.d/mando-uinput.conf";
 
 /// The device node that must be writable for any virtual pad to exist.
-pub const DEVICE: &str = "/dev/uinput";
+///
+/// One literal for the whole program: the panel's diagnosis reads the same constant
+/// through `mando_server::diagnostics`, so a `doctor` that says the node is present
+/// and a check that says it is missing can never describe two different files.
+pub const DEVICE: &str = mando_server::diagnostics::UINPUT_DEVICE;
 
 /// How many times the device is probed after applying, at most.
 pub const PROBE_ATTEMPTS: u32 = 10;
@@ -331,11 +335,11 @@ pub fn apply_steps<E: Executor>(steps: &[Step], executor: &E) -> Result<(), FixE
 }
 
 /// Opens [`DEVICE`] for writing, which is exactly the permission Mando needs.
+///
+/// The probe lives in `mando_server::diagnostics` because the panel's diagnosis asks
+/// the same question: the permission this fix waits for is the one the check reports.
 pub fn probe_device() -> std::io::Result<()> {
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(DEVICE)
-        .map(|_file| ())
+    mando_server::diagnostics::device_writable()
 }
 
 /// How the retry ended: how many probes ran and, if none worked, why not.

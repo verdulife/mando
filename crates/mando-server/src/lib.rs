@@ -7,6 +7,7 @@ pub mod admin;
 pub mod assets;
 pub mod clock;
 pub mod config;
+pub mod diagnostics;
 pub mod discovery;
 pub mod firewall;
 pub mod layouts;
@@ -91,6 +92,12 @@ pub struct AppState {
     /// Injected so no test ever spawns `ufw`, and so a test can state a machine
     /// that has no firewall without configuring one.
     pub firewall: Option<Arc<dyn firewall::Machine>>,
+    /// Where `GET /api/diagnostics` gets its facts, or [`None`] for this machine.
+    ///
+    /// Injected for the same reason as [`Self::firewall`]: the panel's checks must be
+    /// drivable over a stated machine, and never against the `ufw` of whoever runs
+    /// the suite.
+    pub diagnostics: Option<Arc<dyn diagnostics::Source>>,
 }
 
 impl AppState {
@@ -111,6 +118,7 @@ impl AppState {
             local_interface: None,
             pad_factory: None,
             firewall: None,
+            diagnostics: None,
         }
     }
 
@@ -168,6 +176,14 @@ impl AppState {
         self.firewall = Some(machine);
         self
     }
+
+    /// Answers `/api/diagnostics` from `source` instead of running the checks on
+    /// this host.
+    #[must_use]
+    pub fn with_diagnostics_source(mut self, source: Arc<dyn diagnostics::Source>) -> Self {
+        self.diagnostics = Some(source);
+        self
+    }
 }
 
 /// Mutable state shared by every request.
@@ -202,6 +218,8 @@ pub struct SharedState {
     pub sessions: SessionManager,
     /// The machine the firewall check asks: the injected one, or the real host.
     pub firewall: Arc<dyn firewall::Machine>,
+    /// The environment checks the panel reads, and the answer it kept.
+    pub diagnostics: Arc<diagnostics::Book>,
     /// Fan-out of pad changes to the admin panels watching `/ws/admin`.
     ///
     /// Publishing is one write into a fixed-size ring, so the phone's input path
@@ -267,10 +285,11 @@ struct SettingsPatch {
 
 /// The global defaults, in the shape the settings modal reads and writes.
 ///
-/// One route answers with the whole contract — the four values, nothing else — so
-/// the modal never has to merge two reads to draw itself, and one write carries
-/// exactly the fields the user touched. `camelCase` is the spelling every other
-/// route of this server speaks, and the spelling the panel posts back.
+/// One route answers with the whole contract — the four values plus the count the
+/// two reset buttons ask about, nothing else — so the modal never has to merge two
+/// reads to draw itself, and one write carries exactly the fields the user touched.
+/// `camelCase` is the spelling every other route of this server speaks, and the
+/// spelling the panel posts back.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct GlobalSettings {
@@ -282,6 +301,12 @@ struct GlobalSettings {
     vibration_enabled: bool,
     /// Layout handed to a device with none remembered.
     default_layout: String,
+    /// How many devices the config remembers, by name and layout.
+    ///
+    /// Read-only and derived from the file, never written: it is what the dialogs
+    /// that forget them name as the loss, so the confirmation counts what the
+    /// server will really delete instead of guessing.
+    remembered_devices: usize,
 }
 
 /// Optional subset of the global defaults: what one write asks to change.
@@ -368,6 +393,14 @@ fn build_shared(app: AppState) -> Shared {
         ..config.defaults()
     };
 
+    let firewall = app.firewall.unwrap_or_else(|| Arc::new(firewall::System));
+    // The panel's checks ask the same machine `/api/firewall` asks: one answer about
+    // this computer's packet filter, whichever route it is read through.
+    let diagnostics = Arc::new(diagnostics::Book::new(
+        app.diagnostics
+            .unwrap_or_else(|| Arc::new(diagnostics::Host::new(Arc::clone(&firewall)))),
+    ));
+
     Arc::new(Mutex::new(SharedState {
         version: app.version,
         port: app.port,
@@ -379,7 +412,8 @@ fn build_shared(app: AppState) -> Shared {
         pad_backend_available,
         mdns: None,
         sessions: SessionManager::with_factory(pad_factory),
-        firewall: app.firewall.unwrap_or_else(|| Arc::new(firewall::System)),
+        firewall,
+        diagnostics,
         admin: AdminChannel::new(),
     }))
 }
@@ -412,6 +446,9 @@ fn build_router(shared: &Shared) -> Router {
         .route("/health", get(health))
         .route("/api/status", get(status))
         .route("/api/firewall", get(firewall_report))
+        .route("/api/diagnostics", get(diagnostics_report))
+        .route("/api/devices/forget", post(forget_devices))
+        .route("/api/settings/reset", post(reset_settings))
         .route("/api/clients", get(list_clients))
         .route("/api/clients/{player_id}/settings", post(update_settings))
         .route(
@@ -581,6 +618,126 @@ async fn firewall_report(State(shared): State<Shared>) -> Json<FirewallReport> {
         Ok(Ok(access)) => FirewallReport::of(&access, port),
         _ => FirewallReport::unchecked(port),
     })
+}
+
+/// The environment checks the settings dialog shows: the same ones, from the same
+/// code, as `mando doctor` prints.
+///
+/// Read-only, and it cannot be anything else: the probes only observe, and the two
+/// fixes (`--fix-udev`, `--fix-firewall`) live in the binary's command line, where
+/// only a person at a terminal reaches them. The section shows the command when a
+/// check needs one, and offers the whole report as text to paste when asking for
+/// help.
+///
+/// The checks take seconds, so no request waits for them: the first one starts a run
+/// and answers `running`, a request that arrives meanwhile joins that run, and the
+/// panel asks again until the answer is `ready`.
+async fn diagnostics_report(State(shared): State<Shared>) -> Json<diagnostics::Report> {
+    let (book, port) = {
+        let state = lock(&shared);
+        (Arc::clone(&state.diagnostics), state.port)
+    };
+    Json(book.ask(port))
+}
+
+/// What one of the two resets answers: the whole settings state the panel paints,
+/// plus how many remembered devices it destroyed.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ResetReport {
+    /// Always `true`: a failure is a `500` with `error`, never a half-applied reset.
+    success: bool,
+    /// Devices whose name and remembered layout are gone.
+    forgotten_devices: usize,
+    /// The four global values, in the same shape `/api/settings` answers.
+    #[serde(flatten)]
+    settings: GlobalSettings,
+}
+
+/// The sentence a reset answers with when the file could not be written.
+///
+/// The write is all or nothing, so this means nothing was forgotten either: the
+/// panel may show it and the server is still running on what the file holds.
+const RESET_NOT_SAVED: &str = "No se pudo guardar el cambio: no se ha olvidado nada";
+
+/// `POST /api/devices/forget`: forget every remembered device.
+///
+/// This is the smaller of the two resets on purpose. A device has a name the panel
+/// saves and a layout it chose last; both live in one entry of the config, and
+/// forgetting them is all this does. The language, the two feedback defaults, the
+/// default layout and every layout file stay exactly as they were.
+///
+/// A connected pad is not touched: its name and its settings are its own for this
+/// session, and what was forgotten is the memory behind it — the next connection
+/// arrives as a device nobody knows, with the defaults.
+async fn forget_devices(State(shared): State<Shared>) -> Response {
+    let mut state = lock(&shared);
+    let settings = match state.config.forget_devices() {
+        Ok(forgotten) => {
+            let settings = global_settings(&state);
+            drop(state);
+            info!(forgotten, "dispositivos olvidados desde el panel");
+            ResetReport {
+                success: true,
+                forgotten_devices: forgotten,
+                settings,
+            }
+        }
+        Err(error) => {
+            drop(state);
+            warn!(%error, "no se pudieron olvidar los dispositivos");
+            return reset_refused();
+        }
+    };
+    Json(settings).into_response()
+}
+
+/// `POST /api/settings/reset`: back to the values a fresh install has.
+///
+/// The larger reset: every remembered device *and* the four global defaults — the
+/// language, both feedbacks and the default layout. A layout file the user created
+/// is not a setting: it lives in the user layouts directory, nothing here knows its
+/// path, and both resets leave it alone.
+///
+/// The pads on screen keep their own values, exactly as they do for a single default
+/// written through `/api/settings`: a reset changes what the next connection
+/// receives, never what a connected one is holding.
+async fn reset_settings(State(shared): State<Shared>) -> Response {
+    let mut state = lock(&shared);
+    let settings = match state.config.reset_to_factory() {
+        Ok(forgotten) => {
+            // The next device receives the factory values; the ones already
+            // connected keep theirs.
+            state.defaults = state.config.defaults();
+            let settings = global_settings(&state);
+            drop(state);
+            info!(forgotten, "valores de fábrica restaurados desde el panel");
+            ResetReport {
+                success: true,
+                forgotten_devices: forgotten,
+                settings,
+            }
+        }
+        Err(error) => {
+            drop(state);
+            warn!(%error, "no se pudieron restaurar los valores de fábrica");
+            return reset_refused();
+        }
+    };
+    Json(settings).into_response()
+}
+
+/// The answer of a reset whose write failed.
+///
+/// `500` and nothing changed: the write of the config is all or nothing, and a
+/// failure restores what the process was reading, so a panel that shows this
+/// sentence is still looking at the values the file holds.
+fn reset_refused() -> Response {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({ "error": RESET_NOT_SAVED })),
+    )
+        .into_response()
 }
 
 /// The layout catalogue: built-in layouts plus the user directory.
@@ -1082,6 +1239,7 @@ fn global_settings(state: &SharedState) -> GlobalSettings {
         sound_enabled: state.config.sound_enabled(),
         vibration_enabled: state.config.vibration_enabled(),
         default_layout: state.defaults.layout.clone(),
+        remembered_devices: state.config.device_count(),
     }
 }
 

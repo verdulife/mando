@@ -36,6 +36,11 @@ or over a real socket.
 | `GET /health` | `health` | `{"status":"ok","version":"0.1.0","port":7355,"protocol":1}` |
 | `GET /api/status` | `status` | Everything the admin panel needs, in camelCase |
 | `GET /api/clients` | `list_clients` | Array of `ClientSummary`, ordered by player id |
+| `GET /api/settings` / `POST /api/settings` | `get_settings`, `update_global_settings` | The four global defaults plus the read-only `rememberedDevices` count |
+| `GET /api/firewall` | `firewall_report` | The port and what the active firewall does with it, read-only |
+| `GET /api/diagnostics` | `diagnostics_report` | The checks `mando doctor` prints, as `state`, `checks` and the terminal's `text` |
+| `POST /api/devices/forget` | `forget_devices` | `{"success":true,"forgottenDevices":n,…}`, or `500 {"error":…}` |
+| `POST /api/settings/reset` | `reset_settings` | The same shape, after restoring the factory values |
 | `POST /api/clients/{player_id}/settings` | `update_settings` | `{"success":true}`, `404` for a client that is not connected, `400` for a malformed body |
 | `GET /api/layouts` | `list_layouts` | `[{"id":"arcade-dpad","name":"…"}, …]`, ordered by id |
 | `POST /api/layouts` | `save_layout` | `201 {"success":true,"id":"…"}`, `400` on an invalid id or body, `500` when there is nowhere to write |
@@ -409,6 +414,79 @@ whether the current user can write it, discovery through Avahi (2 s deadline,
 `WARN` when missing), whether the HTTP port is free (`WARN` when taken), the
 firewall (`FAIL` when it blocks the port) and the autostart state. Blocking
 failures exit non-zero with the exact fix in Spanish.
+
+### One set of checks, two renderers
+
+The checks do not live in `mando-app`. They are
+`crates/mando-server/src/diagnostics.rs`, because the panel is served by the
+server and a second implementation behind `GET /api/diagnostics` would drift the
+first time a sentence or an outcome changed. Three functions, and both callers
+use all three:
+
+- `observe(probe)` runs the probes and returns `Facts`: whether the module is
+  loaded, whether the node exists, why it cannot be opened for writing, what
+  Avahi answered, whether the port could be bound, what the firewall does with it
+  and the two autostart paths. Nothing in it writes, and it starts no process of
+  its own: the only programs it asks for are the read-only queries of
+  `crate::firewall`.
+- `report(&facts)` turns facts into the seven checks — name, outcome, sentence.
+  This is the single place a verdict exists.
+- `render_text(&checks)` and `render_lines(&checks)` print them the way the
+  terminal prints them. `GET /api/diagnostics` serves both the checks and that
+  same text, so what the panel copies is byte for byte what `mando doctor` shows.
+
+The port is the one fact that differs between the callers, and it has to: a
+machine that is not serving asks whether it could bind the port (`WARN` when
+somebody else holds it, which is usually an installed Mando already running),
+and the server holds it, so the panel says so — `PortProbe::Free` and
+`PortProbe::Served`. The verdict function is still one.
+
+What did not move is privilege. `--fix-udev` and `--fix-firewall` stay in
+`mando-app`, behind the command line, and `diagnostics.rs` owns no way to run a
+program at all: its checks name the command in the sentence and the panel shows
+it, for the person to run. `mando doctor` prints the lines and then its own
+verdict (`READY` when nothing blocks, `BLOCKING` as the error), which are shared
+constants so the copied report cannot disagree with the exit message.
+
+The panel asks on demand, not on a timer. The checks take seconds — Avahi alone
+gets two — so no request waits for them: the first `GET /api/diagnostics` starts
+a run on the blocking pool and answers `state: "running"`, a request that arrives
+meanwhile joins that run, and the panel paints «Comprobando…» and asks again
+every 400 ms until the answer is `ready`. A report younger than five seconds
+answers without touching the machine, which is what keeps that poll from starting
+one run per poll; a modal reopened later gets a fresh one. The panel gives up
+after fifteen seconds and says so, so a wedged probe can never leave the dialog
+spinning.
+
+### Reset: two acts, two routes
+
+The settings modal offers two irreversible actions, and they are separate because
+they are not the same act:
+
+- **Olvidar los dispositivos** (`POST /api/devices/forget`) drops every
+  `[devices]` entry: the custom name and the remembered layout of each device,
+  and nothing else. The language, both feedbacks, the default layout and every
+  layout file stay exactly as they were.
+- **Volver a los valores de fábrica** (`POST /api/settings/reset`) does that and
+  restores the four global defaults to what a fresh install has — `es-ES`, sound
+  and vibration on, `default`.
+
+Both go through `ConfigStore` like any other write: atomic rename, and a failure
+puts the previous values back in memory and leaves the file byte-identical, so a
+panel answered with a `500` is not running on a state no file holds. A file
+written by a newer Mando cannot be reset at all — the write is refused for the
+same reason every other write is. Neither can reach a layout the user created:
+layouts are files in the layouts directory, not entries in `config.toml`.
+
+A connected pad is deliberately untouched. Its name, layout, sound and vibration
+are its own for the session; what a reset destroys is the memory behind it, so
+the next connection arrives as a device nobody knows. The routes publish nothing
+to `/ws`, and `tests/reset.rs` asserts that the pad hears nothing and keeps the
+values it chose.
+
+Both buttons ask first in the browser's own dialog, naming the count the server
+reports (`rememberedDevices` in `/api/settings`, read again at the moment of the
+click) and what will be lost, and both say afterwards what happened.
 
 The `autostart` check reports what starts Mando at login, and it is the only
 place that sees a machine with two mechanisms: one XDG entry is `OK`, nothing is

@@ -145,6 +145,38 @@
           <p class="text-muted text-xs" data-i18n="settings.firewallPanelNote"></p>
         </div>
       </div>
+      <!-- Diagnóstico: exactamente las mismas comprobaciones que imprime «mando
+           doctor», con su estado y su frase, servidas por `GET /api/diagnostics`
+           desde el mismo código que las imprime en el terminal. El texto completo se
+           copia tal cual, que es para lo que sirve: pegarlo al pedir ayuda. El panel
+           no arregla nada — los comandos que aparecen en las frases se ejecutan en el
+           PC, y por eso se copian. Una comprobación que tarda segundos no deja el
+           diálogo colgado: la sección dice que está trabajando y vuelve a preguntar. -->
+      <div class="flex flex-col gap-2 pt-3 border-t border-panel-border" id="settings-diagnostics" data-state="idle">
+        <div class="flex items-center justify-between gap-3">
+          <span class="text-sm" data-i18n="settings.diagnostics"></span>
+          <button id="settings-diagnostics-copy" type="button" class="shrink-0 px-3 py-1.5 bg-panel-hover border border-panel-border rounded-md text-sm whitespace-nowrap hover:border-accent hover:text-text transition-colors cursor-pointer"></button>
+        </div>
+        <ul id="settings-diagnostics-list" class="flex flex-col gap-1.5"></ul>
+        <p id="settings-diagnostics-status" class="text-muted text-xs" aria-live="polite"></p>
+        <p id="settings-diagnostics-note" class="text-muted text-xs" data-i18n-html="settings.diagnosticsNote"></p>
+      </div>
+      <!-- Restablecer: dos acciones que no son el mismo acto. «Olvidar los
+           dispositivos» borra lo que el servidor recuerda de cada uno —su nombre y su
+           layout— y nada más; «Volver a los valores de fábrica» hace eso y además
+           devuelve el idioma, el sonido, la vibración y el layout por defecto. Las dos
+           son irreversibles desde el panel, así que las dos preguntan primero en el
+           diálogo del navegador, nombrando lo que se pierde, y dicen después lo que
+           pasó. Ninguna toca los layouts que hayas creado: son archivos, no ajustes. -->
+      <div class="flex flex-col gap-2 pt-3 border-t border-panel-border" id="settings-reset">
+        <span class="text-sm" data-i18n="settings.reset"></span>
+        <p class="text-muted text-xs" data-i18n="settings.resetBody"></p>
+        <div class="flex flex-wrap gap-2">
+          <button id="settings-forget" type="button" class="px-3 py-1.5 bg-panel-hover border border-panel-border rounded-md text-sm hover:border-accent hover:text-text transition-colors cursor-pointer" data-i18n="settings.forget"></button>
+          <button id="settings-factory" type="button" class="px-3 py-1.5 bg-panel-hover border border-danger rounded-md text-sm text-danger hover:text-text transition-colors cursor-pointer" data-i18n="settings.factory"></button>
+        </div>
+        <p id="settings-reset-status" class="text-muted text-xs" aria-live="polite"></p>
+      </div>
       <!-- The foot: the mark and the version, the pair the header used to hold. -->
       <div class="flex items-center justify-center gap-2 pt-3 border-t border-panel-border text-muted">
         <img id="settings-mark" src="/logo.svg" alt="" aria-hidden="true" class="h-5 w-auto shrink-0">
@@ -817,6 +849,158 @@
       document.getElementById('settings-firewall-copy').textContent = t('settings.firewallCopy');
     }
 
+    // ---- Diagnóstico ---------------------------------------------------------
+    //
+    // Las comprobaciones no son de este archivo: el servidor las sirve por
+    // `GET /api/diagnostics` desde el mismo código que `mando doctor` imprime, con su
+    // estado y su frase. Aquí solo se pintan. El texto completo llega ya montado y se
+    // copia tal cual, porque el objetivo es pegarlo al pedir ayuda.
+    //
+    // Una comprobación tarda segundos — el demonio de descubrimiento tiene dos de
+    // plazo, el cortafuegos tres — así que la ruta no hace esperar a ninguna petición:
+    // la primera arranca la ejecución y contesta `running`, y esta sección vuelve a
+    // preguntar hasta que la respuesta está lista. Mientras tanto dice que está
+    // trabajando, en lugar de dejar el diálogo congelado, y si el plazo se agota lo
+    // dice en vez de girar para siempre.
+    const DIAGNOSTICS_INTERVAL = 400;
+    const DIAGNOSTICS_LIMIT = 15000;
+
+    // La palabra y el color de cada estado. La frase de cada comprobación llega del
+    // servidor y no se traduce aquí: es la misma que imprime el terminal, y tener dos
+    // versiones de la misma frase es justo lo que este panel no puede permitirse.
+    const OUTCOME_WORDS = { ok: 'diagnostics.ok', warn: 'diagnostics.warn', fail: 'diagnostics.fail' };
+    const OUTCOME_COLOURS = { ok: 'text-success', warn: 'text-brand', fail: 'text-danger' };
+
+    let _diagnostics = null;
+    let _diagnosticsTimer = null;
+
+    function stopDiagnostics() {
+      if (_diagnosticsTimer) {
+        clearTimeout(_diagnosticsTimer);
+        _diagnosticsTimer = null;
+      }
+    }
+
+    async function askDiagnostics() {
+      try {
+        const res = await fetch('/api/diagnostics');
+        _diagnostics = res.ok ? await res.json() : null;
+      } catch {
+        _diagnostics = null;
+      }
+      return _diagnostics;
+    }
+
+    // Una fila por comprobación: la palabra del estado, el nombre de lo inspeccionado
+    // y la frase del servidor tal como llega.
+    function diagnosticRow(check) {
+      const row = document.createElement('li');
+      row.className = 'flex items-start gap-2';
+      row.setAttribute('data-outcome', check.outcome);
+
+      const mark = document.createElement('span');
+      mark.className = `shrink-0 text-xs font-semibold ${OUTCOME_COLOURS[check.outcome] || 'text-muted'}`;
+      mark.textContent = t(OUTCOME_WORDS[check.outcome] || 'diagnostics.warn');
+
+      const text = document.createElement('div');
+      text.className = 'min-w-0';
+      const name = document.createElement('p');
+      name.className = 'text-sm';
+      name.textContent = check.name;
+      const detail = document.createElement('p');
+      detail.className = 'text-muted text-xs';
+      detail.textContent = check.detail;
+      text.append(name, detail);
+
+      row.append(mark, text);
+      return row;
+    }
+
+    function paintDiagnostics() {
+      const section = document.getElementById('settings-diagnostics');
+      const list = document.getElementById('settings-diagnostics-list');
+      const status = document.getElementById('settings-diagnostics-status');
+      const copy = document.getElementById('settings-diagnostics-copy');
+      if (!section || !list || !status || !copy) return;
+
+      copy.textContent = t('settings.diagnosticsCopy');
+      if (!_diagnostics) {
+        section.setAttribute('data-state', 'failed');
+        list.replaceChildren();
+        status.textContent = t('settings.diagnosticsFailed');
+        copy.disabled = true;
+        return;
+      }
+
+      section.setAttribute('data-state', _diagnostics.state);
+      list.replaceChildren(...(_diagnostics.checks || []).map(diagnosticRow));
+      if (_diagnostics.state !== 'ready') {
+        status.textContent = t('settings.diagnosticsRunning');
+        copy.disabled = true;
+        return;
+      }
+      const blocking = (_diagnostics.checks || []).some((check) => check.outcome === 'fail');
+      status.textContent = blocking ? t('settings.diagnosticsBlocking') : t('settings.diagnosticsReady');
+      copy.disabled = false;
+    }
+
+    async function pollDiagnostics(deadline) {
+      await askDiagnostics();
+      if (_diagnostics && _diagnostics.state !== 'ready') {
+        if (Date.now() < deadline) {
+          paintDiagnostics();
+          _diagnosticsTimer = setTimeout(() => { pollDiagnostics(deadline); }, DIAGNOSTICS_INTERVAL);
+          return;
+        }
+        _diagnostics = null;
+      }
+      paintDiagnostics();
+    }
+
+    // Se pinta «comprobando» antes de preguntar: la respuesta tarda lo que tarden las
+    // comprobaciones, y el diálogo no espera por ellas.
+    async function loadDiagnostics() {
+      stopDiagnostics();
+      _diagnostics = {
+        state: 'running',
+        checks: (_diagnostics && _diagnostics.checks) || []
+      };
+      paintDiagnostics();
+      await pollDiagnostics(Date.now() + DIAGNOSTICS_LIMIT);
+    }
+
+    // ---- Restablecer ---------------------------------------------------------
+    //
+    // Dos acciones con dos consecuencias distintas, porque no son el mismo acto:
+    // «Olvidar los dispositivos» borra lo que el servidor recuerda de cada uno —su
+    // nombre y el layout que eligió— y deja el resto de la configuración quieta;
+    // «Volver a los valores de fábrica» hace eso y además devuelve el idioma, el
+    // sonido, la vibración y el layout por defecto. Las dos son irreversibles desde el
+    // panel, así que preguntan primero en el diálogo del navegador nombrando lo que se
+    // pierde, y las dos cuentan después lo que pasó. Ninguna toca los layouts que haya
+    // creado el usuario: son archivos del catálogo, no ajustes.
+    function rememberedDevices() {
+      return (_settings && _settings.rememberedDevices) || 0;
+    }
+
+    async function resetThrough(uri, done) {
+      const status = document.getElementById('settings-reset-status');
+      try {
+        const res = await fetch(uri, { method: 'POST' });
+        const data = await res.json().catch(() => null);
+        if (!res.ok) {
+          status.textContent = (data && data.error) || t('settings.resetFailed');
+          return;
+        }
+        status.textContent = t(done, { count: data.forgottenDevices });
+        // La respuesta trae el estado entero, así que el panel pinta lo que el
+        // servidor guardó y no lo que esperaba guardar.
+        applySettings(data);
+      } catch {
+        status.textContent = t('settings.resetFailed');
+      }
+    }
+
     // The modal's state, painted from the last answer of the route.
     function paintSettings() {
       if (!_settings) return;
@@ -911,6 +1095,7 @@
       document.getElementById('clients-empty-text').textContent = t(_emptyKey);
       if (_adminSocket) setServerState(_adminSocket.readyState === WebSocket.OPEN);
       paintFirewall();
+      paintDiagnostics();
       const soundToggle = document.getElementById('settings-sound');
       soundToggle.setAttribute('aria-label', t('card.sound'));
       soundToggle.title = t('card.soundHint');
@@ -957,6 +1142,43 @@
         if (event.target === dialog) dialog.close();
       });
 
+      // Volver a comprobar es abrir los ajustes otra vez; mientras tanto, el informe
+      // se copia entero tal cual, que es para lo que sirve.
+      document.getElementById('settings-diagnostics-copy').addEventListener('click', async (event) => {
+        const report = _diagnostics && _diagnostics.state === 'ready' ? _diagnostics : null;
+        if (!report) return;
+        const button = event.currentTarget;
+        try {
+          await navigator.clipboard.writeText(report.text);
+          button.textContent = t('settings.diagnosticsCopied');
+          setTimeout(() => { button.textContent = t('settings.diagnosticsCopy'); }, 2000);
+        } catch {
+          // Un navegador sin portapapeles deja el informe en pantalla para seleccionarlo.
+          button.textContent = t('settings.diagnosticsCopy');
+        }
+      });
+
+      // Las dos acciones irreversibles preguntan primero, en el diálogo del navegador
+      // y nombrando lo que se pierde. El número se lee del servidor en ese momento y no
+      // del que el modal cargó al abrirse: una tarjeta que acaba de recordar un layout
+      // no puede quedarse fuera de la cuenta de lo que el botón va a borrar.
+      document.getElementById('settings-forget').addEventListener('click', async () => {
+        await loadSettings();
+        const count = rememberedDevices();
+        if (!window.confirm(t('settings.forgetConfirm', { count }))) return;
+        await resetThrough('/api/devices/forget', 'settings.forgetDone');
+      });
+      document.getElementById('settings-factory').addEventListener('click', async () => {
+        await loadSettings();
+        const count = rememberedDevices();
+        if (!window.confirm(t('settings.factoryConfirm', { count }))) return;
+        await resetThrough('/api/settings/reset', 'settings.factoryDone');
+      });
+
+      // Cerrar el diálogo para la espera de las comprobaciones: nadie quiere una
+      // petición cada 400 ms detrás de un modal que ya no está.
+      dialog.addEventListener('close', stopDiagnostics);
+
       // Copying is the whole action: the command is placed on the clipboard for the
       // person to run in their own terminal. Nothing here executes it.
       document.getElementById('settings-firewall-copy').addEventListener('click', async (event) => {
@@ -984,6 +1206,10 @@
       paintSettings();
       await loadFirewall();
       paintFirewall();
+      // El diagnóstico no se espera: el diálogo se abre con la sección diciendo que
+      // está comprobando y se repinta cuando hay respuesta.
+      document.getElementById('settings-reset-status').textContent = '';
+      void loadDiagnostics();
       if (!dialog.open) dialog.showModal();
       document.getElementById('settings-close').focus();
     }

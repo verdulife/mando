@@ -75,6 +75,23 @@ cargo run -p mando-app -- doctor --probe-pad
 - `doctor` prints seven checks (`uinput` module, `/dev/uinput`, write permission,
   Avahi discovery, port free, firewall, autostart) and exits non-zero when a
   blocking one fails. It installs nothing.
+- The checks are not in `mando-app`: they are
+  `crates/mando-server/src/diagnostics.rs`, and `mando doctor` and the panel's
+  `GET /api/diagnostics` use the same `observe`/`report`/`render_text`. Never add
+  a check to one renderer only, and never give the panel path a way to fix
+  anything: `--fix-udev` and `--fix-firewall` stay behind the command line, and
+  `diagnostics.rs` starts no process of its own. The port is the one fact the two
+  callers state differently (`PortProbe::Free` when nobody is serving,
+  `PortProbe::Served` inside the server).
+- The panel asks for the diagnosis on demand and the route answers `running`
+  while the checks run on the blocking pool, so a slow probe never holds a
+  request open: the section says «Comprobando…» and asks again. A report younger
+  than five seconds answers without touching the machine.
+- `POST /api/devices/forget` forgets every remembered device — its name and its
+  remembered layout — and nothing else; `POST /api/settings/reset` does that plus
+  the four global defaults. Both are irreversible from the panel and both ask
+  first. Neither touches a layout file the user created, and neither touches a
+  connected pad: what a reset destroys is the memory behind it.
 - `doctor`'s `autostart` check reports the truth about login startup: one XDG
   entry (OK), nothing (WARN), both the XDG entry and a `systemd --user` unit
   (WARN, with the command that removes the extra one), a unit that nothing
@@ -139,7 +156,8 @@ by hand without publishing anything.
 crates/
   mando-core/      domain only: wire protocol, layout-code to pad mapping
   mando-input/     VirtualPad/PadFactory traits, NullPad, Linux uinput backend, probe
-  mando-server/    axum router, sessions, layouts, config, Avahi discovery, assets
+  mando-server/    axum router, sessions, layouts, config, Avahi discovery, assets,
+                   diagnostics (the checks `mando doctor` and the panel share)
   mando-app/       the `mando` binary: CLI, doctor, udev fix, tray, second-instance check
 xtask/             cargo xtask ci|test|fmt
 web/               frontend served by the Rust server (embedded)

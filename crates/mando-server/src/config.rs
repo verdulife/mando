@@ -637,6 +637,71 @@ impl ConfigStore {
         self.config.name_for(fingerprint)
     }
 
+    /// How many devices the file remembers, by name or by layout.
+    #[must_use]
+    pub fn device_count(&self) -> usize {
+        self.config.device_count()
+    }
+
+    /// Forgets every remembered device and writes the file.
+    ///
+    /// A device's entry carries its custom name and the layout it chose, and nothing
+    /// else lives in it: this forgets exactly those two things for every device the
+    /// file knows. The global defaults, the layout catalogue and the backup a
+    /// migration kept stay untouched — this forgets memory, not configuration.
+    ///
+    /// Returns how many devices were forgotten. The write is all or nothing: a
+    /// failure puts the entries back, so a panel answered with an error is not running
+    /// on memory that says every device is gone.
+    ///
+    /// # Errors
+    ///
+    /// Returns the write error of the config file.
+    pub fn forget_devices(&mut self) -> io::Result<usize> {
+        let forgotten = self.config.devices.len();
+        if forgotten == 0 {
+            return Ok(0);
+        }
+        let devices = std::mem::take(&mut self.config.devices);
+        match self.save() {
+            Ok(()) => Ok(forgotten),
+            Err(error) => {
+                self.config.devices = devices;
+                Err(error)
+            }
+        }
+    }
+
+    /// Restores the values a fresh install has and writes the file.
+    ///
+    /// That is every global default — the language, both feedbacks and the default
+    /// layout — plus every remembered device, which is what [`Self::forget_devices`]
+    /// does. Layouts the user created are files in the layouts directory, not entries
+    /// in this one, and neither reset can reach them.
+    ///
+    /// Returns how many devices were forgotten. A write that fails restores the whole
+    /// previous configuration in memory, so the process never serves factory defaults
+    /// that the file does not hold.
+    ///
+    /// # Errors
+    ///
+    /// Returns the write error of the config file.
+    pub fn reset_to_factory(&mut self) -> io::Result<usize> {
+        let previous = self.config.clone();
+        let forgotten = previous.devices.len();
+        if previous == Config::default() {
+            return Ok(0);
+        }
+        self.config = Config::default();
+        match self.save() {
+            Ok(()) => Ok(forgotten),
+            Err(error) => {
+                self.config = previous;
+                Err(error)
+            }
+        }
+    }
+
     /// Applies the catalogue rule to the default layout.
     ///
     /// A default the catalogue cannot serve would leave every phone asking for a
@@ -1535,6 +1600,111 @@ mod tests {
                 })
                 .expect("no write needed")
         );
+        assert!(recorder.written.lock().unwrap().is_empty());
+        assert!(!scratch.file().exists());
+    }
+
+    /// A file with two remembered devices, a name, and settings that are not the
+    /// ones a fresh install has.
+    const SETTLED: &str = r#"version = 2
+default_layout = "racing"
+language = "en"
+sound_enabled = false
+vibration_enabled = false
+
+[devices]
+"3f2a91c0d4e5b607" = "shooter"
+
+[devices."8a1c55d0e29b7f34"]
+layout = "fighter-dpad"
+name = "Salón"
+"#;
+
+    #[test]
+    fn forgetting_the_devices_keeps_every_other_setting() {
+        // Red if forgetting devices also resets a default or a name survives: the
+        // panel's two buttons would stop being two acts, and the smaller one would
+        // destroy settings nobody asked it to touch.
+        let scratch = Scratch::new();
+        scratch.write(SETTLED);
+        let mut store = ConfigStore::load(Some(scratch.path.clone()));
+
+        assert_eq!(store.forget_devices().expect("the file is writable"), 2);
+
+        let contents = scratch.contents();
+        assert!(!contents.contains("devices."), "{contents}");
+        assert!(!contents.contains("Salón"), "{contents}");
+        assert!(
+            contents.contains(r#"default_layout = "racing""#),
+            "{contents}"
+        );
+        assert!(contents.contains(r#"language = "en""#), "{contents}");
+        assert!(contents.contains("sound_enabled = false"), "{contents}");
+        assert!(contents.contains("vibration_enabled = false"), "{contents}");
+
+        let reloaded = ConfigStore::load(Some(scratch.path.clone()));
+        assert_eq!(reloaded.device_count(), 0);
+        assert_eq!(reloaded.name_for("8a1c55d0e29b7f34"), None);
+        assert_eq!(reloaded.layout_for("3f2a91c0d4e5b607"), None);
+        assert_eq!(reloaded.language(), "en");
+    }
+
+    #[test]
+    fn the_factory_reset_gives_back_what_a_fresh_install_has() {
+        // Red if the reset forgets the devices but leaves the language, a feedback or
+        // the default layout behind: the panel would promise "valores de fábrica" and
+        // the next device would receive this machine's old choices.
+        let scratch = Scratch::new();
+        scratch.write(SETTLED);
+        let mut store = ConfigStore::load(Some(scratch.path.clone()));
+
+        assert_eq!(store.reset_to_factory().expect("the file is writable"), 2);
+
+        assert_eq!(store.device_count(), 0);
+        assert_eq!(store.language(), DEFAULT_LANGUAGE);
+        assert!(store.sound_enabled());
+        assert!(store.vibration_enabled());
+        assert_eq!(store.default_layout(), DEFAULT_LAYOUT);
+
+        let reloaded = ConfigStore::load(Some(scratch.path.clone()));
+        assert_eq!(reloaded.language(), DEFAULT_LANGUAGE);
+        assert_eq!(reloaded.device_count(), 0);
+        assert_eq!(reloaded.default_layout(), DEFAULT_LAYOUT);
+    }
+
+    #[test]
+    fn a_reset_whose_write_fails_leaves_the_file_and_the_memory_alone() {
+        // Red environment: a reset that writes first and forgets after, or one that
+        // keeps the change in memory when the file refuses it. The panel would answer
+        // an error while the server ran on factory values no file holds, and the next
+        // connection would receive settings nobody saved.
+        let scratch = Scratch::new();
+        scratch.write(SETTLED);
+        let failing = RecordingWriter {
+            fails: true,
+            ..RecordingWriter::default()
+        };
+        let mut store = ConfigStore::load_with(Some(scratch.path.clone()), Arc::new(failing));
+
+        assert!(store.forget_devices().is_err());
+        assert_eq!(scratch.contents(), SETTLED, "the file must not change");
+        assert_eq!(store.device_count(), 2, "the memory goes back as well");
+
+        assert!(store.reset_to_factory().is_err());
+        assert_eq!(scratch.contents(), SETTLED, "the file must not change");
+        assert_eq!(store.language(), "en");
+        assert_eq!(store.device_count(), 2);
+    }
+
+    #[test]
+    fn a_reset_that_has_nothing_to_do_does_not_touch_the_file() {
+        let scratch = Scratch::new();
+        let recorder = RecordingWriter::default();
+        let mut store =
+            ConfigStore::load_with(Some(scratch.path.clone()), Arc::new(recorder.clone()));
+
+        assert_eq!(store.forget_devices().expect("nothing to do"), 0);
+        assert_eq!(store.reset_to_factory().expect("nothing to do"), 0);
         assert!(recorder.written.lock().unwrap().is_empty());
         assert!(!scratch.file().exists());
     }

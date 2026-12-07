@@ -2139,6 +2139,162 @@ async fn the_settings_modal_reports_the_firewall_and_never_escalates() {
     }
 }
 
+/// The settings modal diagnoses the machine with the checks the terminal prints.
+///
+/// Red in the tree this test was written against, where the modal carried the four
+/// settings and the firewall and nothing else: `mando doctor` was the only way to know
+/// why Mando could not run. Green only when the section exists between the firewall and
+/// the foot, reads the one diagnostics route, offers the report as text to copy, and
+/// says it is working while a slow check runs.
+#[tokio::test]
+async fn the_settings_modal_diagnoses_the_machine() {
+    let page = get("/admin").await;
+    assert_eq!(page.status, StatusCode::OK);
+    let body = page.text();
+    let dialog = settings_dialog(&body);
+
+    must_carry(
+        dialog,
+        "the modal must carry the diagnosis section",
+        &[
+            "id=\"settings-diagnostics\"",
+            "id=\"settings-diagnostics-list\"",
+            "id=\"settings-diagnostics-status\"",
+            "id=\"settings-diagnostics-copy\"",
+        ],
+    );
+
+    // The checks come from the one route, and the panel paints what it serves.
+    must_carry(
+        &body,
+        "the section must read the diagnostics route and paint its checks",
+        &[
+            "fetch('/api/diagnostics')",
+            "_diagnostics.checks",
+            "_diagnostics.state",
+            "OUTCOME_WORDS",
+            "check.detail",
+        ],
+    );
+    // A slow check must not freeze the dialog: the panel asks again instead of
+    // waiting inside one request.
+    must_carry(
+        &body,
+        "the section must show that it is working and ask again",
+        &[
+            "setTimeout(",
+            "settings.diagnosticsRunning",
+            "DIAGNOSTICS_LIMIT",
+        ],
+    );
+    assert!(
+        body.contains("navigator.clipboard.writeText(report.text)"),
+        "the whole report is copied as the terminal prints it"
+    );
+
+    let dictionary = get("/i18n.js").await;
+    assert_eq!(dictionary.status, StatusCode::OK);
+    let dictionary = dictionary.text();
+    for key in [
+        "settings.diagnostics",
+        "settings.diagnosticsCopy",
+        "settings.diagnosticsRunning",
+        "settings.diagnosticsReady",
+        "settings.diagnosticsBlocking",
+        "settings.diagnosticsFailed",
+        "settings.diagnosticsNote",
+        "diagnostics.ok",
+        "diagnostics.warn",
+        "diagnostics.fail",
+    ] {
+        assert!(
+            dictionary.contains(&format!("'{key}'")),
+            "the diagnosis needs {key} in the dictionary"
+        );
+    }
+}
+
+/// The settings modal offers the two resets as two acts, and asks before each.
+///
+/// Red in the tree this test was written against, where the panel had no way to forget
+/// a device or a language at all. Green only when both buttons exist below the
+/// diagnosis, each calls its own route behind a native confirmation that names the
+/// loss, and nothing on the page runs a privileged command.
+#[tokio::test]
+async fn the_settings_modal_offers_two_resets_and_asks_first() {
+    let page = get("/admin").await;
+    assert_eq!(page.status, StatusCode::OK);
+    let body = page.text();
+    let dialog = settings_dialog(&body);
+
+    must_carry(
+        dialog,
+        "the modal must carry the two resets apart",
+        &[
+            "id=\"settings-reset\"",
+            "id=\"settings-forget\"",
+            "id=\"settings-factory\"",
+            "id=\"settings-reset-status\"",
+        ],
+    );
+
+    // Above the foot, below the firewall and the diagnosis: the order a reader follows.
+    let firewall_at = dialog
+        .find("id=\"settings-firewall\"")
+        .expect("the firewall section");
+    let diagnostics_at = dialog
+        .find("id=\"settings-diagnostics\"")
+        .expect("the diagnosis section");
+    let reset_at = dialog.find("id=\"settings-reset\"").expect("the reset");
+    let mark_at = dialog
+        .find("id=\"settings-mark\"")
+        .expect("the foot must carry the mark");
+    assert!(
+        firewall_at < diagnostics_at && diagnostics_at < reset_at && reset_at < mark_at,
+        "the diagnosis and the resets belong between the firewall and the foot"
+    );
+
+    must_carry(
+        &body,
+        "each reset must ask first and call its own route",
+        &[
+            "window.confirm(",
+            "'/api/devices/forget'",
+            "'/api/settings/reset'",
+            "settings.forgetConfirm",
+            "settings.factoryConfirm",
+        ],
+    );
+
+    let dictionary = get("/i18n.js").await;
+    assert_eq!(dictionary.status, StatusCode::OK);
+    let dictionary = dictionary.text();
+    for key in [
+        "settings.reset",
+        "settings.resetBody",
+        "settings.forget",
+        "settings.forgetConfirm",
+        "settings.forgetDone",
+        "settings.factory",
+        "settings.factoryConfirm",
+        "settings.factoryDone",
+        "settings.resetFailed",
+    ] {
+        assert!(
+            dictionary.contains(&format!("'{key}'")),
+            "the resets need {key} in the dictionary"
+        );
+    }
+
+    // The sentences name the commands; the page never runs one.
+    for forbidden in ["pkexec", "sudo", "child_process", "execSync", "eval("] {
+        assert!(
+            !body.contains(forbidden),
+            "the panel must never run «{forbidden}»: it reports, it does not escalate"
+        );
+    }
+}
+
 /// The settings dialog as served: its opening tag to its own `</dialog>`.
 fn settings_dialog(body: &str) -> &str {
     let start = body

@@ -938,6 +938,191 @@ fn delete_selected_area(page: &mut Cdp, chosen: &str) {
     );
 }
 
+/// What the diagnosis section shows, read from the painted list.
+const DIAGNOSIS_ROWS: &str = r"(() => {
+  const section = document.getElementById('settings-diagnostics');
+  const rows = [...document.querySelectorAll('#settings-diagnostics-list li')];
+  return {
+    state: section && section.getAttribute('data-state'),
+    rows: rows.map((row) => ({
+      outcome: row.getAttribute('data-outcome'),
+      mark: row.querySelector('span') ? row.querySelector('span').textContent : '',
+      name: row.querySelectorAll('p')[0] ? row.querySelectorAll('p')[0].textContent : '',
+      detail: row.querySelectorAll('p')[1] ? row.querySelectorAll('p')[1].textContent : ''
+    })),
+    status: document.getElementById('settings-diagnostics-status').textContent,
+    copy: document.getElementById('settings-diagnostics-copy').textContent,
+    copyDisabled: document.getElementById('settings-diagnostics-copy').disabled
+  };
+})()";
+
+#[test]
+fn the_settings_dialog_diagnoses_the_machine_and_forgets_the_devices() {
+    // Red environment: a diagnosis section that paints its own sentences instead of
+    // the ones `mando doctor` prints (the two drift and the pasted report is a
+    // fiction), a section that stays «comprobando» for ever, a reset that reports
+    // success without the server having forgotten anything, or one that disconnects the
+    // pad it is not supposed to touch. None of that changes the served HTML.
+    let Some(chrome) = chromium() else { return };
+    let scratch = Scratch::new("settings");
+    let server = Server::start(&scratch, "settings");
+    let browser = Browser::start(&chrome, &scratch);
+    let _phone = Phone::connect(server.port);
+    let mut page = open_admin(&server, &browser, "/admin");
+    page.wait_for(
+        "document.querySelectorAll('#clients-list > div').length === 1",
+        PAGE_TIMEOUT,
+        "one card for the connected pad",
+    );
+
+    page.evaluate("document.getElementById('settings-button').click()");
+    page.wait_for(
+        "document.getElementById('settings-dialog').open === true",
+        PAGE_TIMEOUT,
+        "the settings dialog to open",
+    );
+    // The checks run on the server and take seconds; the dialog is open the whole
+    // time and says it is working, which is what this waits on.
+    page.wait_for(
+        "document.getElementById('settings-diagnostics').getAttribute('data-state') === 'ready'",
+        PAGE_TIMEOUT,
+        "the diagnosis section to finish checking",
+    );
+    assert_diagnosis_paints_the_served_checks(&mut page);
+
+    // A layout is remembered for this device, then the smaller reset is exercised: the
+    // native dialog asks first, and forgetting the device does not disconnect it.
+    page.evaluate(
+        "window.__remembered = null; fetch('/api/clients/1/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ layout: 'racing' }) }) \
+          .then((response) => response.json()) \
+          .then(() => fetch('/api/settings')) \
+          .then((response) => response.json()) \
+          .then((settings) => { window.__remembered = settings.rememberedDevices; })",
+    );
+    page.wait_for(
+        "window.__remembered === 1",
+        PAGE_TIMEOUT,
+        "the device's layout to be remembered",
+    );
+    assert_the_smaller_reset_asks_and_forgets(&mut page);
+}
+
+/// The section paints the checks the route serves, sentence for sentence, and offers
+/// the terminal's text to copy.
+fn assert_diagnosis_paints_the_served_checks(page: &mut Cdp) {
+    let painted = page.evaluate(DIAGNOSIS_ROWS);
+    let rows = painted
+        .get("rows")
+        .and_then(Value::as_array)
+        .expect("the diagnosis rows")
+        .clone();
+    assert_eq!(rows.len(), 7, "the panel must show every check: {painted}");
+    assert_eq!(
+        painted.get("copyDisabled").and_then(Value::as_bool),
+        Some(false),
+        "a finished report can be copied: {painted}"
+    );
+    assert!(
+        painted
+            .get("copy")
+            .and_then(Value::as_str)
+            .is_some_and(|label| !label.is_empty()),
+        "the copy button needs its label from the dictionary: {painted}"
+    );
+
+    // The section paints the very checks the route serves: a second set of strings in
+    // the page would fail here.
+    let answer = page.evaluate(
+        "fetch('/api/diagnostics').then((response) => response.json()).then((report) => ({
+           checks: report.checks.map((check) => ({ outcome: check.outcome, name: check.name, detail: check.detail })),
+           text: report.text
+         }))",
+    );
+    let expected = answer
+        .get("checks")
+        .and_then(Value::as_array)
+        .expect("the checks the route serves")
+        .clone();
+    let painted_checks: Vec<Value> = rows
+        .iter()
+        .map(|row| {
+            json!({
+                "outcome": row["outcome"],
+                "name": row["name"],
+                "detail": row["detail"],
+            })
+        })
+        .collect();
+    assert_eq!(
+        serde_json::to_value(&painted_checks).unwrap(),
+        serde_json::to_value(&expected).unwrap(),
+        "the panel must paint the server's checks, not a copy of them"
+    );
+    assert!(
+        answer
+            .get("text")
+            .and_then(Value::as_str)
+            .is_some_and(|text| text.starts_with('[')),
+        "the report carries the terminal's text for pasting: {answer}"
+    );
+
+    // The note around the checks is markup, not a sentence with tags printed in it.
+    let note = page
+        .evaluate("document.getElementById('settings-diagnostics-note').textContent")
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(!note.is_empty(), "the note must say what the section is");
+    assert!(
+        !note.contains('<'),
+        "the note is painted as markup, not as tags: {note}"
+    );
+}
+
+/// «Olvidar los dispositivos» asks first, names the count, forgets the memory in the
+/// server and leaves the connected pad alone.
+fn assert_the_smaller_reset_asks_and_forgets(page: &mut Cdp) {
+    page.evaluate(
+        "window.__asks = []; window.confirm = (message) => { window.__asks.push(message); return true; }",
+    );
+    page.evaluate("document.getElementById('settings-forget').click()");
+    page.wait_for(
+        "document.getElementById('settings-reset-status').textContent.length > 0",
+        PAGE_TIMEOUT,
+        "the section to say what the reset did",
+    );
+    let asks: Vec<String> =
+        serde_json::from_value(page.evaluate("window.__asks")).expect("the asks");
+    assert_eq!(asks.len(), 1, "the reset must ask before it acts");
+    assert!(
+        asks[0].contains('1'),
+        "the question must name how many devices are lost: {}",
+        asks[0]
+    );
+
+    page.evaluate(
+        "window.__remembered = null; fetch('/api/settings').then((response) => response.json())
+          .then((settings) => { window.__remembered = settings.rememberedDevices; })",
+    );
+    page.wait_for(
+        "window.__remembered === 0",
+        PAGE_TIMEOUT,
+        "the server to forget the device, not just the panel",
+    );
+    assert_eq!(
+        page.evaluate("document.querySelectorAll('#clients-list > div').length")
+            .as_u64(),
+        Some(1),
+        "a reset must not disconnect the pad it does not touch"
+    );
+    assert!(
+        page.evaluate("document.getElementById('settings-reset-status').textContent")
+            .as_str()
+            .is_some_and(|said| !said.is_empty()),
+        "the section must say what happened afterwards"
+    );
+}
+
 #[test]
 fn the_panel_opens_and_consumes_the_connect_parameter() {
     // Red environment: a panel that ignores `?connect=1` (the tray's row means no
