@@ -4913,3 +4913,18 @@ y el diseño queda escrito, 2026-12-07):** tres cosas que L60 dejó a medias.
 - **Verificación.** `cargo run -p xtask -- ci` en verde con **453 tests en 34 líneas `test result`** (L64: 442 en 33), 0 fallos: 128 unitarios de `mando-server` (eran 124), 4 nuevos de `messages`, 40 de `assets` (eran 38), 5 de `panel_browser` (eran 4) y el resto igual. `fmt --all --check` y `clippy --workspace --all-targets -- -D warnings` limpios, sin `#[allow]` nuevo y sin `unsafe`.
 - **El binario estático sigue siendo estático.** `cargo build --release --target x86_64-unknown-linux-musl -p mando-app` con el toolchain de `~/.rustup` (el `cargo` del sistema no trae el `std` de musl) y un `CARGO_TARGET_DIR` fuera del árbol: 12 072 432 bytes, `file` dice `static-pie linked` y `ldd` dice `statically linked`.
 - **Lo que no se prueba aquí, y lo que se deja a propósito.** No se ha abierto el pad en un iPhone real ni se ha mirado un panel inglés con los ojos de un usuario: lo que hay es el Chromium headless de la suite sobre `/` y `/admin`. Las frases de `diagnostics.rs` y las de `mando doctor` **siguen en español a propósito**: son el texto del terminal, el panel las copia tal cual y partirlo en dos idiomas sería la segunda versión de la verdad que la tarea T33 prohíbe. El temporal de esta tarea vive en `/tmp/mando-L65-*` y se deja en su sitio, como pedía el encargo.
+
+### L66 — pulido
+
+- El letterbox de la ficha del editor pasa de `#000` al gris del panel: negro sobre
+  `#151515` se leía como un paspartú dentro de otro paspartú.
+- `Cargo.toml` pierde `[workspace.package] authors`, que nadie usaba y hacía que cada
+  `cargo build` avisara. La compilación queda sin avisos.
+- `+ Nuevo layout` deja el campo vacío con su marcador: el `Mi Layout` que se veía era
+  el `placeholder`, no un nombre puesto. Se confirmó que el guardado ya rechaza un
+  nombre en blanco.
+- La rama analógica de los gatillos sigue inalcanzable: los layouts envían `LT`/`RT`
+  como botones, no como eje. Queda anotado como deuda, no tocado.
+- `mando doctor` comparando la versión instalada con la última publicada sigue sin
+  existir; ADR 0004 lo declara pendiente y no se ha inventado aquí.
+

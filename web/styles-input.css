@@ -473,7 +473,10 @@ html {
     overflow: hidden;
     border: 1px solid rgba(255, 255, 255, 0.06);
     border-radius: 0.5rem;
-    background: #000;
+    /* The letterbox around the drawing is the panel's own grey, not black: black
+       against #151515 reads as a matte inside a matte, and the frame is part of
+       the surface. */
+    background: var(--color-panel);
   }
 
   /* The right sidebar is the palette from top to bottom: the entries are the
