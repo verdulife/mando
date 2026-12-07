@@ -68,6 +68,7 @@ compartidas, que es lo que hace válida esta afirmación.
 | T23 | Vista previa del panel: un botón de cara emitido con el código del catálogo (`BA`, `BB`, `BX`, `BY`) vuelve a encender su elemento del dibujo, con un código por elemento y las referencias del pad plegadas al código canónico antes de pintar | S1 | inline | ✔ L49 |
 | T24 | Editor de layouts en cinco bandas y tres zonas: los layouts guardados a la izquierda, la rejilla en el centro, la paleta a la derecha con la vista del control encima, y un pie que da el layout al mando; el selector de miniaturas desaparece y el botón de la tarjeta abre el editor | S1 | inline | ✔ L51, L52, L53, L54 |
 | T25 | Ajustes globales y del panel: un diccionario de dos idiomas (es-ES por defecto y en) que traduce entero el panel, sonido, vibración y layout como valores por defecto globales en `config.toml` servidos por una sola ruta `/api/settings`, y el modal de ajustes con la marca y la versión en su pie —la cabecera deja de llevarla— | S1 | inline | ✔ L55 |
+| T26 | Guardar un layout abierto del catálogo reescribe su entrada en vez de crear otra con un nombre derivado: la identidad viaja en la ruta (`PUT /api/layouts/{id}`), el nombre es dato y renombrar no mueve la identidad | S1 | inline | ✔ L56 |
 
 ## Log
 
@@ -3971,3 +3972,146 @@ de layout de la tarjeta).
   en español aunque el panel esté en inglés: traducirlas exige un idioma por
   petición o un código de error en el protocolo, y no se ha inventado aquí. (3) Los
   nombres del catálogo de layouts son datos del usuario y no se traducen nunca.
+
+**L56 (T26: guardar un layout abierto reescribe su entrada, 2026-12-07):** el
+guardado del editor deja de inventarse la identidad del layout a partir del nombre.
+
+- **Reproducción, antes de tocar nada.** Servidor `serve --port 7399` con
+  `XDG_DATA_HOME` y `XDG_CONFIG_HOME` temporales, Chromium headless por el protocolo
+  DevTools a 1440×900 y un mando real por `/ws` (un `device_info` con
+  `layout: "racing"`) para que el panel tuviera tarjeta. Caso `default`, el que se
+  llama `Xbox`: la tarjeta abre el editor en `Xbox` con la marca `Editando` en
+  `default`, un clic en una celda, un clic en la fila `PD` de la paleta y `Guardar`.
+  Lo que salía: `POST /api/layouts` con `{"id":"xbox","name":"Xbox","areas":[…]}` y
+  `201`; `GET /api/layouts` después con **diez** entradas, la nueva `xbox|Xbox` al
+  lado de `default|Xbox`; `GET /api/layouts/default` con las áreas de serie —la
+  edición no había llegado ahí— y `GET /api/layouts/xbox` con la edición. `racing`
+  fue la excepción que engaña: su nombre en minúsculas es exactamente su propio
+  identificador, así que el mismo defecto escribía `racing` y no se notaba. Cuatro de
+  los nueve integrados sí se duplicaban: `default` → `xbox`, `arcade-dpad` →
+  `arcade-d-pad`, `fighter-dpad` → `fighter-d-pad` y `gameboy-dpad` →
+  `gameboy-d-pad`; los otros cinco tienen un nombre cuyo derivado coincide con su id.
+- **Causa.** `web/layout-builder.js:809` en el árbol anterior: el manejador de
+  `Guardar` hacía `const id = name.toLowerCase().replace(…, '-')…` e ignoraba el
+  `model.id` que el editor llevaba desde que se abrió. El nombre que entraba ahí
+  venía de `nameInput.value.trim() || t('builder.namePlaceholder')`, así que vaciar
+  el campo empujaba un identificador sacado de un texto traducido —`mi-layout` en
+  es-ES y `my-layout` en en—, que es la misma derivación con otro disfraz.
+- **Dos sitios más de la misma familia.** `selectLayout` hacía
+  `model.id = data.id || id` y `openLayoutEditor` (`web/admin.html`) entregaba el
+  cuerpo del fichero tal cual. El catálogo se indexa por el nombre de fichero (T10)
+  y un fichero de usuario cuyo `id` interno no coincida con su nombre está admitido a
+  propósito, así que ese layout se habría guardado en un identificador que la propia
+  ruta del layout contesta `404`.
+- **Qué es la identidad de un guardado.** Un layout abierto del catálogo guarda con
+  `PUT /api/layouts/{id}`: la identidad viaja en la ruta y el cuerpo es
+  `{name, areas}`, sin id. Crear sigue siendo `POST /api/layouts` con
+  `{id, name, areas}`, y el único layout que deriva un identificador del nombre es el
+  que no se ha guardado nunca, una vez. Un `PUT` de un id que el catálogo no puede
+  servir es un `404`: una edición no crea entradas, que sería el mismo accidente con
+  otra forma. Un fichero importado es fuente, no identidad: conserva su id sólo si el
+  catálogo ya lo sirve y, si no, se guarda como layout nuevo.
+- **El nombre es dato; renombrar no mueve la identidad.** Cambiar el campo reescribe
+  el mismo fichero con el nombre nuevo, sin crear nada al lado y sin tocar ninguna
+  otra entrada. En un layout que creó el usuario, el catálogo enseña el nombre nuevo;
+  en un identificador integrado sigue enseñando el de serie —la regla de T10 no se
+  toca—, mientras que `GET /api/layouts/{id}`, que es lo que leen el editor y el
+  móvil, sirve el nombre nuevo. Un nombre en blanco se rechaza (`400 El nombre del
+  layout no puede estar vacío`) en vez de sustituirse por el marcador del campo: con
+  el nombre como dato, esa sustitución sería renombrar por la espalda al vaciar una
+  caja.
+- **Servidor.** `layouts::is_valid_name` (el nombre no puede estar vacío, comprobado
+  también dentro de `save`, como ya se hacía con el id), `LayoutEdit` (el cuerpo de
+  una edición, sin id), la ruta `PUT` con su comprobación de catálogo, el aviso de
+  que el guardado tapa un integrado compartido con el `POST` y dos ayudantes
+  (`layout_refused`, `layout_not_saved`) para que las dos rutas de escritura
+  contesten con la misma forma y el mismo español.
+- **Tests nuevos y qué los pone rojos.** El rojo se observó en el árbol de `HEAD`
+  (`git archive` a un directorio temporal) con estos mismos ficheros de test y el
+  código anterior, compilado aparte: los cinco de `tests/layouts.rs` fallaban en
+  `405` frente a `200`/`400`, y los dos de `tests/assets.rs` en el marcador que
+  falta.
+  - `editing_a_catalogue_layout_rewrites_it_and_leaves_one_entry`: rojo con el árbol
+    anterior, `left: 405`, `right: 200` (la ruta de edición no existía) y rojo de
+    fondo mientras el guardado derive el id del nombre, porque la lista entera de
+    identificadores cambia al aparecer la copia.
+  - `a_new_layout_is_created_once_and_saved_again_into_the_same_entry`: rojo
+    (`405`), y rojo si el segundo guardado escribe otra entrada en vez de reescribir
+    la primera.
+  - `a_rename_keeps_the_identity_and_stores_the_new_name`: rojo (`405`) y rojo si un
+    renombrado crea `mi-racing` o si el nombre no se guarda; fija además que el
+    catálogo conserva el nombre de serie de un id integrado.
+  - `a_rename_of_a_created_layout_is_what_the_catalogue_shows`: rojo (`405`), rojo si
+    el renombrado escribe `otro-nombre`, y es el que fija que un layout creado sí
+    enseña el nombre nuevo en la lista.
+  - `a_rejected_save_leaves_the_catalogue_byte_identical`: rojo (`405`) en la ruta de
+    edición y rojo en el árbol anterior por el nombre en blanco, que allí contestaba
+    `201 Created` y dejaba el fichero escrito con `"name": "   "` (observado con un
+    test de una sola vez en el árbol base); compara los bytes de todos los ficheros y
+    el cuerpo del catálogo antes y después.
+  - `the_editor_saves_an_opened_layout_under_its_own_identity` (estáticos): rojo
+    mientras falte `const creating = !model.id`, la ruta con el id, el `PUT`, o
+    mientras el guardado derive el id del nombre; y rojo si la tarjeta deja de
+    entregar al editor el id de la entrada del catálogo.
+  - `the_editor_lists_the_catalogue_and_gives_one_layout_to_the_device` (existente):
+    sus marcadores del guardado pasan a la forma nueva (`JSON.stringify(draft)`) sin
+    perder ninguno de los que ya exigía.
+  - `admin_layout_control_opens_the_editor_and_the_picker_is_gone` (existente): el
+    marcador del traspaso pasa a `window.openBuilder({ ...data, id: entry.layout },
+    device)`. Ningún otro test se debilitó ni se borró.
+- **Comprobación diferencial.** El árbol base y este cambio, cada uno con su
+  binario, su `XDG_DATA_HOME` temporal y su puerto (7401 y 7399), recibieron las
+  mismas 16 peticiones de `POST`, `GET` y `DELETE` sobre layouts —creación válida,
+  id que recorre, id con mayúsculas, cuerpo sin campo, cuerpo que no es JSON, tapar
+  un integrado, lectura por id, borrado de un integrado, borrado inexistente,
+  borrado que recorre y tres listados—: estado y cuerpo **idénticos** una vez
+  normalizado el puerto, y el mismo fichero en disco. Lo único nuevo es la ruta de
+  edición.
+- **El editor, visto en el navegador.** Chromium headless por DevTools contra un
+  `serve` propio con `XDG_DATA_HOME` limpio y un mando real por `/ws`:
+  - (A) `default`/`Xbox` editado y guardado: el guardado sale como `PUT
+    /api/layouts/default` con `{"name":"Xbox","areas":[…]}` y sin id en el cuerpo; el
+    catálogo tiene las mismas nueve entradas que antes; `GET /api/layouts/default`
+    sirve la edición; en disco queda `default.json` y **no** hay `xbox.json`.
+  - (B) `racing` editado y guardado: `PUT /api/layouts/racing`, el catálogo no se
+    mueve y `GET /api/layouts/racing` trae el área cambiada.
+  - (C) `+ Nuevo layout` llamado `Arcade (D-Pad)`: `POST` con `id`
+    `arcade-d-pad`, una entrada más; al reabrirlo desde la barra lateral ofrece
+    `arcade-d-pad|Arcade (D-Pad)` y el segundo guardado, con un control más colocado,
+    sale como `PUT /api/layouts/arcade-d-pad` y el catálogo sigue con las mismas
+    entradas. Repetido con `Nuevo (Juego)`: `POST` una vez, `PUT` la segunda, y
+    `GET /api/layouts/nuevo-juego` con los dos controles colocados.
+  - (D) renombrar `arcade-d-pad` a `Mi Arcade`: `PUT` del mismo id y la lista pasa a
+    `arcade-d-pad|Mi Arcade`, sin entradas nuevas.
+  - (E) renombrar `racing` a `Mi Racing`: `PUT`, `GET /api/layouts/racing` contesta
+    `racing|Mi Racing` con las áreas que tenía, y la lista sigue diciendo
+    `racing|Racing`.
+  - (F) nombre en blanco en `shooter`: el `PUT` va con `"name":""`, el servidor
+    contesta `400` y el panel avisa `Error: El nombre del layout no puede estar
+    vacío`; el catálogo y `GET /api/layouts/shooter` quedan como estaban y el editor
+    sigue abierto.
+- **CSS y caché.** `./web/build-css.sh` deja la hoja en el mismo
+  `sha256=fae1b939f9a1325ee7c9ec9e720de526ed16c6c8987c81dabfda25097a552172`: este
+  cambio no añade ni quita ninguna utilidad y `git diff --stat web/styles.css` sale
+  vacío también después de escribir este registro. `CACHE_NAME` sube a `mando-v33`
+  porque cambian `layout-builder.js` y `admin.html`. `node --check` limpio en
+  `web/layout-builder.js`, `web/sw.js` y en el módulo en línea de `admin.html`
+  (extraído a un `.mjs` temporal). Nada de `#[allow]` nuevo, nada de `unsafe`.
+- **Verificación.** `cargo run -p xtask -- ci` en verde con **318 tests** (97
+  unitarios de `mando-server`; 12 de panel, 35 de estáticos, 8 de descubrimiento, 3
+  de `health`, 15 de layouts, 3 de logo, 2 de mandos, 3 de rumble, 9 de ajustes
+  globales, 6 de estado, 1 de avisos y 25 de WebSocket entre sus binarios de
+  integración; 24 de `mando-core`, 33 de `mando-input` y 42 de `mando-app`), con
+  `fmt --all --check` y `clippy --workspace --all-targets -- -D warnings` limpios.
+  Los 6 tests nuevos son los de arriba; los 312 anteriores siguen verdes. Servidor,
+  navegador y servidores de la diferencial se matan por PID exacto.
+- **Lo que queda dicho, no arreglado.** (1) Renombrar un layout integrado guarda el
+  nombre y lo sirve `GET /api/layouts/{id}`, pero la lista sigue enseñando el nombre
+  con el que se compiló, que es la regla de T10 y no se ha tocado aquí: cambiarla
+  mueve lo que el catálogo significa. (2) `POST` con el id de un integrado sigue
+  tapándolo a propósito —así se clona uno de serie—; lo que ya no ocurre es que el
+  editor llegue ahí por accidente. (3) Las áreas se guardan literales: no se valida
+  que un código de control exista, porque el servidor no tiene esa lista y
+  duplicarla sería una segunda fuente de verdad; lo que se rechaza es el nombre
+  vacío, el id imposible y el cuerpo que falta, y todo rechazo deja el catálogo byte
+  a byte igual.

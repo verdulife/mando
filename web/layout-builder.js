@@ -614,13 +614,16 @@ export function openBuilder(existing, device) {
 
   // Choosing an entry loads it into the editor: the same three fields the save
   // writes, from the same route the phone reads, so what is edited is what the
-  // device would render.
+  // device would render. The identity is the entry that was chosen, never the `id`
+  // the file happens to carry inside: the catalogue keys on the file name, so a file
+  // whose content id differs would otherwise save itself somewhere the catalogue
+  // answers with a `404`.
   async function selectLayout(id) {
     try {
       const res = await fetch(`/api/layouts/${encodeURIComponent(id)}`)
       if (!res.ok) throw new Error('layout')
       const data = await res.json()
-      model.id = data.id || id
+      model.id = id
       model.name = data.name || ''
       model.areas = Array.isArray(data.areas) && data.areas.length === 6
         ? [...data.areas]
@@ -707,7 +710,11 @@ export function openBuilder(existing, device) {
         const text = await file.text()
         const data = JSON.parse(text)
         if (data.areas && Array.isArray(data.areas) && data.areas.length === 6) {
-          model.id = data.id || ''
+          // An imported file is a source, not an identity: it keeps its id only when
+          // the catalogue already serves that entry, so an import either restores it
+          // or becomes a new layout when it is saved. Adopting an id nobody serves
+          // would be the same accident as deriving one from the name.
+          model.id = savedLayouts.some(layout => layout.id === data.id) ? data.id : ''
           model.name = data.name || ''
           model.areas = data.areas
           if (nameInput) nameInput.value = model.name
@@ -804,20 +811,33 @@ export function openBuilder(existing, device) {
     const btnSave = document.createElement('button')
     btnSave.textContent = t('builder.save')
     btnSave.style.cssText = 'padding:6px 14px;font-size:12px;border-radius:6px;border:none;background:#4c9aff;color:#fff;cursor:pointer;font-weight:600'
+    // The identity of a save is the entry the editor opened. A layout that has one is
+    // rewritten where it lives — `PUT /api/layouts/{id}`, the id in the path — and the
+    // only layout that invents an identity is the one that has never been saved, once,
+    // from the name it is given. The name itself is data: a rename rewrites the same
+    // entry, so saving never leaves a second copy beside the first.
+    function derivedId(name) {
+      return name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'mi-layout'
+    }
     btnSave.addEventListener('click', async () => {
-      const name = nameInput.value.trim() || t('builder.namePlaceholder')
-      const id = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'mi-layout'
-      const res = await fetch('/api/layouts', {
-        method: 'POST',
+      const name = nameInput.value.trim()
+      const creating = !model.id
+      const path = creating ? '/api/layouts' : `/api/layouts/${encodeURIComponent(model.id)}`
+      const draft = creating ? { id: derivedId(name), name, areas: model.areas } : { name, areas: model.areas }
+      const res = await fetch(path, {
+        method: creating ? 'POST' : 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id, name, areas: model.areas })
+        body: JSON.stringify(draft)
       })
+      const data = await res.json().catch(() => null)
       if (res.ok) {
+        // The identity the server confirmed is the one this editor holds, so a save
+        // after reopening updates the entry instead of creating another one.
+        if (data && data.id) model.id = data.id
         closing()
         if (typeof window._refreshLayouts === 'function') window._refreshLayouts()
       } else {
-        const err = await res.json()
-        alert(t('builder.saveError', { message: err.error || t('builder.unknownError') }))
+        alert(t('builder.saveError', { message: (data && data.error) || t('builder.unknownError') }))
       }
     })
     const btnUse = document.createElement('button')

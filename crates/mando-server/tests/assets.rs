@@ -1318,8 +1318,8 @@ async fn admin_layout_control_opens_the_editor_and_the_picker_is_gone() {
             "'aria-haspopup', 'dialog'",
             "async function openLayoutEditor(entry)",
             "const device = { playerId: entry.playerId, layout: entry.layout }",
-            "window.openBuilder(await res.json(), device)",
             "window.openBuilder(null, device)",
+            "window.openBuilder({ ...data, id: entry.layout }, device)",
             "() => openLayoutEditor(entry)",
         ],
     );
@@ -1776,7 +1776,8 @@ async fn the_editor_lists_the_catalogue_and_gives_one_layout_to_the_device() {
 
     // Everything the editor already did keeps working unchanged: import, export,
     // the drop of a palette chip, the code applied to the selected area, and the
-    // save that creates a layout and asks the panel to repaint.
+    // save that asks the panel to repaint. The save's own identity rule has its test
+    // below (`the_editor_saves_an_opened_layout_under_its_own_identity`).
     must_carry(
         &editor,
         "the editor's own actions must survive the three zones",
@@ -1788,10 +1789,55 @@ async fn the_editor_lists_the_catalogue_and_gives_one_layout_to_the_device() {
             "function applyCode(code)",
             "e.dataTransfer.setData('text/plain', code)",
             "model.areas = matrixToAreas(m)",
-            "method: 'POST'",
-            "body: JSON.stringify({ id, name, areas: model.areas })",
+            "JSON.stringify(draft)",
             "window._refreshLayouts",
         ],
+    );
+}
+
+/// Red in the tree this change fixes, where the save path built the identifier out
+/// of the name field (`name.toLowerCase()…`) and posted it in the body: the panel
+/// opened `default`, named `Xbox`, and saving wrote `xbox.json` — a second entry
+/// beside the one that was open, which stayed untouched. Green only when a save
+/// that has an identity addresses it in the path and the only derived identifier
+/// belongs to a layout that has never been saved.
+#[tokio::test]
+async fn the_editor_saves_an_opened_layout_under_its_own_identity() {
+    let editor = get("/layout-builder.js").await;
+    assert_eq!(editor.status, StatusCode::OK);
+    let editor = editor.text();
+
+    // An opened layout is rewritten where it lives: the id travels in the path, so
+    // a save cannot invent a second entry out of the name.
+    must_carry(
+        &editor,
+        "an opened layout must be saved under its own identity",
+        &[
+            "const creating = !model.id",
+            "`/api/layouts/${encodeURIComponent(model.id)}`",
+            "method: creating ? 'POST' : 'PUT'",
+            "creating ? { id: derivedId(name), name, areas: model.areas } : { name, areas: model.areas }",
+        ],
+    );
+    // The name is data, and it is never turned into an identifier for a layout that
+    // already has one: that derivation is what created the copies.
+    assert!(
+        !editor.contains("const id = name.toLowerCase()"),
+        "the save path must not derive the identity from the name field"
+    );
+    // The editor holds a catalogue entry's identity, not the `id` the file carries
+    // inside: the catalogue keys on the file name.
+    must_carry(
+        &editor,
+        "a chosen entry keeps the catalogue's identity",
+        &["model.id = id\n", "layout.id === data.id) ? data.id : ''"],
+    );
+    let page = get("/admin").await;
+    assert_eq!(page.status, StatusCode::OK);
+    must_carry(
+        &page.text(),
+        "the card hands the editor the entry it opened",
+        &["window.openBuilder({ ...data, id: entry.layout }, device)"],
     );
 }
 

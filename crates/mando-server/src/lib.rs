@@ -34,7 +34,7 @@ use tracing::{debug, info, warn};
 use crate::admin::{AdminChannel, PadEvent};
 use crate::config::{ConfigStore, Defaults, DefaultsChange, Remembered, supports_language};
 use crate::discovery::{Announcement, Publication, Publisher};
-use crate::layouts::{LayoutDraft, LayoutSummary};
+use crate::layouts::{LayoutDraft, LayoutEdit, LayoutSummary};
 use crate::session::{
     ClientSummary, NAME_NOT_SAVED, NAME_WITHOUT_DEVICE, Session, SessionManager, clean_name,
 };
@@ -400,7 +400,10 @@ fn build_router(shared: &Shared) -> Router {
             get(get_settings).post(update_global_settings),
         )
         .route("/api/layouts", get(list_layouts).post(save_layout))
-        .route("/api/layouts/{id}", get(get_layout).delete(delete_layout))
+        .route(
+            "/api/layouts/{id}",
+            get(get_layout).put(update_layout).delete(delete_layout),
+        )
         .route("/api/qr", get(qr_code))
         .route("/ws", get(websocket_upgrade))
         .route("/ws/admin", get(admin_websocket_upgrade))
@@ -517,35 +520,33 @@ fn layout_not_found() -> Response {
         .into_response()
 }
 
+/// The `400` the layout writes answer with when the request itself is refused, in
+/// the same shape the panel reads (`err.error`).
+fn layout_refused(message: &str) -> Response {
+    (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response()
+}
+
 /// Body of a layout write, in the shape `web/layout-builder.js` posts.
 async fn save_layout(
     State(shared): State<Shared>,
     body: Result<Json<LayoutDraft>, JsonRejection>,
 ) -> Response {
     let Ok(Json(draft)) = body else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "Body inválido" })),
-        )
-            .into_response();
+        return layout_refused("Body inválido");
     };
     if !layouts::is_valid_id(&draft.id) {
         warn!(id = %draft.id, "identificador de layout rechazado");
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "Identificador de layout inválido" })),
-        )
-            .into_response();
+        return layout_refused("Identificador de layout inválido");
+    }
+    if !layouts::is_valid_name(&draft.name) {
+        warn!(id = %draft.id, "nombre de layout rechazado");
+        return layout_refused(BLANK_LAYOUT_NAME);
     }
 
     let directory = lock(&shared).layouts_directory.clone();
     let Some(directory) = directory else {
         warn!(id = %draft.id, "sin directorio de layouts donde guardar");
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "No se pudo guardar el layout" })),
-        )
-            .into_response();
+        return layout_not_saved();
     };
 
     match layouts::save(&directory, &draft) {
@@ -567,11 +568,79 @@ async fn save_layout(
         }
         Err(error) => {
             warn!(id = %draft.id, %error, "no se pudo guardar el layout");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": "No se pudo guardar el layout" })),
-            )
-                .into_response()
+            layout_not_saved()
+        }
+    }
+}
+
+/// The message both write routes use for a name that carries nothing, in Spanish
+/// like every phrase the server says.
+const BLANK_LAYOUT_NAME: &str = "El nombre del layout no puede estar vacío";
+
+/// The `500` both write routes answer with when the file cannot be written.
+fn layout_not_saved() -> Response {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({ "error": "No se pudo guardar el layout" })),
+    )
+        .into_response()
+}
+
+/// Saves an edit over the entry the path names — `PUT /api/layouts/{id}`.
+///
+/// The identity of a save is the entry the editor opened, and that entry is here in
+/// the path: the body carries the name and the areas, never an identifier. A name
+/// is data, so renaming rewrites this very file and creates nothing beside it.
+///
+/// An edit of an identifier the catalogue cannot serve is a `404`: creating entries
+/// is `POST`'s job, and letting an edit create one is the same accident — a derived
+/// identifier materialising as a second layout — in another shape.
+async fn update_layout(
+    State(shared): State<Shared>,
+    Path(id): Path<String>,
+    body: Result<Json<LayoutEdit>, JsonRejection>,
+) -> Response {
+    let Ok(Json(edit)) = body else {
+        return layout_refused("Body inválido");
+    };
+    if !layouts::is_valid_id(&id) {
+        warn!(%id, "identificador de layout rechazado");
+        return layout_refused("Identificador de layout inválido");
+    }
+    if !layouts::is_valid_name(&edit.name) {
+        warn!(%id, "nombre de layout rechazado");
+        return layout_refused(BLANK_LAYOUT_NAME);
+    }
+
+    let directory = lock(&shared).layouts_directory.clone();
+    let Some(directory) = directory else {
+        warn!(%id, "sin directorio de layouts donde guardar");
+        return layout_not_saved();
+    };
+    if !layouts::exists(Some(&directory), &id) {
+        debug!(%id, "layout no encontrado");
+        return layout_not_found();
+    }
+
+    let draft = LayoutDraft {
+        id: id.clone(),
+        name: edit.name,
+        areas: edit.areas,
+    };
+    match layouts::save(&directory, &draft) {
+        Ok(()) => {
+            if layouts::is_builtin(&id) {
+                warn!(
+                    %id,
+                    "el layout guardado tapa el integrado con el mismo identificador"
+                );
+            }
+            info!(%id, "layout actualizado");
+            (StatusCode::OK, Json(json!({ "success": true, "id": id }))).into_response()
+        }
+        Err(error) => {
+            warn!(%id, %error, "no se pudo guardar el layout");
+            layout_not_saved()
         }
     }
 }

@@ -78,6 +78,20 @@ pub struct LayoutDraft {
     pub areas: Vec<String>,
 }
 
+/// A layout edit, addressed by its route: `PUT /api/layouts/{id}`.
+///
+/// The identifier is deliberately **not** in this body. An edit rewrites the entry
+/// the editor opened, and that entry is the one the path names; carrying the id in
+/// the body is how a save ends up keyed on something derived from the name, which
+/// writes a second entry beside the first instead of updating it.
+#[derive(Debug, Deserialize)]
+pub struct LayoutEdit {
+    /// Human readable name shown in the admin panel; a rename rides on this field.
+    pub name: String,
+    /// CSS grid template rows, stored verbatim.
+    pub areas: Vec<String>,
+}
+
 /// A layout as it is written to disk: the same three fields the draft carries.
 ///
 /// The `id` is stored inside the file too, because the editor exports the body
@@ -148,15 +162,25 @@ pub fn is_builtin(id: &str) -> bool {
 /// parses the body and a half-written layout would break the phone, so the bytes
 /// are produced in memory first.
 ///
+/// The name is validated too, for the same reason the id is checked twice: an entry
+/// without a name is one the panel cannot show, and a save that invented a name
+/// would be renaming the layout behind the reader's back.
+///
 /// # Errors
 ///
-/// Returns the validation error for an unusable identifier and the underlying
-/// I/O error when the directory or the file cannot be written.
+/// Returns the validation error for an unusable identifier or a blank name, and the
+/// underlying I/O error when the directory or the file cannot be written.
 pub fn save(directory: &Path, draft: &LayoutDraft) -> io::Result<()> {
     if !is_valid_id(&draft.id) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "identificador de layout inválido",
+        ));
+    }
+    if !is_valid_name(&draft.name) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "el nombre del layout no puede estar vacío",
         ));
     }
     let contents = serde_json::to_vec_pretty(&StoredLayout {
@@ -239,6 +263,18 @@ pub fn is_valid_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
+
+/// Whether `name` is usable as the label of a catalogue entry.
+///
+/// The name is data now — the identity of a saved layout is the entry the editor
+/// opened, not a slug of the field — so a blank one has to be refused instead of
+/// being replaced by a placeholder. Substituting a placeholder is what made the
+/// save path derive an identifier out of a translated string, and it would silently
+/// rename an existing layout the moment someone cleared the field.
+#[must_use]
+pub fn is_valid_name(name: &str) -> bool {
+    !name.trim().is_empty()
 }
 
 /// Turns embedded `(file name, bytes)` pairs into summaries ordered by id.

@@ -452,14 +452,17 @@
     // opens on the layout this device is using, so the list starts with that one
     // marked as in use and "Usar en este mando" cannot be pressed until the choice
     // moves away from it. `openBuilder` takes `{id, name, areas}` — the shape
-    // `/api/layouts/:id` answers with — and the pad it belongs to.
+    // `/api/layouts/:id` answers with — and the pad it belongs to. The identity is the
+    // entry the card names: the catalogue keys on the file name, so a file that
+    // carries a different `id` inside must not hand that one to the editor.
     async function openLayoutEditor(entry) {
       const device = { playerId: entry.playerId, layout: entry.layout };
       if (!entry.layout) { window.openBuilder(null, device); return; }
       try {
         const res = await fetch(`/api/layouts/${encodeURIComponent(entry.layout)}`);
         if (!res.ok) throw new Error('layout');
-        window.openBuilder(await res.json(), device);
+        const data = await res.json();
+        window.openBuilder({ ...data, id: entry.layout }, device);
       } catch {
         window.openBuilder(null, device);
       }
