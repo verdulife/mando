@@ -296,12 +296,22 @@ async fn a_stalled_release_probe_never_holds_the_panel_request() {
     let body = diagnose(&app).await;
     assert_eq!(body["checks"][7]["name"], "versión", "{body}");
     assert_eq!(body["checks"][7]["outcome"], "warn", "{body}");
+    // What this test is really about: the version check must never decide the
+    // verdict. Asserting that the whole machine is ready would make the test depend
+    // on the machine — a CI runner without the `uinput` module loaded is blocking for
+    // reasons that have nothing to do with a stalled probe, and the assertion then
+    // fails while the behaviour under test is perfectly correct. So the verdict is
+    // compared with the verdict the other seven checks alone produce.
+    let checks = body["checks"].as_array().expect("the checks are a list");
+    let others_fail = checks
+        .iter()
+        .take(7)
+        .any(|check| check["outcome"] == "fail");
+    let text = body["text"].as_str().expect("the report carries text");
+    let says_blocking = text.ends_with(diagnostics::BLOCKING);
     assert_eq!(
-        body["text"]
-            .as_str()
-            .map(|text| text.ends_with(diagnostics::READY)),
-        Some(true),
-        "a machine without an answer is still a machine Mando runs on: {body}"
+        says_blocking, others_fail,
+        "the version check must not change the verdict, whatever it answers: {body}"
     );
 }
 
