@@ -1,10 +1,14 @@
-//! Persisted settings: the default layout and what each device chose last.
+//! Persisted settings: the global defaults and what each device chose last.
 //!
 //! The file lives at `$XDG_CONFIG_HOME/mando/config.toml`, falling back to
-//! `~/.config/mando/config.toml`, and holds two things:
+//! `~/.config/mando/config.toml`, and holds the global defaults and what each
+//! device chose last:
 //!
 //! ```toml
 //! default_layout = "default"
+//! language = "es-ES"
+//! sound_enabled = true
+//! vibration_enabled = true
 //!
 //! [devices]
 //! "3f2a91c0d4e5b607" = "racing"
@@ -13,6 +17,12 @@
 //! layout = "shooter"
 //! name = "Salón"
 //! ```
+//!
+//! The four top-level keys are the global defaults: what a device that remembers
+//! nothing receives when it connects, and the language the admin panel speaks.
+//! Every one of them is optional, so a file written before they existed loads
+//! unchanged and keeps working: `es-ES`, sound and vibration on, and the layout
+//! the file already names.
 //!
 //! A device that never got a custom name keeps the original short form, so an
 //! existing file loads unchanged and stays byte-identical until its owner renames
@@ -50,15 +60,82 @@ pub const FILE_NAME: &str = "config.toml";
 /// Layout handed to a device the file knows nothing about.
 pub const DEFAULT_LAYOUT: &str = "default";
 
+/// Language the admin panel speaks when nothing else is stored.
+pub const DEFAULT_LANGUAGE: &str = "es-ES";
+
+/// The languages the panel is translated into.
+///
+/// A closed set: a value outside it is refused by the settings route and
+/// normalised to [`DEFAULT_LANGUAGE`] when it is read from a file, because the
+/// dictionary has no third column to fall back to.
+pub const LANGUAGES: [&str; 2] = [DEFAULT_LANGUAGE, "en"];
+
+/// Whether `language` is one of [`LANGUAGES`].
+#[must_use]
+pub fn supports_language(language: &str) -> bool {
+    LANGUAGES.contains(&language)
+}
+
 /// Everything the file holds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Config {
     /// Layout for a device that has none remembered.
     #[serde(default = "default_layout_name")]
     default_layout: String,
+    /// Language of the admin panel.
+    #[serde(default = "default_language_name")]
+    language: String,
+    /// Whether a device that remembers nothing gets key feedback sounds.
+    #[serde(default = "enabled")]
+    sound_enabled: bool,
+    /// Whether a device that remembers nothing gets haptic feedback.
+    #[serde(default = "enabled")]
+    vibration_enabled: bool,
     /// Fingerprint of a device mapped to what it chose and how it is called.
     #[serde(default)]
     devices: BTreeMap<String, DeviceEntry>,
+}
+
+/// The values a device that remembers nothing receives.
+///
+/// Read once per connection, at the moment the client joins: a default changed
+/// while a pad is on screen only affects the next one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Defaults {
+    /// Layout the device renders.
+    pub layout: String,
+    /// Whether it starts with key feedback sounds on.
+    pub sound_enabled: bool,
+    /// Whether it starts with haptic feedback on.
+    pub vibration_enabled: bool,
+}
+
+impl Defaults {
+    /// The built-in defaults, with the layout named by the caller.
+    #[must_use]
+    pub fn with_layout(layout: &str) -> Self {
+        Self {
+            layout: layout.to_owned(),
+            sound_enabled: true,
+            vibration_enabled: true,
+        }
+    }
+}
+
+/// What one write of the global settings asks to change.
+///
+/// Every field is optional: the panel sends only what the user touched, and a
+/// field the patch omits keeps its stored value.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DefaultsChange {
+    /// Language the panel speaks, from [`LANGUAGES`].
+    pub language: Option<String>,
+    /// Global default for key feedback sounds.
+    pub sound_enabled: Option<bool>,
+    /// Global default for haptic feedback.
+    pub vibration_enabled: Option<bool>,
+    /// Layout handed to a device with none remembered.
+    pub layout: Option<String>,
 }
 
 /// What the file remembers about one device.
@@ -151,10 +228,23 @@ fn default_layout_name() -> String {
     DEFAULT_LAYOUT.to_owned()
 }
 
+/// The language an absent `language` key means.
+fn default_language_name() -> String {
+    DEFAULT_LANGUAGE.to_owned()
+}
+
+/// The value an absent switch means: both feedbacks are on in a fresh install.
+const fn enabled() -> bool {
+    true
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
             default_layout: default_layout_name(),
+            language: default_language_name(),
+            sound_enabled: enabled(),
+            vibration_enabled: enabled(),
             devices: BTreeMap::new(),
         }
     }
@@ -166,10 +256,18 @@ impl Config {
     /// An empty `default_layout` is normalised to [`DEFAULT_LAYOUT`] instead of
     /// being kept: it would otherwise be requested as `/api/layouts/` and answer
     /// `404`, leaving the phone with no layout at all.
+    ///
+    /// A `language` the dictionary cannot speak is normalised to
+    /// [`DEFAULT_LANGUAGE`] for the same class of reason: the panel would have no
+    /// column to read and would fall back anyway, so the file is not left claiming
+    /// a setting that cannot be applied. The rest of the file is kept.
     fn from_toml(text: &str) -> Result<Self, toml::de::Error> {
         let mut config: Self = toml::from_str(text)?;
         if config.default_layout.is_empty() {
             config.default_layout = default_layout_name();
+        }
+        if !supports_language(&config.language) {
+            config.language = default_language_name();
         }
         Ok(config)
     }
@@ -183,6 +281,63 @@ impl Config {
     #[must_use]
     pub fn default_layout(&self) -> &str {
         &self.default_layout
+    }
+
+    /// The language of the admin panel.
+    #[must_use]
+    pub fn language(&self) -> &str {
+        &self.language
+    }
+
+    /// Whether a device that remembers nothing gets key feedback sounds.
+    #[must_use]
+    pub const fn sound_enabled(&self) -> bool {
+        self.sound_enabled
+    }
+
+    /// Whether a device that remembers nothing gets haptic feedback.
+    #[must_use]
+    pub const fn vibration_enabled(&self) -> bool {
+        self.vibration_enabled
+    }
+
+    /// The values a device that remembers nothing receives.
+    #[must_use]
+    pub fn defaults(&self) -> Defaults {
+        Defaults {
+            layout: self.default_layout.clone(),
+            sound_enabled: self.sound_enabled,
+            vibration_enabled: self.vibration_enabled,
+        }
+    }
+
+    /// Applies one change to the global defaults.
+    fn apply_defaults(&mut self, change: DefaultsChange) -> bool {
+        let before = (
+            self.default_layout.clone(),
+            self.language.clone(),
+            self.sound_enabled,
+            self.vibration_enabled,
+        );
+        if let Some(layout) = change.layout {
+            self.default_layout = layout;
+        }
+        if let Some(language) = change.language {
+            self.language = language;
+        }
+        if let Some(enabled) = change.sound_enabled {
+            self.sound_enabled = enabled;
+        }
+        if let Some(enabled) = change.vibration_enabled {
+            self.vibration_enabled = enabled;
+        }
+        before
+            != (
+                self.default_layout.clone(),
+                self.language.clone(),
+                self.sound_enabled,
+                self.vibration_enabled,
+            )
     }
 
     /// The layout remembered for `fingerprint`, if any.
@@ -326,6 +481,54 @@ impl ConfigStore {
     #[must_use]
     pub fn default_layout(&self) -> &str {
         self.config.default_layout()
+    }
+
+    /// The language of the admin panel.
+    #[must_use]
+    pub fn language(&self) -> &str {
+        self.config.language()
+    }
+
+    /// Whether a device that remembers nothing gets key feedback sounds.
+    #[must_use]
+    pub const fn sound_enabled(&self) -> bool {
+        self.config.sound_enabled()
+    }
+
+    /// Whether a device that remembers nothing gets haptic feedback.
+    #[must_use]
+    pub const fn vibration_enabled(&self) -> bool {
+        self.config.vibration_enabled()
+    }
+
+    /// The values a device that remembers nothing receives.
+    #[must_use]
+    pub fn defaults(&self) -> Defaults {
+        self.config.defaults()
+    }
+
+    /// Applies one change to the global defaults and writes the file.
+    ///
+    /// The write is all or nothing: a failure restores the previous values in
+    /// memory and returns the error, so a panel that was answered with an error is
+    /// not running on a setting the file does not hold. A change that asks for what
+    /// is already there does not touch the disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns the write error of the config file.
+    pub fn update_defaults(&mut self, change: DefaultsChange) -> io::Result<bool> {
+        let previous = self.config.clone();
+        if !self.config.apply_defaults(change) {
+            return Ok(false);
+        }
+        match self.save() {
+            Ok(()) => Ok(true),
+            Err(error) => {
+                self.config = previous;
+                Err(error)
+            }
+        }
     }
 
     /// The layout remembered for `fingerprint`, if any.
@@ -981,5 +1184,149 @@ mod tests {
             .expect("a clean save");
         let reloaded = ConfigStore::load(Some(scratch.path.clone()));
         assert_eq!(reloaded.name_for("abc"), Some("Salón"));
+    }
+
+    #[test]
+    fn the_global_defaults_round_trip_through_the_file() {
+        // Red environment: write the new keys into memory only, or serialize them
+        // after `[devices]`, and the reload answers the built-in values — the panel
+        // would show a language and two switches that a restart forgets.
+        let scratch = Scratch::new();
+        let mut store = ConfigStore::load(Some(scratch.path.clone()));
+
+        assert!(
+            store
+                .update_defaults(DefaultsChange {
+                    language: Some("en".to_owned()),
+                    sound_enabled: Some(false),
+                    vibration_enabled: Some(false),
+                    layout: Some("racing".to_owned()),
+                })
+                .expect("the config file")
+        );
+
+        let reloaded = ConfigStore::load(Some(scratch.path.clone()));
+        assert_eq!(reloaded.language(), "en");
+        assert!(!reloaded.sound_enabled());
+        assert!(!reloaded.vibration_enabled());
+        assert_eq!(reloaded.default_layout(), "racing");
+
+        // And a new device reads them as one value.
+        assert_eq!(
+            reloaded.defaults(),
+            Defaults {
+                layout: "racing".to_owned(),
+                sound_enabled: false,
+                vibration_enabled: false,
+            }
+        );
+
+        let contents = scratch.contents();
+        for line in [
+            r#"language = "en""#,
+            "sound_enabled = false",
+            "vibration_enabled = false",
+            r#"default_layout = "racing""#,
+        ] {
+            assert!(contents.contains(line), "{line} is missing from {contents}");
+        }
+        // The values have to come before the tables, or the file stops being TOML.
+        let devices = contents.find("[devices]").unwrap_or(contents.len());
+        assert!(
+            contents.find("sound_enabled").unwrap_or(usize::MAX) < devices,
+            "every global default must be written above the device tables: {contents}"
+        );
+    }
+
+    #[test]
+    fn a_file_without_the_new_keys_loads_with_spanish_and_both_feedback_on() {
+        // This is the compatibility promise for every install that predates the
+        // settings modal. Red environment: make the new fields required (or default
+        // them to `false`) and this file either fails to load or hands a new device
+        // a silent, still pad.
+        let scratch = Scratch::new();
+        scratch.write("default_layout = \"racing\"\n\n[devices]\nabc = \"shooter\"\n");
+
+        let store = ConfigStore::load(Some(scratch.path.clone()));
+
+        assert_eq!(store.language(), DEFAULT_LANGUAGE);
+        assert!(store.sound_enabled());
+        assert!(store.vibration_enabled());
+        assert_eq!(store.default_layout(), "racing");
+        assert_eq!(store.layout_for("abc"), Some("shooter"));
+
+        // The file is not rewritten on load: an install that never opens the panel
+        // keeps the file it had.
+        assert_eq!(
+            scratch.contents(),
+            "default_layout = \"racing\"\n\n[devices]\nabc = \"shooter\"\n"
+        );
+    }
+
+    #[test]
+    fn a_language_the_dictionary_cannot_speak_falls_back_to_spanish() {
+        // Red environment: keep whatever the file says and the panel asks the
+        // module for a column that does not exist, so every string on screen is a
+        // bare key.
+        let scratch = Scratch::new();
+        scratch.write("language = \"fr\"\n");
+
+        let store = ConfigStore::load(Some(scratch.path.clone()));
+        assert_eq!(store.language(), DEFAULT_LANGUAGE);
+    }
+
+    #[test]
+    fn a_failed_write_of_the_global_defaults_keeps_the_previous_values() {
+        // Red environment: apply the change before saving without restoring it on a
+        // failure and the panel is served a default the file never held — the next
+        // restart silently undoes what the answer promised.
+        let scratch = Scratch::new();
+        let mut store = ConfigStore::load(Some(scratch.path.clone()));
+        store
+            .update_defaults(DefaultsChange {
+                language: Some("en".to_owned()),
+                ..DefaultsChange::default()
+            })
+            .expect("the first save");
+        let previous = scratch.contents();
+
+        let recorder = RecordingWriter {
+            fails: true,
+            ..RecordingWriter::default()
+        };
+        let mut failing = ConfigStore::load_with(Some(scratch.path.clone()), Arc::new(recorder));
+        assert!(
+            failing
+                .update_defaults(DefaultsChange {
+                    sound_enabled: Some(false),
+                    ..DefaultsChange::default()
+                })
+                .is_err()
+        );
+
+        assert_eq!(scratch.contents(), previous, "the file must not change");
+        assert!(failing.sound_enabled(), "the memory goes back as well");
+        assert_eq!(failing.language(), "en");
+    }
+
+    #[test]
+    fn a_change_that_asks_for_what_is_already_there_does_not_touch_the_file() {
+        let scratch = Scratch::new();
+        let recorder = RecordingWriter::default();
+        let mut store =
+            ConfigStore::load_with(Some(scratch.path.clone()), Arc::new(recorder.clone()));
+
+        assert!(
+            !store
+                .update_defaults(DefaultsChange {
+                    language: Some(DEFAULT_LANGUAGE.to_owned()),
+                    sound_enabled: Some(true),
+                    vibration_enabled: Some(true),
+                    layout: Some(DEFAULT_LAYOUT.to_owned()),
+                })
+                .expect("no write needed")
+        );
+        assert!(recorder.written.lock().unwrap().is_empty());
+        assert!(!scratch.file().exists());
     }
 }

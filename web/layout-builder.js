@@ -1,4 +1,5 @@
 import { buildLayout, createComponent } from './components/grid-engine.js'
+import { t } from './i18n.js'
 import './components/mando-button.js'
 import './components/mando-joystick.js'
 import './components/mando-pad.js'
@@ -41,7 +42,7 @@ export function openBuilder(existing, device) {
   overlay.id = 'builder-overlay'
   overlay.setAttribute('role', 'dialog')
   overlay.setAttribute('aria-modal', 'true')
-  overlay.setAttribute('aria-label', 'Editor de layouts')
+  overlay.setAttribute('aria-label', t('builder.title'))
   overlay.style.cssText = `position:fixed;inset:0;z-index:1000;background:rgba(0,0,0,0.65);display:flex;padding:${OUTER_MARGIN}px;overflow:auto`
 
   // The catalogue `/api/layouts` lists: `{id, name}`, nothing else. The body of one
@@ -66,9 +67,10 @@ export function openBuilder(existing, device) {
   }
   activeClose = closing
 
-  // What the palette chips and the stage caption say: the short code is the
-  // identity, this is the name a person reads.
-  const TITLES = { PD: 'D-Pad', AY: 'ABXY', AB: 'A+B', ABX: 'ABX', BA: 'Botón A', BB: 'Botón B', BX: 'Botón X', BY: 'Botón Y', LT: 'Gatillo Izquierdo', LB: 'Hombro Izquierdo', RB: 'Hombro Derecho', RT: 'Gatillo Derecho', L3: 'Pulsar Joystick Izquierdo', R3: 'Pulsar Joystick Derecho', SE: 'SELECT', ST: 'START', LS: 'Joystick Izquierdo', RS: 'Joystick Derecho' }
+  // What each palette row reads: the short code is the identity, and these are the
+  // dictionary keys of the name a person reads. The editor is translated like the
+  // rest of the panel, so the control names live in the one dictionary.
+  const TITLES = { PD: 'control.dpad', AY: 'control.abxy', AB: 'control.aPlusB', ABX: 'control.abx', BA: 'control.buttonA', BB: 'control.buttonB', BX: 'control.buttonX', BY: 'control.buttonY', LT: 'control.triggerLeft', LB: 'control.bumperLeft', RB: 'control.bumperRight', RT: 'control.triggerRight', L3: 'control.stickLeftPress', R3: 'control.stickRightPress', SE: 'control.select', ST: 'control.start', LS: 'control.stickLeft', RS: 'control.stickRight' }
 
   function emptyModel() {
     const row = '-- '.repeat(11) + '--'
@@ -446,8 +448,8 @@ export function openBuilder(existing, device) {
     remove.type = 'button'
     remove.id = 'builder-delete-area'
     remove.className = 'builder-delete'
-    remove.title = 'Borrar esta área'
-    remove.setAttribute('aria-label', 'Borrar esta área')
+    remove.title = t('builder.deleteArea')
+    remove.setAttribute('aria-label', t('builder.deleteArea'))
     remove.textContent = '🗑'
     remove.style.top = `${Math.round(r * cellH - 9)}px`
     remove.style.left = `${Math.round(Math.min((c + w) * cellW - 9, container.offsetWidth - 18))}px`
@@ -505,7 +507,7 @@ export function openBuilder(existing, device) {
     const row = document.createElement('div')
     row.className = 'builder-palette-entry'
     row.draggable = true
-    row.title = TITLES[code] || code
+    row.title = t(TITLES[code] || code)
     row.setAttribute('data-palette-code', code)
 
     const drawing = document.createElement('span')
@@ -526,7 +528,7 @@ export function openBuilder(existing, device) {
     short.textContent = code
     const name = document.createElement('span')
     name.className = 'builder-palette-name'
-    name.textContent = TITLES[code] || code
+    name.textContent = t(TITLES[code] || code)
     text.append(short, name)
     row.append(drawing, text)
 
@@ -565,14 +567,14 @@ export function openBuilder(existing, device) {
     if (host && layout.id === host.layout) {
       const using = document.createElement('span')
       using.className = 'builder-mark-using'
-      using.textContent = 'En uso'
+      using.textContent = t('builder.inUse')
       marks.appendChild(using)
       entry.setAttribute('aria-current', 'true')
     }
     if (layout.id === model.id) {
       const editing = document.createElement('span')
       editing.className = 'builder-mark-editing'
-      editing.textContent = 'Editando'
+      editing.textContent = t('builder.editing')
       marks.appendChild(editing)
       entry.setAttribute('data-editing', 'true')
     }
@@ -590,7 +592,7 @@ export function openBuilder(existing, device) {
     if (savedLayouts.length === 0) {
       const empty = document.createElement('p')
       empty.className = 'builder-layouts-empty'
-      empty.textContent = 'No hay layouts guardados.'
+      empty.textContent = t('builder.empty')
       list.appendChild(empty)
     }
     paintUseButton()
@@ -624,7 +626,7 @@ export function openBuilder(existing, device) {
         ? [...data.areas]
         : emptyModel().areas
     } catch {
-      alert('No se pudo cargar el layout')
+      alert(t('builder.loadFailed'))
       return
     }
     if (nameInput) nameInput.value = model.name
@@ -668,12 +670,12 @@ export function openBuilder(existing, device) {
       })
       const data = await res.json().catch(() => null)
       if (!res.ok) {
-        alert((data && data.error) || 'No se pudo usar el layout')
+        alert((data && data.error) || t('builder.useFailed'))
         return
       }
       closing()
     } catch {
-      alert('No se pudo usar el layout')
+      alert(t('builder.useFailed'))
     }
   }
 
@@ -690,7 +692,7 @@ export function openBuilder(existing, device) {
     const hBtns = document.createElement('div')
     hBtns.style.cssText = 'display:flex;align-items:center;gap:6px;flex-shrink:0'
     const btnImport = document.createElement('button')
-    btnImport.textContent = 'Importar'
+    btnImport.textContent = t('builder.import')
     btnImport.style.cssText = 'padding:4px 10px;font-size:11px;border-radius:6px;border:1px solid rgba(255,255,255,0.1);background:rgba(255,255,255,0.04);color:#bbb;cursor:pointer'
     const inputFile = document.createElement('input')
     inputFile.type = 'file'
@@ -713,13 +715,14 @@ export function openBuilder(existing, device) {
           renderPreview()
           paintLayouts()
         }
-      } catch { alert('JSON inválido') }
+      } catch { alert(t('builder.badJson')) }
     })
     const btnExport = document.createElement('button')
-    btnExport.textContent = 'Exportar'
+    btnExport.textContent = t('builder.export')
     btnExport.style.cssText = 'padding:4px 10px;font-size:11px;border-radius:6px;border:1px solid rgba(255,255,255,0.1);background:rgba(255,255,255,0.04);color:#bbb;cursor:pointer'
     btnExport.addEventListener('click', () => {
-      const blob = new Blob([JSON.stringify({ id: model.id || 'mi-layout', name: nameInput.value || 'Mi Layout', areas: model.areas }, null, 2)], { type: 'application/json' })
+      const name = nameInput.value || t('builder.namePlaceholder')
+      const blob = new Blob([JSON.stringify({ id: model.id || 'mi-layout', name, areas: model.areas }, null, 2)], { type: 'application/json' })
       const url = URL.createObjectURL(blob)
       const a = document.createElement('a')
       a.href = url; a.download = `${model.id || 'mi-layout'}.json`; a.click()
@@ -734,13 +737,13 @@ export function openBuilder(existing, device) {
     hBtns.appendChild(btnClose)
 
     const nameLabel = document.createElement('label')
-    nameLabel.textContent = 'Nombre:'
+    nameLabel.textContent = t('builder.name')
     nameLabel.setAttribute('for', 'builder-name')
     nameLabel.style.cssText = 'font-size:12px;color:#888;white-space:nowrap'
     nameInput = document.createElement('input')
     nameInput.id = 'builder-name'
     nameInput.value = model.name
-    nameInput.placeholder = 'Mi Layout'
+    nameInput.placeholder = t('builder.namePlaceholder')
     nameInput.style.cssText = 'flex:1;min-width:0;padding:5px 8px;font-size:13px;border-radius:6px;border:1px solid rgba(255,255,255,0.1);background:rgba(255,255,255,0.04);color:#eee;outline:none'
     header.append(nameLabel, nameInput, hBtns)
     modal.appendChild(header)
@@ -755,12 +758,12 @@ export function openBuilder(existing, device) {
     saved.className = 'builder-side builder-side-left'
     const savedTitle = document.createElement('p')
     savedTitle.className = 'builder-side-title'
-    savedTitle.textContent = 'Layouts'
+    savedTitle.textContent = t('builder.layouts')
     const newButton = document.createElement('button')
     newButton.type = 'button'
     newButton.id = 'builder-new-layout'
     newButton.className = 'builder-new-layout'
-    newButton.textContent = '+ Nuevo layout'
+    newButton.textContent = t('builder.new')
     newButton.addEventListener('click', startNew)
     const savedList = document.createElement('div')
     savedList.id = 'builder-layouts'
@@ -795,14 +798,14 @@ export function openBuilder(existing, device) {
     footer.style.cssText = 'display:flex;justify-content:flex-end;gap:8px;padding:10px 16px;border-top:1px solid rgba(255,255,255,0.06)'
     footerEl = footer
     const btnCancel = document.createElement('button')
-    btnCancel.textContent = 'Cancelar'
+    btnCancel.textContent = t('builder.cancel')
     btnCancel.style.cssText = 'padding:6px 14px;font-size:12px;border-radius:6px;border:1px solid rgba(255,255,255,0.1);background:transparent;color:#bbb;cursor:pointer'
     btnCancel.addEventListener('click', () => closing())
     const btnSave = document.createElement('button')
-    btnSave.textContent = 'Guardar'
+    btnSave.textContent = t('builder.save')
     btnSave.style.cssText = 'padding:6px 14px;font-size:12px;border-radius:6px;border:none;background:#4c9aff;color:#fff;cursor:pointer;font-weight:600'
     btnSave.addEventListener('click', async () => {
-      const name = nameInput.value.trim() || 'Mi Layout'
+      const name = nameInput.value.trim() || t('builder.namePlaceholder')
       const id = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'mi-layout'
       const res = await fetch('/api/layouts', {
         method: 'POST',
@@ -814,14 +817,14 @@ export function openBuilder(existing, device) {
         if (typeof window._refreshLayouts === 'function') window._refreshLayouts()
       } else {
         const err = await res.json()
-        alert('Error: ' + (err.error || 'desconocido'))
+        alert(t('builder.saveError', { message: err.error || t('builder.unknownError') }))
       }
     })
     const btnUse = document.createElement('button')
     btnUse.type = 'button'
     btnUse.id = 'builder-use-device'
     btnUse.className = 'builder-use accent-fill'
-    btnUse.textContent = 'Usar en este mando'
+    btnUse.textContent = t('builder.use')
     btnUse.addEventListener('click', useOnDevice)
     footer.append(btnCancel, btnSave, btnUse)
     modal.appendChild(footer)

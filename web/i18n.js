@@ -1,0 +1,259 @@
+// The admin panel's one dictionary.
+//
+// Two locales: `es-ES` is the product's voice and the words the user wrote, and
+// `en` is a faithful translation of the same sentences — never a rewrite. Every
+// user-facing string of `admin.html`, `layout-builder.js` and the preview component
+// goes through this module, either as a `data-i18n*` attribute the markup carries
+// or as a `t('key')` call the script makes. A key that is missing in one column
+// falls back to `es-ES`, so a half-written locale shows Spanish instead of a bare
+// identifier.
+//
+// The phone app speaks Spanish for now: `index.html`, `mando-gamepad.js` and the
+// rest of the touch frontend are outside this module on purpose. Translating them
+// half-way would be worse than leaving them whole.
+//
+// The shape is deliberately plain — one key per line, four spaces in — so the file
+// can be reviewed by a person and read by the suite, which asserts that both
+// columns carry exactly the same keys.
+
+/** Locale used when the server has none stored, and the fallback for a missing key. */
+export const DEFAULT_LOCALE = 'es-ES'
+
+/** The locales this dictionary speaks, in the order the settings modal offers them. */
+export const LOCALES = ['es-ES', 'en']
+
+const DICTIONARY = {
+  'es-ES': {
+    'header.add': 'Añadir',
+    'header.addAria': 'Añadir un dispositivo',
+    'header.settings': 'Ajustes de Mando',
+    'header.source': 'Abrir el repositorio de Mando en GitHub en una pestaña nueva',
+    'header.sourceTitle': 'Abrir el repositorio del proyecto',
+    'header.sourceLabel': 'GitHub',
+    'status.connecting': 'Conectando...',
+    'status.online': 'En línea',
+    'status.offline': 'Sin conexión',
+    'status.version': 'Versión',
+    'status.devices': 'Dispositivos',
+    'common.address': 'Dirección',
+    'common.close': 'Cerrar',
+    'empty.title': 'Ningún dispositivo conectado.',
+    'empty.offline': 'Sin conexión con el servidor. Reintentando...',
+    'connect.title': 'Conectar un dispositivo',
+    'connect.body': 'Abre esta dirección en el navegador del dispositivo.',
+    'connect.loading': 'Cargando QR...',
+    'connect.qrAlt': 'Código QR',
+    'connect.copy': 'Copiar',
+    'connect.recommended': 'Recomendada para dispositivos',
+    'connect.alternative': 'Alternativa (mDNS)',
+    'connect.unreachable': 'No se pudo consultar el servidor.',
+    'connect.note': '<code>mando.local</code> también funciona si el dispositivo tiene un resolvedor Bonjour.',
+    'device.platform': 'Plataforma',
+    'device.pending': 'El dispositivo aún no ha enviado sus datos.',
+    'device.info': 'Información del dispositivo',
+    'device.infoTitle': 'Qué sabemos de este dispositivo',
+    'card.padNumber': 'Mando {number}',
+    'card.sound': 'Sonido al pulsar los botones',
+    'card.soundHint': 'Activar o desactivar el sonido al pulsar los botones',
+    'card.vibration': 'Vibración al pulsar los botones',
+    'card.vibrationHint': 'Activar o desactivar la vibración al pulsar los botones',
+    'card.layout': 'Elegir la disposición de los botones',
+    'card.settingFailed': 'No se pudo actualizar el ajuste',
+    'settings.title': 'Ajustes',
+    'settings.body': 'Los valores que recibe un mando nuevo. Un mando que ya eligió lo suyo lo conserva.',
+    'settings.language': 'Idioma',
+    'settings.layout': 'Disposición por defecto',
+    'settings.layoutHint': 'La disposición que recibe un mando nuevo',
+    'settings.version': 'Versión {version}',
+    'language.es': 'Español (España)',
+    'language.en': 'English',
+    'builder.title': 'Editor de layouts',
+    'builder.import': 'Importar',
+    'builder.export': 'Exportar',
+    'builder.name': 'Nombre:',
+    'builder.namePlaceholder': 'Mi Layout',
+    'builder.layouts': 'Layouts',
+    'builder.new': '+ Nuevo layout',
+    'builder.cancel': 'Cancelar',
+    'builder.save': 'Guardar',
+    'builder.use': 'Usar en este mando',
+    'builder.inUse': 'En uso',
+    'builder.editing': 'Editando',
+    'builder.empty': 'No hay layouts guardados.',
+    'builder.deleteArea': 'Borrar esta área',
+    'builder.loadFailed': 'No se pudo cargar el layout',
+    'builder.useFailed': 'No se pudo usar el layout',
+    'builder.badJson': 'JSON inválido',
+    'builder.saveError': 'Error: {message}',
+    'builder.unknownError': 'desconocido',
+    'control.dpad': 'D-Pad',
+    'control.abxy': 'ABXY',
+    'control.aPlusB': 'A+B',
+    'control.abx': 'ABX',
+    'control.buttonA': 'Botón A',
+    'control.buttonB': 'Botón B',
+    'control.buttonX': 'Botón X',
+    'control.buttonY': 'Botón Y',
+    'control.triggerLeft': 'Gatillo Izquierdo',
+    'control.bumperLeft': 'Hombro Izquierdo',
+    'control.bumperRight': 'Hombro Derecho',
+    'control.triggerRight': 'Gatillo Derecho',
+    'control.stickLeftPress': 'Pulsar Joystick Izquierdo',
+    'control.stickRightPress': 'Pulsar Joystick Derecho',
+    'control.select': 'SELECT',
+    'control.start': 'START',
+    'control.stickLeft': 'Joystick Izquierdo',
+    'control.stickRight': 'Joystick Derecho',
+    'preview.loadFailed': 'No se pudo cargar la vista previa.'
+  },
+  'en': {
+    'header.add': 'Add',
+    'header.addAria': 'Add a device',
+    'header.settings': 'Mando settings',
+    'header.source': 'Open the Mando repository on GitHub in a new tab',
+    'header.sourceTitle': 'Open the project repository',
+    'header.sourceLabel': 'GitHub',
+    'status.connecting': 'Connecting...',
+    'status.online': 'Online',
+    'status.offline': 'Offline',
+    'status.version': 'Version',
+    'status.devices': 'Devices',
+    'common.address': 'Address',
+    'common.close': 'Close',
+    'empty.title': 'No device connected.',
+    'empty.offline': 'Cannot reach the server. Retrying...',
+    'connect.title': 'Connect a device',
+    'connect.body': 'Open this address in the device browser.',
+    'connect.loading': 'Loading QR...',
+    'connect.qrAlt': 'QR code',
+    'connect.copy': 'Copy',
+    'connect.recommended': 'Recommended for devices',
+    'connect.alternative': 'Alternative (mDNS)',
+    'connect.unreachable': 'The server could not be reached.',
+    'connect.note': '<code>mando.local</code> also works if the device has a Bonjour resolver.',
+    'device.platform': 'Platform',
+    'device.pending': 'The device has not reported itself yet.',
+    'device.info': 'Device information',
+    'device.infoTitle': 'What we know about this device',
+    'card.padNumber': 'Pad {number}',
+    'card.sound': 'Sound when pressing the buttons',
+    'card.soundHint': 'Turn the sound on or off when pressing the buttons',
+    'card.vibration': 'Vibration when pressing the buttons',
+    'card.vibrationHint': 'Turn the vibration on or off when pressing the buttons',
+    'card.layout': 'Choose the button layout',
+    'card.settingFailed': 'The setting could not be updated',
+    'settings.title': 'Settings',
+    'settings.body': 'The values a new pad receives. A pad that already chose its own keeps them.',
+    'settings.language': 'Language',
+    'settings.layout': 'Default layout',
+    'settings.layoutHint': 'The layout a new pad receives',
+    'settings.version': 'Version {version}',
+    'language.es': 'Español (España)',
+    'language.en': 'English',
+    'builder.title': 'Layout editor',
+    'builder.import': 'Import',
+    'builder.export': 'Export',
+    'builder.name': 'Name:',
+    'builder.namePlaceholder': 'My Layout',
+    'builder.layouts': 'Layouts',
+    'builder.new': '+ New layout',
+    'builder.cancel': 'Cancel',
+    'builder.save': 'Save',
+    'builder.use': 'Use on this pad',
+    'builder.inUse': 'In use',
+    'builder.editing': 'Editing',
+    'builder.empty': 'No saved layouts.',
+    'builder.deleteArea': 'Delete this area',
+    'builder.loadFailed': 'The layout could not be loaded',
+    'builder.useFailed': 'The layout could not be used',
+    'builder.badJson': 'Invalid JSON',
+    'builder.saveError': 'Error: {message}',
+    'builder.unknownError': 'unknown',
+    'control.dpad': 'D-Pad',
+    'control.abxy': 'ABXY',
+    'control.aPlusB': 'A+B',
+    'control.abx': 'ABX',
+    'control.buttonA': 'A button',
+    'control.buttonB': 'B button',
+    'control.buttonX': 'X button',
+    'control.buttonY': 'Y button',
+    'control.triggerLeft': 'Left trigger',
+    'control.bumperLeft': 'Left bumper',
+    'control.bumperRight': 'Right bumper',
+    'control.triggerRight': 'Right trigger',
+    'control.stickLeftPress': 'Press left stick',
+    'control.stickRightPress': 'Press right stick',
+    'control.select': 'SELECT',
+    'control.start': 'START',
+    'control.stickLeft': 'Left stick',
+    'control.stickRight': 'Right stick',
+    'preview.loadFailed': 'The preview could not be loaded.'
+  }
+}
+
+let currentLocale = DEFAULT_LOCALE
+
+/** The locale in force right now. */
+export function getLocale() {
+  return currentLocale
+}
+
+/**
+ * Sets the language of the panel.
+ *
+ * A value outside `LOCALES` falls back to `es-ES` instead of leaving the page
+ * without strings: the server refuses an unknown language, and a stale tab that
+ * somehow holds one still paints. `<html lang>` follows, so a screen reader
+ * pronounces what it reads.
+ */
+export function setLocale(locale) {
+  currentLocale = LOCALES.includes(locale) ? locale : DEFAULT_LOCALE
+  if (typeof document !== 'undefined' && document.documentElement) {
+    document.documentElement.lang = currentLocale
+  }
+  return currentLocale
+}
+
+/**
+ * The text of `key` in the locale in force.
+ *
+ * A key the column does not carry falls back to `es-ES`, and a key nowhere shows
+ * itself: a visible identifier is a bug report, a blank is a mystery.
+ *
+ * `values` fills `{name}` placeholders — the pad number, the running version and
+ * the server's own message are the only things that ever move.
+ */
+export function t(key, values) {
+  const table = DICTIONARY[currentLocale] || DICTIONARY[DEFAULT_LOCALE]
+  let text = table[key]
+  if (text === undefined) text = DICTIONARY[DEFAULT_LOCALE][key]
+  if (text === undefined) return key
+  if (!values) return text
+  return text.replace(/\{(\w+)\}/g, (whole, name) => (
+    Object.prototype.hasOwnProperty.call(values, name) ? String(values[name]) : whole
+  ))
+}
+
+/**
+ * Translates the markup that is already in the page.
+ *
+ * The attributes are the whole contract between `admin.html` and this module:
+ * `data-i18n` is the text, `data-i18n-html` a sentence that carries inline markup,
+ * `data-i18n-title` the tooltip, `data-i18n-aria-label` the accessible name and
+ * `data-i18n-placeholder` the hint inside a field.
+ */
+export function applyTranslations(root = document) {
+  const targets = [
+    ['[data-i18n]', (element, key) => { element.textContent = t(key) }],
+    ['[data-i18n-html]', (element, key) => { element.innerHTML = t(key) }],
+    ['[data-i18n-title]', (element, key) => { element.title = t(key) }],
+    ['[data-i18n-aria-label]', (element, key) => { element.setAttribute('aria-label', t(key)) }],
+    ['[data-i18n-placeholder]', (element, key) => { element.placeholder = t(key) }]
+  ]
+  for (const [selector, paint] of targets) {
+    for (const element of root.querySelectorAll(selector)) {
+      const attribute = selector.slice(1, -1)
+      paint(element, element.getAttribute(attribute))
+    }
+  }
+}

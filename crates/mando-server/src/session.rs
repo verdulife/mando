@@ -5,6 +5,7 @@
 //! of it is unit-testable without a network.
 
 use crate::admin::{AxesView, PadView};
+use crate::config::Defaults;
 use mando_core::{ClientMessage, PadInput, ServerMessage, axis_input, button_input, dpad_edges};
 use mando_input::{NullFactory, NullPad, PadFactory, RumbleSink, VirtualPad};
 use serde::Serialize;
@@ -221,12 +222,15 @@ impl Session {
     /// Builds a session over a specific backend.
     ///
     /// [`SessionManager::assign`] takes the pad from its factory and hands it
-    /// here; tests use it to pin a backend they control.
+    /// here; tests use it to pin a backend they control. `defaults` is what the
+    /// device receives when it remembers nothing of its own: the layout it renders
+    /// and the two feedbacks. They are read once, here, so changing a global
+    /// default never reaches a pad that is already on screen.
     #[must_use]
     pub fn with_pad(
         player_id: u8,
         remote_address: String,
-        layout: &str,
+        defaults: &Defaults,
         pad: Box<dyn VirtualPad>,
     ) -> Self {
         Self {
@@ -234,9 +238,9 @@ impl Session {
             remote_address,
             buttons: BTreeSet::new(),
             axes: BTreeMap::new(),
-            sound_enabled: true,
-            vibration_enabled: true,
-            layout: layout.to_owned(),
+            sound_enabled: defaults.sound_enabled,
+            vibration_enabled: defaults.vibration_enabled,
+            layout: defaults.layout.clone(),
             name: None,
             device_info: None,
             fingerprint: None,
@@ -565,6 +569,11 @@ impl SessionManager {
     /// reason to refuse the client: it connects with a [`NullPad`], so the panel
     /// still sees it, and the failure is logged once for that client.
     ///
+    /// `defaults` is what the device receives when the config remembers nothing for
+    /// it: the layout and the two feedbacks. It is passed in at this moment instead
+    /// of being read from a field, which is what keeps a global default from
+    /// reaching a pad that is already connected.
+    ///
     /// The pad is also wired to this client's outbound channel, which is how a
     /// backend reports force feedback: one [`ServerMessage::Rumble`] per request
     /// reaches the socket the caller passed. The channel lives exactly as long as
@@ -575,7 +584,7 @@ impl SessionManager {
     /// Returns `None` when every identifier is taken.
     pub fn assign(
         &mut self,
-        layout: &str,
+        defaults: &Defaults,
         remote_address: String,
         outbound: UnboundedSender<ServerMessage>,
     ) -> Option<u8> {
@@ -593,7 +602,7 @@ impl SessionManager {
             // session that owned the pad is already being released.
             let _dropped = socket.send(ServerMessage::rumble(value));
         }));
-        let session = Session::with_pad(player_id, remote_address, layout, pad);
+        let session = Session::with_pad(player_id, remote_address, defaults, pad);
         self.entries.insert(player_id, Entry { session, outbound });
         Some(player_id)
     }
@@ -839,7 +848,11 @@ mod tests {
     fn manager_with_one_client() -> SessionManager {
         let mut manager = SessionManager::new();
         let (outbound, _rx) = mpsc::unbounded_channel();
-        manager.assign("default", "127.0.0.1:1234".to_owned(), outbound);
+        manager.assign(
+            &Defaults::with_layout("default"),
+            "127.0.0.1:1234".to_owned(),
+            outbound,
+        );
         manager
     }
 
@@ -848,7 +861,11 @@ mod tests {
         let factory = SharedFactory::default();
         let mut manager = SessionManager::with_factory(Arc::new(factory.clone()));
         let (outbound, _rx) = mpsc::unbounded_channel();
-        manager.assign("default", "127.0.0.1:1234".to_owned(), outbound);
+        manager.assign(
+            &Defaults::with_layout("default"),
+            "127.0.0.1:1234".to_owned(),
+            outbound,
+        );
         (manager, factory)
     }
 
@@ -866,7 +883,7 @@ mod tests {
         let factory = SharedFactory::default();
         let mut manager = SessionManager::with_factory(Arc::new(factory.clone()));
         let (outbound, _rx) = mpsc::unbounded_channel();
-        manager.assign("default", "a".to_owned(), outbound);
+        manager.assign(&Defaults::with_layout("default"), "a".to_owned(), outbound);
 
         let events = manager.get_mut(1).unwrap().apply(down("BA"));
         manager.get_mut(1).unwrap().emit(&events);
@@ -939,7 +956,10 @@ mod tests {
         let mut manager = SessionManager::with_factory(Arc::new(UnavailableFactory));
         let (outbound, _rx) = mpsc::unbounded_channel();
 
-        assert_eq!(manager.assign("default", "a".to_owned(), outbound), Some(1));
+        assert_eq!(
+            manager.assign(&Defaults::with_layout("default"), "a".to_owned(), outbound),
+            Some(1)
+        );
         assert_eq!(manager.get_mut(1).unwrap().apply(down("BA")).len(), 1);
         assert_eq!(manager.len(), 1);
         assert!(manager.release(1).is_some());
@@ -950,8 +970,14 @@ mod tests {
         let mut manager = SessionManager::new();
         let (tx1, _rx1) = mpsc::unbounded_channel();
         let (tx2, _rx2) = mpsc::unbounded_channel();
-        assert_eq!(manager.assign("default", "a".to_owned(), tx1), Some(1));
-        assert_eq!(manager.assign("default", "b".to_owned(), tx2), Some(2));
+        assert_eq!(
+            manager.assign(&Defaults::with_layout("default"), "a".to_owned(), tx1),
+            Some(1)
+        );
+        assert_eq!(
+            manager.assign(&Defaults::with_layout("default"), "b".to_owned(), tx2),
+            Some(2)
+        );
         assert_eq!(manager.len(), 2);
     }
 
@@ -961,10 +987,13 @@ mod tests {
         let (tx1, _rx1) = mpsc::unbounded_channel();
         let (tx2, _rx2) = mpsc::unbounded_channel();
         let (tx3, _rx3) = mpsc::unbounded_channel();
-        manager.assign("default", "a".to_owned(), tx1);
-        manager.assign("default", "b".to_owned(), tx2);
+        manager.assign(&Defaults::with_layout("default"), "a".to_owned(), tx1);
+        manager.assign(&Defaults::with_layout("default"), "b".to_owned(), tx2);
         manager.release(1);
-        assert_eq!(manager.assign("default", "c".to_owned(), tx3), Some(1));
+        assert_eq!(
+            manager.assign(&Defaults::with_layout("default"), "c".to_owned(), tx3),
+            Some(1)
+        );
     }
 
     #[test]
@@ -1086,8 +1115,12 @@ mod tests {
     #[test]
     fn emit_forwards_events_to_the_backend() {
         let recorder = SharedRecorder::default();
-        let mut session =
-            Session::with_pad(1, "a".to_owned(), "default", Box::new(recorder.clone()));
+        let mut session = Session::with_pad(
+            1,
+            "a".to_owned(),
+            &Defaults::with_layout("default"),
+            Box::new(recorder.clone()),
+        );
         let events = session.apply(down("BA"));
         session.emit(&events);
         assert_eq!(recorder.events.lock().unwrap().as_slice(), ["A:true"]);
@@ -1104,7 +1137,7 @@ mod tests {
                 session: Session::with_pad(
                     1,
                     "a".to_owned(),
-                    "default",
+                    &Defaults::with_layout("default"),
                     Box::new(recorder.clone()),
                 ),
                 outbound: tx,
@@ -1284,8 +1317,8 @@ mod tests {
         let mut manager = SessionManager::with_factory(Arc::new(factory.clone()));
         let (first, mut first_rx) = mpsc::unbounded_channel();
         let (second, mut second_rx) = mpsc::unbounded_channel();
-        manager.assign("default", "a".to_owned(), first);
-        manager.assign("default", "b".to_owned(), second);
+        manager.assign(&Defaults::with_layout("default"), "a".to_owned(), first);
+        manager.assign(&Defaults::with_layout("default"), "b".to_owned(), second);
 
         let pads = factory.pads.lock().unwrap();
         pads[0].report(0.25);
@@ -1310,7 +1343,7 @@ mod tests {
     fn settings_are_pushed_to_the_client_socket() {
         let mut manager = SessionManager::new();
         let (outbound, mut rx) = mpsc::unbounded_channel();
-        manager.assign("default", "a".to_owned(), outbound);
+        manager.assign(&Defaults::with_layout("default"), "a".to_owned(), outbound);
         manager.get_mut(1).unwrap().set_sound_enabled(false);
 
         assert!(manager.send_settings(1));
@@ -1330,7 +1363,7 @@ mod tests {
         let mut manager = SessionManager::new();
         for address in ["a", "b"] {
             let (tx, _rx) = mpsc::unbounded_channel();
-            manager.assign("default", address.to_owned(), tx);
+            manager.assign(&Defaults::with_layout("default"), address.to_owned(), tx);
         }
         manager.get_mut(2).unwrap().apply(down("SE"));
 
@@ -1351,7 +1384,7 @@ mod tests {
         let mut manager = SessionManager::new();
         for address in ["a", "b", "c", "d", "e"] {
             let (tx, _rx) = mpsc::unbounded_channel();
-            manager.assign("default", address.to_owned(), tx);
+            manager.assign(&Defaults::with_layout("default"), address.to_owned(), tx);
         }
         // The fourth leaves, so the roster is 1, 2, 3 and 5: the identifiers are
         // stable, the numbers are positions and have no hole.

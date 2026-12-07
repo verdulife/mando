@@ -67,6 +67,7 @@ compartidas, que es lo que hace válida esta afirmación.
 | T22 | Mandos numerados por posición: el número que se lee es 1..N (campo derivado `number`), `playerId` sigue siendo la identidad, el panel repinta tras un desconectado y el saludo conserva el número del momento | S1 | inline | ✔ L48 |
 | T23 | Vista previa del panel: un botón de cara emitido con el código del catálogo (`BA`, `BB`, `BX`, `BY`) vuelve a encender su elemento del dibujo, con un código por elemento y las referencias del pad plegadas al código canónico antes de pintar | S1 | inline | ✔ L49 |
 | T24 | Editor de layouts en cinco bandas y tres zonas: los layouts guardados a la izquierda, la rejilla en el centro, la paleta a la derecha con la vista del control encima, y un pie que da el layout al mando; el selector de miniaturas desaparece y el botón de la tarjeta abre el editor | S1 | inline | ✔ L51, L52, L53, L54 |
+| T25 | Ajustes globales y del panel: un diccionario de dos idiomas (es-ES por defecto y en) que traduce entero el panel, sonido, vibración y layout como valores por defecto globales en `config.toml` servidos por una sola ruta `/api/settings`, y el modal de ajustes con la marca y la versión en su pie —la cabecera deja de llevarla— | S1 | inline | ✔ L55 |
 
 ## Log
 
@@ -3836,3 +3837,137 @@ de layout de la tarjeta).
   la caja se estrecha a 560×315 (1,7778; 16:9 intacto), con la cabecera detrás del
   panel porque no hay sitio. En 700, 800 y 900 de alto sí se ve entera. (4) Las etiquetas de los `mando-button` se leen
   en gris claro (la opacidad 0,9 del propio componente), no en blanco.
+
+**L55 (T25: ajustes globales, idioma del panel y el pie del modal, 2026-12-07):**
+
+- **Un diccionario, dos columnas iguales.** `web/i18n.js` es el único módulo de
+  textos del panel: `LOCALES = ['es-ES', 'en']`, `DEFAULT_LOCALE = 'es-ES'`,
+  `setLocale()`, `t(key, values)` y `applyTranslations(root)`. El diccionario lleva
+  **81 claves en cada columna** y las dos listas son idénticas (lo comprueba un
+  test), con `es-ES` como respaldo cuando a una columna le falta una clave:
+  `t()` cae a `DICTIONARY[DEFAULT_LOCALE][key]` antes que devolver el identificador.
+  El español es exactamente el que estaba escrito; el inglés es su traducción, frase
+  por frase. `setLocale` escribe además `<html lang>`, que es lo que pronuncia un
+  lector de pantalla.
+- **Qué está traducido y qué no.** Traducido entero: `web/admin.html` (cabecera,
+  estado, estado vacío, diálogo de conectar, modal de ajustes), `web/layout-builder.js`
+  (editor, paleta con los 18 nombres de control, marcas `En uso`/`Editando`, pie y sus
+  avisos) y `web/components/mando-preview.js`. El marcado no guarda ni una frase: cada
+  nodo lleva `data-i18n`/`data-i18n-title`/`data-i18n-aria-label`/`data-i18n-html`, y
+  el script pide todo por `t()`. **No** está traducida la app del teléfono
+  (`web/index.html`, `mando-gamepad.js` y el resto del frontend táctil): se queda en
+  español, entera, y así se dice aquí en vez de dejarla a medias. Tampoco se traducen
+  las frases que manda el servidor (avisos de tarjeta, errores de las rutas: son la
+  voz del producto y llegan verbatim, en español), ni los nombres del catálogo de
+  layouts (`Xbox`, `Mario Kart`…), que son datos, ni `mDNS`, que es el nombre de un
+  protocolo. Los dos endónimos del selector —`Español (España)` y `English`— sí están
+  en el diccionario, con el mismo valor en ambas columnas: un idioma se nombra a sí
+  mismo.
+- **La ruta de ajustes y su forma.** Una sola ruta, `/api/settings`, con `GET` y
+  `POST` en el mismo camino (como `/api/layouts`), porque el modal necesita leer y
+  escribir **el mismo** objeto y así no hay dos formas que puedan divergir:
+  `{"language":"es-ES","soundEnabled":true,"vibrationEnabled":true,"defaultLayout":"default"}`.
+  `GET` devuelve los cuatro; `POST` acepta cualquier subconjunto y contesta con los
+  cuatro ya aplicados, de modo que el panel pinta lo que el servidor guardó y nunca lo
+  que esperaba. Se eligió `POST` sobre `PUT` porque el cuerpo es un parche: un campo
+  omitido conserva su valor, igual que en `/api/clients/:id/settings`. La validación
+  es la misma que la de la ruta por dispositivo y ocurre **antes** de tocar nada: un
+  layout que el catálogo no sirve es un `400` con `El layout no-existe no existe`, y
+  un idioma fuera de `LANGUAGES` otro `400` con `El idioma fr no está disponible`. La
+  escritura es todo o nada: si el archivo falla, la memoria vuelve a los valores
+  anteriores y la respuesta es un `500` con su frase en español.
+- **Cómo recibe los valores un mando nuevo.** `Session::with_pad` ya no arranca con
+  `true, true` ni con el layout integrado: recibe un `config::Defaults`
+  (`layout`, `sound_enabled`, `vibration_enabled`) que `SessionManager::assign` toma
+  del estado **en el instante de la conexión**. Un mando que ya eligió layout lo
+  conserva: al llegar su `device_info` sigue mandando `remembered_layout`, que se
+  aplica después y por encima del valor por defecto. Y cambiar un valor por defecto
+  **no** toca a nadie que ya esté conectado: la ruta no recorre sesiones ni empuja
+  `settings`; lo que viene se aplica al siguiente, que es lo que el test
+  `changing_a_default_does_not_alter_a_connected_device` mide esperando 200 ms de
+  silencio en el socket abierto.
+- **Compatibilidad del archivo.** `language`, `sound_enabled` y `vibration_enabled`
+  son opcionales (`#[serde(default)]`): un `config.toml` que solo tenía
+  `default_layout` y `[devices]` carga tal cual, con `es-ES`, sonido y vibración en
+  marcha y el layout que el archivo ya nombraba, y **no se reescribe al arrancar**
+  (aserción byte a byte). Un idioma que el diccionario no habla se normaliza a
+  `es-ES` al leer, igual que un `default_layout` vacío. Los cuatro valores se
+  serializan por encima de `[devices]`, o el archivo dejaría de ser TOML. Sigue
+  intacta la escritura atómica con renombrado.
+- **El modal, visto en el navegador.** Chromium headless por el protocolo DevTools,
+  a 1440×900, contra un `serve` propio en el puerto 7399 y un `XDG_CONFIG_HOME`
+  temporal. La cabecera ya no lleva versión: mide 41 px de texto —`Mando` y nada
+  más—. El modal abre centrado, con `Idioma` (`Español (España)`), `Sonido al pulsar
+  los botones`, `Vibración al pulsar los botones` y `Disposición por defecto` (el
+  selector muestra `Xbox`, que es el nombre de catálogo de `default`), y al pie la
+  marca de `/logo.svg` y `Versión v0.1.0`, separados por una línea. Medido en vivo:
+  cambiar el layout a `racing` deja `defaultLayout:"racing"` en `GET /api/settings`;
+  pulsar el sonido lo deja en `aria-pressed="false"` y `soundEnabled:false`; cambiar
+  el idioma a `English` repinta el panel entero en el sitio —`Settings`, `Language`,
+  `Sound when pressing the buttons`, `Default layout`, `+ Add`, `Online`,
+  `Version v0.1.0`— sin recargar. Un `POST` con `no-existe` contesta `400` con
+  `El layout no-existe no existe`. Las capturas están en `/tmp/mando-modal-es.png`
+  y `/tmp/mando-modal-en.png`. La versión que la cabecera soltaba es la que iba
+  escrita al lado de `Mando`; la que sigue dentro del panel de la píldora de estado
+  (T18) se queda, porque ese panel es la ficha del servidor y su contrato está
+  pinchado por un test anterior.
+- **Tests nuevos y qué los pone rojos.**
+  `the_global_defaults_round_trip_through_the_file` (config): rojo si se olvida
+  escribir una clave o si se serializa debajo de `[devices]`.
+  `a_file_without_the_new_keys_loads_with_spanish_and_both_feedback_on`: rojo si las
+  claves pasan a obligatorias o su valor por defecto no es `es-ES`/`true`/`true`.
+  `a_language_the_dictionary_cannot_speak_falls_back_to_spanish` y
+  `a_failed_write_of_the_global_defaults_keeps_the_previous_values`: rojo si se
+  acepta cualquier idioma o si no se restaura la memoria al fallar la escritura.
+  `a_change_that_asks_for_what_is_already_there_does_not_touch_the_file`: rojo si
+  cada lectura de la ruta escribe el archivo. `tests/settings.rs` (nueve):
+  `the_global_defaults_round_trip_through_one_settings_route`,
+  `a_new_device_receives_the_global_defaults` (rojo, comprobado, al volver a
+  `sound_enabled: true` en `Session::with_pad`),
+  `a_device_with_a_remembered_layout_keeps_it_over_the_global_default`,
+  `changing_a_default_does_not_alter_a_connected_device` (rojo si la ruta empuja los
+  valores a las sesiones vivas),
+  `a_default_layout_the_catalogue_cannot_serve_is_a_400_and_the_file_keeps_its_bytes`
+  (rojo, comprobado, al quitar la comprobación del catálogo: contestaba `200`),
+  `a_language_outside_the_dictionary_is_a_400`,
+  `the_chosen_language_is_served_to_the_panel_and_survives_a_restart`,
+  `a_file_written_before_these_keys_existed_still_serves_the_defaults` y
+  `a_device_still_gets_the_global_defaults_when_the_catalogue_holds_the_layout`.
+  En `tests/assets.rs`: `the_panel_is_translated_by_one_dictionary_with_two_matching
+  _locales` es rojo mientras falte `/i18n.js` (`404`) y, ya con el módulo, si una
+  columna pierde una clave, si desaparece el respaldo a `es-ES` o si una frase se
+  queda en el marcado; `the_settings_modal_carries_the_three_controls` y
+  `the_settings_modal_carries_the_mark_and_the_version_at_its_foot` son rojos en el
+  árbol anterior (no había `settings-language`, ni toggles, ni pie) y
+  `admin_header_carries_the_source_pill_and_never_the_version` es rojo mientras
+  `app-version` siga en la cabecera. Las aserciones que miraban literales españoles
+  (`'Cancelar'`, `'En uso'`, `aria-label="Añadir un dispositivo"`…) ahora exigen la
+  clave del diccionario, que es más estricto: la frase y la clave tienen que existir
+  en las dos columnas.
+- **Comprobación diferencial.** El árbol base (`git archive HEAD`) y este cambio
+  compilados por separado y servidos en paralelo: `/health`, `/api/status`,
+  `/api/clients`, `/api/layouts` y el `hello` del teléfono salen **byte a byte
+  iguales** (normalizando puerto y hora); la única diferencia es `/api/settings`, que
+  antes era `404` y ahora es `200`. El protocolo del móvil no cambió.
+- **CSS y caché.** `./web/build-css.sh` deja la hoja en
+  `sha256=fae1b939f9a1325ee7c9ec9e720de526ed16c6c8987c81dabfda25097a552172` y añade solo las cuatro utilidades que el modal y su pie
+  piden —el icono del pie, el ancho mínimo de los dos selectores y el aire del borde
+  superior— sin perder ninguna de las anteriores (252 → 256 reglas, 28206 → 28383
+  bytes). No se
+  nombran aquí a propósito: escribir una clase en este documento la mete en la hoja,
+  porque Tailwind barre el repositorio entero. `CACHE_NAME` sube a `mando-v32`.
+  `node --check` limpio en `web/i18n.js`, `web/layout-builder.js`,
+  `web/components/mando-preview.js`, `web/sw.js` y en el módulo en línea de
+  `admin.html` (extraído a un `.mjs` temporal). Nada de `#[allow]` nuevo, nada de
+  `unsafe`.
+- **Verificación.** `cargo run -p xtask -- ci` verde con **312 tests** (97 de
+  `mando-server` en unidad, 213 entre sus doce binarios de integración —34 de
+  estáticos, 25 de WebSocket, 12 de panel, 9 de ajustes globales—, 24 de
+  `mando-core`, 33 de `mando-input` y 42 de `mando-app`), `fmt --all --check` y
+  `clippy --workspace --all-targets -- -D warnings` limpios. Servidor, navegador y
+  servidores de la diferencial se matan por PID exacto.
+- **Lo que sigue sin traducir, dicho tal cual.** (1) La app del teléfono. (2) Las
+  frases que el servidor devuelve en los `error` y en los `notice` de tarjeta llegan
+  en español aunque el panel esté en inglés: traducirlas exige un idioma por
+  petición o un código de error en el protocolo, y no se ha inventado aquí. (3) Los
+  nombres del catálogo de layouts son datos del usuario y no se traducen nunca.

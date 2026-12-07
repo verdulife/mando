@@ -59,7 +59,11 @@ fn connect_sessions(shared: &Shared, count: u8) {
         let (outbound, _inbound) = mpsc::unbounded_channel::<ServerMessage>();
         state
             .sessions
-            .assign("default", "192.168.1.7:5000".to_owned(), outbound)
+            .assign(
+                &mando_server::config::Defaults::with_layout("default"),
+                "192.168.1.7:5000".to_owned(),
+                outbound,
+            )
             .expect("a free player id");
     }
 }

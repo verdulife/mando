@@ -10,6 +10,8 @@
 // The component knows nothing about sockets: the panel assigns `state` and the
 // component paints. It shows the visual only — no numbers, no labels, no text.
 
+import { t } from '../i18n.js'
+
 const ARTWORK_URL = '/preview/gamepad.svg'
 
 // How far a stick travels from its resting position, in the artwork's user units.
@@ -161,7 +163,7 @@ class MandoPreview extends HTMLElement {
       p { color: #f87171; font-size: 0.8rem; text-align: center; }
     `
     const message = document.createElement('p')
-    message.textContent = 'No se pudo cargar la vista previa.'
+    message.textContent = t('preview.loadFailed')
     this._root.replaceChildren(style, message)
   }
 

@@ -119,8 +119,8 @@ async fn admin_serves_the_device_first_panel() {
     // adds; the visible word is the short one.
     assert!(
         body.contains("id=\"connect-button\"")
-            && body.contains("aria-label=\"Añadir un dispositivo\""),
-        "the header must carry the connect control, named for what it adds"
+            && body.contains("data-i18n-aria-label=\"header.addAria\""),
+        "the header must carry the connect control, named for what it adds through the dictionary"
     );
     assert!(
         body.contains("<dialog id=\"connect-dialog\"") && body.contains("id=\"connect-close\""),
@@ -173,8 +173,8 @@ async fn admin_serves_the_device_first_panel() {
         "the empty state must offer the button that opens the connect dialog"
     );
     assert!(
-        empty.contains("Ningún dispositivo conectado"),
-        "the empty state must say, in Spanish, that no device is connected"
+        empty.contains("data-i18n=\"empty.title\""),
+        "the empty state must say, through the dictionary, that no device is connected"
     );
 
     // The QR and the URLs are fetched when the modal opens, so no timer stands in
@@ -205,28 +205,33 @@ async fn admin_serves_the_device_first_panel() {
 }
 
 /// Red in the tree this test was written against, where the panel carried the
-/// version and the source link in a footer: the first assertion fails because
-/// `app-version` is not inside `<header>`, and the footer assertion fails because
-/// the `<footer>` element still exists. Green only when the header holds, left to
-/// right, the title with the running version and then the source pill before the
-/// status chip, and the page has no footer at all.
+/// version and the source link in a footer: the first assertion fails because the
+/// header still carries `app-version`, and the `settings-version` assertion fails
+/// because the version lived nowhere else. Green only when the header holds, left
+/// to right, the title and then the source pill after the status chip, and the
+/// version has moved to the foot of the settings modal — which
+/// [`the_settings_modal_carries_the_three_controls_and_the_foot_mark`] pins.
 #[tokio::test]
-async fn admin_header_carries_the_version_and_the_source_pill() {
+async fn admin_header_carries_the_source_pill_and_never_the_version() {
     let reply = get("/admin").await;
 
     assert_eq!(reply.status, StatusCode::OK);
     let body = reply.text();
 
-    // The header, left to right: the title followed by the running version, and on
-    // the right the link to the source before the status chip. The version is read
-    // from `/api/status`, so the number never lives in the markup.
+    // The header, left to right: the title, and on the right the status chip, the
+    // settings control and the link to the source. The version is not here any
+    // more: it is at the foot of the settings modal.
     let header_start = body.find("<header").expect("the panel needs a header");
     let header_end = body.find("</header>").expect("the header must close") + "</header>".len();
     let header = &body[header_start..header_end];
 
     assert!(
-        header.contains("id=\"app-version\""),
-        "the header must carry the element the running version is written into"
+        !header.contains("app-version"),
+        "the header must carry no version: it lives at the foot of the settings modal"
+    );
+    assert!(
+        !body.contains("id=\"app-version\""),
+        "the version element must have moved into the modal, not been renamed in place"
     );
     assert!(
         body.contains("status.version"),
@@ -238,7 +243,7 @@ async fn admin_header_carries_the_version_and_the_source_pill() {
     );
     assert!(
         !body.contains("<footer"),
-        "the footer must be gone: the version and the source link live in the header"
+        "no page-level footer may come back: the mark and the version live in the modal"
     );
 
     // The source pill sits last, behind a divider: everything to its left acts on
@@ -279,8 +284,8 @@ async fn admin_header_carries_the_version_and_the_source_pill() {
         "the link opens in a new tab"
     );
     assert!(
-        tag.contains("aria-label=\"Abrir el repositorio"),
-        "the visible label may be short, so the link names what it opens"
+        tag.contains("data-i18n-aria-label=\"header.source\""),
+        "the visible label may be short, so the link names what it opens, from the dictionary"
     );
     assert!(
         !tag.contains("rounded-full") && !tag.contains("border-panel-border"),
@@ -918,15 +923,15 @@ async fn admin_status_pill_describes_itself_with_a_tooltip() {
             .expect("the button closes");
     let button = &body[button_at..button_end];
     assert!(
-        button.contains(">Añadir<"),
-        "the control must show its label"
+        button.contains("data-i18n=\"header.add\""),
+        "the control must show its label, from the dictionary"
     );
     assert!(
         button.contains(">+<") && button.contains("aria-hidden=\"true\""),
         "the + is decorative once the word is there, or a screen reader says it twice"
     );
     assert!(
-        button.contains("aria-label=\"Añadir un dispositivo\""),
+        button.contains("data-i18n-aria-label=\"header.addAria\""),
         "the accessible name must say what it adds, not just the verb"
     );
 }
@@ -1131,7 +1136,7 @@ async fn admin_card_identity_is_a_squircle_and_the_tooltip_describes_the_device(
         &body,
         "the card needs its info control",
         &[
-            "'Información del dispositivo'",
+            "t('device.info')",
             "card-info",
             "card-tooltip",
             "setAttribute('role', 'tooltip')",
@@ -1148,9 +1153,9 @@ async fn admin_card_identity_is_a_squircle_and_the_tooltip_describes_the_device(
             "fetch('/api/clients')",
             "summary.deviceInfo",
             "detail.platform",
-            "tooltipRow('Plataforma'",
-            "tooltipRow('Dirección'",
-            "aún no ha enviado sus datos",
+            "tooltipRow(t('device.platform')",
+            "tooltipRow(t('common.address')",
+            "t('device.pending')",
         ],
     );
     for dropped in [
@@ -1226,8 +1231,8 @@ async fn admin_card_accessories_are_icons_that_draw_their_state() {
         "the accessory controls are icons that draw their state",
         &[
             "aria-pressed",
-            "button.title = hint",
-            "button.setAttribute('aria-label', label)",
+            "button.title = t(hintKey)",
+            "button.setAttribute('aria-label', t(labelKey))",
             "class=\"icon-on\"",
             "class=\"icon-off\"",
             "toggle-icon",
@@ -1274,7 +1279,7 @@ async fn admin_layout_control_opens_the_editor_and_the_picker_is_gone() {
     let body = page.text();
 
     // Renaming is gone from the panel. The server keeps the setting and the tests
-    // that cover it; no card drives it any more, and nothing builds a select.
+    // that cover it; no card drives it any more, and no card builds a select.
     for gone in [
         "editName",
         "startRename",
@@ -1284,14 +1289,22 @@ async fn admin_layout_control_opens_the_editor_and_the_picker_is_gone() {
         "maxLength = 24",
         "JSON.stringify({ name: value })",
         "'Nombre del dispositivo'",
-        "<select",
-        "<option",
         "layoutSelect",
     ] {
         assert!(
             !body.contains(gone),
             "the pencil, the field and the old select are gone: {gone} is still there"
         );
+    }
+    // The only two selects on the page belong to the settings modal: the card's
+    // control opens the editor, and nothing on a card offers a list.
+    assert_eq!(
+        body.matches("<select").count(),
+        2,
+        "the card must build no select; the settings modal carries exactly two"
+    );
+    for id in ["id=\"settings-language\"", "id=\"settings-layout\""] {
+        assert!(body.contains(id), "the settings modal carries {id}");
     }
 
     // The control is still a button that announces what it opens, and what it opens
@@ -1402,9 +1415,9 @@ async fn the_editor_is_five_bands_and_three_zones_between_them() {
             "'builder-palette'",
             "'builder-new-layout'",
             "'builder-use-device'",
-            "'Cancelar'",
-            "'Guardar'",
-            "'Usar en este mando'",
+            "t('builder.cancel')",
+            "t('builder.save')",
+            "t('builder.use')",
             "right.append(palette)",
         ],
     );
@@ -1494,8 +1507,8 @@ async fn the_palette_draws_the_control_it_offers() {
     // The name is beside the drawing, from the same table the tooltips use, so a
     // control can still be found by name.
     assert!(
-        editor.contains("name.textContent = TITLES[code] || code"),
-        "the row must keep the short Spanish name beside the drawing"
+        editor.contains("name.textContent = t(TITLES[code] || code)"),
+        "the row must keep the name beside the drawing, through the dictionary"
     );
     // The chip — a box whose only content was the code — is gone.
     assert!(
@@ -1540,7 +1553,7 @@ async fn deleting_belongs_to_the_selection_and_the_palette_has_no_eraser() {
             "function clearRect(rect)",
             "function deleteSelection()",
             "'builder-delete-area'",
-            "'Borrar esta área'",
+            "t('builder.deleteArea')",
             "cell.addEventListener('dblclick'",
             "event.key !== 'Delete'",
             "event.preventDefault()",
@@ -1735,12 +1748,12 @@ async fn the_editor_lists_the_catalogue_and_gives_one_layout_to_the_device() {
         "the editor must list the saved layouts",
         &[
             "fetch('/api/layouts')",
-            "'En uso'",
-            "'Editando'",
+            "t('builder.inUse')",
+            "t('builder.editing')",
             "builder-layout-entry",
             "data-builder-layout",
             "aria-current",
-            "'+ Nuevo layout'",
+            "t('builder.new')",
         ],
     );
     // Choosing an entry loads its body from the route the device itself loads.
@@ -1768,8 +1781,8 @@ async fn the_editor_lists_the_catalogue_and_gives_one_layout_to_the_device() {
         &editor,
         "the editor's own actions must survive the three zones",
         &[
-            "'Importar'",
-            "'Exportar'",
+            "t('builder.import')",
+            "t('builder.export')",
             "JSON.parse(text)",
             "new Blob(",
             "function applyCode(code)",
@@ -1801,7 +1814,7 @@ async fn admin_card_numbers_by_roster_position_and_keys_cards_by_player_id() {
             "function paintNumber(badge, number)",
             "squircle--${((number - 1) % 8) + 1}",
             "badge.textContent = String(number)",
-            "badge.setAttribute('aria-label', `Mando ${number}`)",
+            "badge.setAttribute('aria-label', t('card.padNumber', { number }))",
             "paintNumber(badge, pad.number)",
         ],
     );
@@ -1832,4 +1845,316 @@ async fn admin_card_numbers_by_roster_position_and_keys_cards_by_player_id() {
             "_pads.delete(playerId)",
         ],
     );
+}
+
+/// Red in the tree this test was written against, where the settings modal was a
+/// shell that said its settings had not been decided yet: no language control, no
+/// toggles and no layout control. It is red on `settings-language`, again on the two
+/// toggles that must reuse the cards' icons, and again on the select over the
+/// catalogue.
+///
+/// Green only when the modal carries the three controls, each with an accessible
+/// name, the language offered as `Español (España)` and `English`, and everything
+/// read from and written to the one settings route — immediately, without a reload.
+#[tokio::test]
+async fn the_settings_modal_carries_the_three_controls() {
+    let page = get("/admin").await;
+    assert_eq!(page.status, StatusCode::OK);
+    let body = page.text();
+
+    let dialog = settings_dialog(&body);
+
+    must_carry(
+        dialog,
+        "the modal must carry the three controls",
+        &[
+            "id=\"settings-language\"",
+            "id=\"settings-sound\"",
+            "id=\"settings-vibration\"",
+            "id=\"settings-layout\"",
+        ],
+    );
+    for locale in ["es-ES", "en"] {
+        let option = format!("<option value=\"{locale}\"");
+        assert!(
+            dialog.contains(&option),
+            "the language select must offer {locale}: {dialog}"
+        );
+    }
+    // The two endonyms are displayed, never translated: a language names itself,
+    // which is why both locale columns carry the same two labels.
+    for suffix in ["es", "en"] {
+        let attribute = format!("data-i18n=\"language.{suffix}\"");
+        assert!(
+            dialog.contains(&attribute),
+            "the language select must read its option from the dictionary: {attribute} is missing"
+        );
+    }
+    let dictionary = get("/i18n.js").await;
+    assert_eq!(dictionary.status, StatusCode::OK);
+    let dictionary = dictionary.text();
+    for label in ["Español (España)", "English"] {
+        assert_eq!(
+            dictionary.matches(label).count(),
+            2,
+            "{label} is an endonym: it must read the same in both columns"
+        );
+    }
+
+    // The toggles are the cards' controls moved into the dialog: one shared icon
+    // per control, an accessible name, and `aria-pressed` as the state a screen
+    // reader announces.
+    for marker in [
+        "document.getElementById('settings-sound').innerHTML = SOUND_ICON",
+        "document.getElementById('settings-vibration').innerHTML = VIBRATION_ICON",
+        "'aria-pressed'",
+    ] {
+        assert!(
+            body.contains(marker),
+            "the modal's toggles must be the cards' own controls: {marker} is missing"
+        );
+    }
+    // Their accessible names come from the same dictionary keys the cards use, so
+    // one name describes one control wherever it appears.
+    for key in [
+        "card.sound",
+        "card.vibration",
+        "card.soundHint",
+        "card.vibrationHint",
+    ] {
+        assert!(
+            body.contains(&format!("t('{key}')")),
+            "the modal must name the toggles from the dictionary: {key} is unused"
+        );
+    }
+
+    // The layout select is filled from the catalogue the panel already fetches, and
+    // the value it starts on is the global default the settings route reports.
+    must_carry(
+        &body,
+        "the layout control must be a select over the catalogue",
+        &["_settings.defaultLayout", "settings.language"],
+    );
+
+    // Everything applies immediately: the modal reads and writes the one settings
+    // route, and the language it receives is applied through the dictionary module.
+    for marker in [
+        "fetch('/api/settings')",
+        "method: 'POST'",
+        "setLocale(",
+        "applyTranslations(",
+    ] {
+        assert!(
+            body.contains(marker),
+            "the modal must read and write the settings route: {marker} is missing"
+        );
+    }
+}
+
+/// Red in the tree this test was written against, where the version lived in the
+/// header and the settings modal had no foot at all. Green only when the dialog
+/// closes with the product's mark and the running version, the header carries no
+/// version, and the panel has no page-level footer either.
+#[tokio::test]
+async fn the_settings_modal_carries_the_mark_and_the_version_at_its_foot() {
+    let page = get("/admin").await;
+    assert_eq!(page.status, StatusCode::OK);
+    let body = page.text();
+    let dialog = settings_dialog(&body);
+
+    let language_at = dialog
+        .find("id=\"settings-language\"")
+        .expect("the language control");
+    let mark_at = dialog
+        .find("id=\"settings-mark\"")
+        .expect("the foot must carry the mark");
+    let version_at = dialog
+        .find("id=\"settings-version\"")
+        .expect("the foot must carry the version");
+    assert!(
+        language_at < mark_at && mark_at < version_at,
+        "the foot reads mark then version, below the controls"
+    );
+
+    let mark_tag_at = dialog[..mark_at]
+        .rfind("<img")
+        .expect("the mark must be an image");
+    let mark_tag_end = mark_at + dialog[mark_at..].find('>').expect("the mark's tag opens");
+    assert!(
+        dialog[mark_tag_at..mark_tag_end].contains("/logo.svg"),
+        "the mark is the product's own artwork"
+    );
+    assert!(
+        body.contains("t('settings.version'"),
+        "the version at the foot goes through the dictionary like every other string"
+    );
+    // The header gave the version up, and the page did not grow a footer instead.
+    let header_end = body.find("</header>").expect("the header must close");
+    assert!(
+        !body[..header_end].contains("app-version"),
+        "the header must carry no version: the modal foot has it"
+    );
+    assert!(
+        !body.contains("<footer"),
+        "no page-level footer may come back"
+    );
+}
+
+/// The settings dialog as served: its opening tag to its own `</dialog>`.
+fn settings_dialog(body: &str) -> &str {
+    let start = body
+        .find("id=\"settings-dialog\"")
+        .expect("the panel needs the settings modal");
+    let end = start
+        + body[start..]
+            .find("</dialog>")
+            .expect("the modal must close");
+    &body[start..end]
+}
+
+/// The panel is translated, and this is the proof that it is translated *whole*:
+/// one dictionary module, two locales, the same keys in both, and every
+/// user-facing string of the panel and the editor reached through a key that exists
+/// in both.
+///
+/// Red environment: leave one Spanish literal in `admin.html`, `layout-builder.js`
+/// or the preview component and the key it should have used is missing from the
+/// panel's markers, so the `data-i18n` scan finds the text node instead; delete one
+/// entry from `en` and the key sets stop matching; drop the fallback line and the
+/// third assertion fails.
+#[tokio::test]
+async fn the_panel_is_translated_by_one_dictionary_with_two_matching_locales() {
+    let module = get("/i18n.js").await;
+    assert_eq!(module.status, StatusCode::OK);
+    assert!(
+        module.content_type_starts_with("text/javascript"),
+        "the dictionary is a module: {}",
+        module.content_type
+    );
+    let source = module.text();
+
+    let spanish = dictionary_keys(&source, "es-ES");
+    let english = dictionary_keys(&source, "en");
+    assert!(
+        spanish.len() >= 60,
+        "the panel carries a real dictionary, not a stub: {} keys",
+        spanish.len()
+    );
+    assert_eq!(
+        spanish, english,
+        "both locales must carry exactly the same keys, or one of them paints a bare key"
+    );
+    assert!(
+        source.contains("DICTIONARY[DEFAULT_LOCALE][key]"),
+        "a missing key must fall back to es-ES, never to the key itself"
+    );
+
+    // Every key the panel uses exists in both columns. The scan covers the two
+    // served files that build the panel and the preview it embeds.
+    let page = get("/admin").await;
+    assert_eq!(page.status, StatusCode::OK);
+    let page = page.text();
+    let builder = get("/layout-builder.js").await;
+    assert_eq!(builder.status, StatusCode::OK);
+    let builder = builder.text();
+
+    let mut used: Vec<String> = Vec::new();
+    for attribute in [
+        "data-i18n=\"",
+        "data-i18n-title=\"",
+        "data-i18n-aria-label=\"",
+        "data-i18n-html=\"",
+    ] {
+        used.extend(keys_after(&page, attribute));
+    }
+    used.extend(keys_after(&page, "t('"));
+    used.extend(keys_after(&builder, "t('"));
+    assert!(
+        used.len() >= 40,
+        "the panel must go through the dictionary: only {} keys are used",
+        used.len()
+    );
+    used.sort();
+    used.dedup();
+    for key in &used {
+        assert!(
+            spanish.contains(key),
+            "{key} is used by the panel and missing from the dictionary"
+        );
+    }
+
+    // The literal the dictionary replaced is gone from the markup: one home per
+    // string is what makes a second locale possible.
+    for literal in [
+        "Ningún dispositivo conectado.",
+        "Añadir un dispositivo",
+        "Ajustes de Mando",
+        "Cargando QR...",
+    ] {
+        assert!(
+            !page.contains(literal),
+            "{literal:?} still lives in the markup instead of the dictionary"
+        );
+    }
+}
+
+/// The keys of one locale block of `web/i18n.js`, read line by line.
+///
+/// The dictionary is written one key per line, four spaces in, inside a block that
+/// opens with `  '<locale>': {` and closes at the next `  }`: a shape a person can
+/// review and a test can read without a JavaScript engine.
+fn dictionary_keys(source: &str, locale: &str) -> Vec<String> {
+    let head = format!("  '{locale}': {{");
+    let start = source
+        .find(&head)
+        .unwrap_or_else(|| panic!("the dictionary must carry {locale}"))
+        + head.len();
+    let rest = &source[start..];
+    let end = rest.find("\n  }").expect("the locale block must close");
+    let mut keys: Vec<String> = rest[..end]
+        .lines()
+        .filter_map(|line| {
+            let rest = line.strip_prefix("    '")?;
+            let key = rest.split("':").next()?;
+            Some(key.to_owned())
+        })
+        .collect();
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
+/// Every `key` that follows `marker` in `source`, up to the closing quote.
+///
+/// The call has to start a word: `createElement('div')` also contains `t('`, and a
+/// `createElement` is not a dictionary lookup.
+fn keys_after(source: &str, marker: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    let mut rest = source;
+    while let Some(at) = rest.find(marker) {
+        let boundary = rest[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|before| !(before.is_alphanumeric() || before == '_' || before == '$'));
+        let after = &rest[at + marker.len()..];
+        if !boundary {
+            rest = after;
+            continue;
+        }
+        if let Some(end) = after.find('\'') {
+            let key = &after[..end];
+            if !key.is_empty()
+                && key
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+            {
+                keys.push(key.to_owned());
+            }
+        }
+        rest = &after[after.find('\'').unwrap_or(after.len())..];
+        if rest.is_empty() {
+            break;
+        }
+    }
+    keys
 }

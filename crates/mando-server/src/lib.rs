@@ -32,7 +32,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use crate::admin::{AdminChannel, PadEvent};
-use crate::config::{ConfigStore, Remembered};
+use crate::config::{ConfigStore, Defaults, DefaultsChange, Remembered, supports_language};
 use crate::discovery::{Announcement, Publication, Publisher};
 use crate::layouts::{LayoutDraft, LayoutSummary};
 use crate::session::{
@@ -47,6 +47,13 @@ pub const DEFAULT_LAYOUT: &str = config::DEFAULT_LAYOUT;
 
 /// What the settings answer when the layout could not be written to the file.
 const LAYOUT_NOT_SAVED: &str = "No se pudo guardar el layout: no sobrevivirá a un reinicio";
+
+/// What the global settings answer when the file could not be written.
+///
+/// The write of the global defaults is all or nothing, so this sentence means the
+/// values on screen never changed either.
+const SETTINGS_NOT_SAVED: &str =
+    "No se pudieron guardar los ajustes: no sobrevivirán a un reinicio";
 
 /// Configuration the server is created with.
 #[derive(Debug, Clone)]
@@ -155,8 +162,10 @@ pub struct SharedState {
     pub version: &'static str,
     /// Port in use.
     pub port: u16,
-    /// Layout handed to new clients.
-    pub default_layout: String,
+    /// What a device that remembers nothing receives when it joins: the layout it
+    /// renders and the two feedbacks. The settings route updates the fields the
+    /// panel touched, so a change reaches the next device and never a connected one.
+    pub defaults: Defaults,
     /// Directory the user layouts live in, or [`None`] when the environment
     /// names none.
     pub layouts_directory: Option<PathBuf>,
@@ -239,6 +248,35 @@ struct SettingsPatch {
     name: Option<String>,
 }
 
+/// The global defaults, in the shape the settings modal reads and writes.
+///
+/// One route answers with the whole contract — the four values, nothing else — so
+/// the modal never has to merge two reads to draw itself, and one write carries
+/// exactly the fields the user touched. `camelCase` is the spelling every other
+/// route of this server speaks, and the spelling the panel posts back.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GlobalSettings {
+    /// Language of the admin panel, one of [`config::LANGUAGES`].
+    language: String,
+    /// Whether a device with nothing remembered gets key feedback sounds.
+    sound_enabled: bool,
+    /// Whether a device with nothing remembered gets haptic feedback.
+    vibration_enabled: bool,
+    /// Layout handed to a device with none remembered.
+    default_layout: String,
+}
+
+/// Optional subset of the global defaults: what one write asks to change.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GlobalSettingsPatch {
+    language: Option<String>,
+    sound_enabled: Option<bool>,
+    vibration_enabled: Option<bool>,
+    default_layout: Option<String>,
+}
+
 /// Builds the application router with fresh state.
 ///
 /// This constructor never publishes `mando.local`: it is the IP-and-QR-only
@@ -294,7 +332,7 @@ fn build_shared(app: AppState) -> Shared {
     // or a supervisor states the answer instead of reading a preferences file. The
     // same rule applies to it: a pinned layout the catalogue cannot serve is not a
     // default.
-    let default_layout = match app.default_layout {
+    let layout = match app.default_layout {
         Some(pinned) if known(pinned) => pinned.to_owned(),
         Some(pinned) => {
             warn!(
@@ -305,11 +343,18 @@ fn build_shared(app: AppState) -> Shared {
         }
         None => config.default_layout().to_owned(),
     };
+    // The two feedbacks come from the file with no override: nothing in the test
+    // surface needs to pin them, and a device that remembers nothing has to receive
+    // exactly what the panel shows.
+    let defaults = Defaults {
+        layout,
+        ..config.defaults()
+    };
 
     Arc::new(Mutex::new(SharedState {
         version: app.version,
         port: app.port,
-        default_layout,
+        defaults,
         layouts_directory,
         config,
         local_ip,
@@ -350,6 +395,10 @@ fn build_router(shared: &Shared) -> Router {
         .route("/api/status", get(status))
         .route("/api/clients", get(list_clients))
         .route("/api/clients/{player_id}/settings", post(update_settings))
+        .route(
+            "/api/settings",
+            get(get_settings).post(update_global_settings),
+        )
         .route("/api/layouts", get(list_layouts).post(save_layout))
         .route("/api/layouts/{id}", get(get_layout).delete(delete_layout))
         .route("/api/qr", get(qr_code))
@@ -861,6 +910,110 @@ async fn update_settings(
     Json(settings_response(&name, &saved)).into_response()
 }
 
+/// The four values the settings modal shows.
+///
+/// Read from the config, not from the live pad: these are the defaults offered to
+/// the next device, and a pad that is already connected keeps its own values.
+fn global_settings(state: &SharedState) -> GlobalSettings {
+    GlobalSettings {
+        language: state.config.language().to_owned(),
+        sound_enabled: state.config.sound_enabled(),
+        vibration_enabled: state.config.vibration_enabled(),
+        default_layout: state.defaults.layout.clone(),
+    }
+}
+
+/// Reads the global defaults: the language of the panel and what a device with
+/// nothing remembered receives.
+async fn get_settings(State(shared): State<Shared>) -> Json<GlobalSettings> {
+    let state = lock(&shared);
+    Json(global_settings(&state))
+}
+
+/// Writes any subset of the global defaults and answers with all four.
+///
+/// The same two refusals the per-device route makes apply here, before anything
+/// changes: an unknown layout would leave every new phone asking for a `404`, and a
+/// language outside the dictionary would leave the panel with no strings to paint.
+/// A refused write never reaches the file. A write that fails is rolled back in
+/// memory too, so a `500` never leaves the server serving a default the file does
+/// not hold.
+async fn update_global_settings(
+    State(shared): State<Shared>,
+    body: Result<Json<GlobalSettingsPatch>, JsonRejection>,
+) -> Response {
+    let Ok(Json(patch)) = body else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Body inválido" })),
+        )
+            .into_response();
+    };
+
+    if let Some(language) = patch.language.as_deref() {
+        if !supports_language(language) {
+            warn!(%language, "idioma desconocido en los ajustes globales");
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("El idioma {language} no está disponible") })),
+            )
+                .into_response();
+        }
+    }
+
+    if let Some(layout) = patch.default_layout.as_deref() {
+        let directory = lock(&shared).layouts_directory.clone();
+        if !layouts::exists(directory.as_deref(), layout) {
+            warn!(%layout, "layout por defecto desconocido en los ajustes globales");
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("El layout {layout} no existe") })),
+            )
+                .into_response();
+        }
+    }
+
+    let change = DefaultsChange {
+        language: patch.language,
+        sound_enabled: patch.sound_enabled,
+        vibration_enabled: patch.vibration_enabled,
+        layout: patch.default_layout,
+    };
+
+    let mut state = lock(&shared);
+    if let Err(error) = state.config.update_defaults(change.clone()) {
+        warn!(%error, "no se pudieron guardar los ajustes globales");
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": SETTINGS_NOT_SAVED })),
+        )
+            .into_response();
+    }
+    // Only what the patch really changed moves: a value the modal did not touch
+    // keeps whatever this server was started with.
+    if let Some(layout) = change.layout {
+        state.defaults.layout = layout;
+    }
+    if let Some(enabled) = change.sound_enabled {
+        state.defaults.sound_enabled = enabled;
+    }
+    if let Some(enabled) = change.vibration_enabled {
+        state.defaults.vibration_enabled = enabled;
+    }
+    let settings = global_settings(&state);
+    drop(state);
+
+    info!(
+        language = %settings.language,
+        sound_enabled = settings.sound_enabled,
+        vibration_enabled = settings.vibration_enabled,
+        layout = %settings.default_layout,
+        "ajustes globales actualizados"
+    );
+    // No pad is touched on purpose: these are the values of the next connection.
+    Json(settings).into_response()
+}
+
 /// Upgrades a request to a WebSocket.
 ///
 /// Requires `ConnectInfo<SocketAddr>`, which [`serve`] always provides. A router
@@ -890,10 +1043,12 @@ async fn handle_socket(socket: WebSocket, shared: Shared, remote_address: String
 
     let assigned = {
         let mut state = lock(&shared);
-        let layout = state.default_layout.clone();
+        // The defaults are read once, here: a change made while this pad is on
+        // screen belongs to the next device, never to this one.
+        let defaults = state.defaults.clone();
         state
             .sessions
-            .assign(&layout, remote_address.clone(), outbound)
+            .assign(&defaults, remote_address.clone(), outbound)
     };
 
     let Some(player_id) = assigned else {
@@ -1038,7 +1193,7 @@ fn apply_client_message(shared: &Shared, player_id: u8, message: ClientMessage) 
     let remembered = match state.config.remembered_layout(&fingerprint, known) {
         Remembered::Nothing => return,
         Remembered::Layout(layout) => layout,
-        Remembered::Gone => state.default_layout.clone(),
+        Remembered::Gone => state.defaults.layout.clone(),
     };
     if current == remembered {
         return;

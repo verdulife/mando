@@ -192,7 +192,7 @@ fn an_unknown_default_layout_warns_once(captured: &Captured) {
             .with_layouts_directory(directory.path.clone())
             .with_config_directory(directory.path.clone()),
     );
-    assert_eq!(shared.lock().unwrap().default_layout, "default");
+    assert_eq!(shared.lock().unwrap().defaults.layout, "default");
     captured.assert_one_warning("el layout por defecto no existe");
 }
 

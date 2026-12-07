@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="es">
+<html lang="es-ES">
 
 <head>
   <meta charset="UTF-8">
@@ -14,17 +14,14 @@
 
 <body class="bg-bg text-text h-screen overflow-y-auto p-6 leading-relaxed font-sans">
   <div class="w-full h-full flex flex-col gap-5">
-    <!-- The header says the product name, the version it is running, and on the
-         right the two controls the page needs: where the source lives and whether
-         the server answers. The address, the port and the pad backend live in the
-         dialog, not here. -->
+    <!-- The header says the product name and, on the right, the three controls the
+         page needs: whether the server answers, the way into the settings modal and
+         where the source lives. The version is at the foot of that modal now, and the
+         address, the port and the pad backend live in the connect dialog. -->
     <header class="flex items-center justify-between gap-4">
       <div class="flex items-center gap-2.5">
         <img src="/logo.svg" alt="" aria-hidden="true" class="h-8 w-auto shrink-0">
-        <div class="flex items-baseline gap-2">
-          <h1 class="text-2xl font-orbitron font-semibold">Mando</h1>
-          <span id="app-version" class="text-sm text-muted"></span>
-        </div>
+        <h1 class="text-2xl font-orbitron font-semibold">Mando</h1>
       </div>
       <div class="flex items-center gap-3">
         <!-- The pill is focusable so the panel can also be revealed by keyboard:
@@ -34,21 +31,21 @@
         <div id="status-wrap" class="relative">
           <span id="status-chip" tabindex="0" aria-describedby="status-details" class="flex items-center gap-2 text-sm text-muted">
             <span id="status-dot" class="w-2 h-2 rounded-full bg-muted"></span>
-            <span id="status-server">Conectando...</span>
+            <span id="status-server" data-i18n="status.connecting"></span>
           </span>
           <!-- What the header stopped showing: the address, the mDNS name, the
                version and how many pads are on. It ships empty because every value
                comes from `/api/status` and the pad map. -->
           <div id="status-details" role="tooltip" aria-hidden="true" class="status-tooltip"></div>
         </div>
-        <button id="connect-button" type="button" title="Añadir un dispositivo" aria-label="Añadir un dispositivo" class="inline-flex items-center gap-1.5 pl-3 pr-4 py-1.5 rounded-full accent-fill text-white text-sm font-semibold hover:brightness-110 transition-all cursor-pointer"><span aria-hidden="true" class="text-lg leading-none">+</span><span>Añadir</span></button>
-<button id="settings-button" type="button" title="Ajustes de Mando" aria-label="Ajustes de Mando" class="inline-flex items-center justify-center w-9 h-9 rounded-full bg-panel border border-panel-border text-muted hover:border-accent hover:text-text transition-colors cursor-pointer"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1.08-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1.08 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></button>
+        <button id="connect-button" type="button" data-i18n-title="header.addAria" data-i18n-aria-label="header.addAria" class="inline-flex items-center gap-1.5 pl-3 pr-4 py-1.5 rounded-full accent-fill text-white text-sm font-semibold hover:brightness-110 transition-all cursor-pointer"><span aria-hidden="true" class="text-lg leading-none">+</span><span data-i18n="header.add"></span></button>
+<button id="settings-button" type="button" data-i18n-title="header.settings" data-i18n-aria-label="header.settings" class="inline-flex items-center justify-center w-9 h-9 rounded-full bg-panel border border-panel-border text-muted hover:border-accent hover:text-text transition-colors cursor-pointer"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1.08-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1.08 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></button>
         <span class="w-px h-6 bg-panel-border shrink-0" aria-hidden="true"></span>
         <!-- The Octocat mark is inline: no extra request, and it inherits the
              pill's colour through `currentColor`. -->
-        <a id="source-link" href="https://github.com/verdulife/mando" target="_blank" rel="noreferrer" aria-label="Abrir el repositorio de Mando en GitHub en una pestaña nueva" title="Abrir el repositorio del proyecto" class="inline-flex items-center gap-2 text-sm text-muted hover:text-text transition-colors">
+        <a id="source-link" href="https://github.com/verdulife/mando" target="_blank" rel="noreferrer" data-i18n-aria-label="header.source" data-i18n-title="header.sourceTitle" class="inline-flex items-center gap-2 text-sm text-muted hover:text-text transition-colors">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true" focusable="false" class="shrink-0"><path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12" /></svg>
-          <span>GitHub</span>
+          <span data-i18n="header.sourceLabel"></span>
         </a>
       </div>
     </header>
@@ -62,8 +59,8 @@
       <!-- The empty page: one sentence and one way in, pushed down so it lands in
            the middle of the space the cards would occupy. -->
       <div id="clients-empty" class="mt-24 text-center">
-        <p id="clients-empty-text" class="text-muted">Ningún dispositivo conectado.</p>
-        <button id="connect-empty" type="button" class="mt-5 inline-flex items-center gap-2 px-4 py-2 rounded-lg accent-fill text-white font-semibold hover:brightness-110 transition-all cursor-pointer">Conectar un dispositivo</button>
+        <p id="clients-empty-text" class="text-muted" data-i18n="empty.title"></p>
+        <button id="connect-empty" type="button" data-i18n="connect.title" class="mt-5 inline-flex items-center gap-2 px-4 py-2 rounded-lg accent-fill text-white font-semibold hover:brightness-110 transition-all cursor-pointer"></button>
       </div>
     </main>
   </div>
@@ -75,16 +72,16 @@
     <div class="flex flex-col gap-4 p-5">
       <div class="flex items-start justify-between gap-4">
         <div>
-          <h2 class="text-lg font-semibold">Conectar un dispositivo</h2>
-          <p class="text-muted text-sm mt-1">Abre esta dirección en el navegador del dispositivo.</p>
+          <h2 class="text-lg font-semibold" data-i18n="connect.title"></h2>
+          <p class="text-muted text-sm mt-1" data-i18n="connect.body"></p>
         </div>
-        <button id="connect-close" type="button" aria-label="Cerrar" title="Cerrar" class="w-8 h-8 shrink-0 flex items-center justify-center rounded-lg bg-panel-hover border border-panel-border text-muted text-lg leading-none hover:border-accent hover:text-text transition-colors cursor-pointer">×</button>
+        <button id="connect-close" type="button" data-i18n-aria-label="common.close" data-i18n-title="common.close" class="w-8 h-8 shrink-0 flex items-center justify-center rounded-lg bg-panel-hover border border-panel-border text-muted text-lg leading-none hover:border-accent hover:text-text transition-colors cursor-pointer">×</button>
       </div>
       <div class="flex flex-col items-center gap-4">
-        <div id="qr-code" class="w-full flex justify-center">Cargando QR...</div>
+        <div id="qr-code" class="w-full flex justify-center"></div>
         <div id="url-list" class="flex flex-col gap-2.5 w-full"></div>
       </div>
-      <p class="text-muted text-xs"><code>mando.local</code> también funciona si el dispositivo tiene un resolvedor Bonjour.</p>
+      <p class="text-muted text-xs" data-i18n-html="connect.note"></p>
     </div>
   </dialog>
 
@@ -92,28 +89,67 @@
        builds it, zones and all, when a card's layout control opens it. There is no
        picker left to serve here. -->
 
-  <!-- Ajustes: the place exists, the settings do not yet. The shell says so
-       instead of inventing switches nobody has decided on. -->
+  <!-- Ajustes: the language of the panel and the three global defaults — sound,
+       vibration and the layout a new device receives. The foot carries the product's
+       mark and the running version, which the header no longer shows. Every value is
+       read from and written to `/api/settings`, so a change applies at once and
+       survives a restart. -->
   <dialog id="settings-dialog" class="settings-dialog bg-panel text-text border border-panel-border rounded-xl p-0 w-[min(94vw,32rem)]">
     <div class="flex flex-col gap-4 p-5">
       <div class="flex items-start justify-between gap-4">
         <div>
-          <h2 class="text-lg font-semibold">Ajustes</h2>
-          <p class="text-muted text-sm mt-1">Los ajustes de Mando vivirán aquí.</p>
+          <h2 class="text-lg font-semibold" data-i18n="settings.title"></h2>
+          <p class="text-muted text-sm mt-1" data-i18n="settings.body"></p>
         </div>
-        <button id="settings-close" type="button" aria-label="Cerrar" title="Cerrar" class="w-8 h-8 shrink-0 flex items-center justify-center rounded-lg bg-panel-hover border border-panel-border text-muted text-lg leading-none hover:border-accent hover:text-text transition-colors cursor-pointer">×</button>
+        <button id="settings-close" type="button" data-i18n-aria-label="common.close" data-i18n-title="common.close" class="w-8 h-8 shrink-0 flex items-center justify-center rounded-lg bg-panel-hover border border-panel-border text-muted text-lg leading-none hover:border-accent hover:text-text transition-colors cursor-pointer">×</button>
       </div>
-      <p class="text-muted text-sm">Todavía no hay ninguno que mostrar: los definiremos antes de añadirlos, para no inventar opciones que nadie ha pedido.</p>
+      <div class="flex flex-col gap-3">
+        <label class="flex items-center justify-between gap-3" for="settings-language">
+          <span class="text-sm" data-i18n="settings.language"></span>
+          <select id="settings-language" class="min-w-36 rounded-lg bg-panel-hover border border-panel-border px-2.5 py-1.5 text-sm text-text">
+            <option value="es-ES" data-i18n="language.es"></option>
+            <option value="en" data-i18n="language.en"></option>
+          </select>
+        </label>
+        <div class="flex items-center justify-between gap-3">
+          <span class="text-sm" data-i18n="card.sound"></span>
+          <button id="settings-sound" type="button" aria-pressed="false" class="shrink-0 inline-flex items-center justify-center w-9 h-9 rounded-lg bg-panel border border-panel-border text-muted hover:border-accent hover:text-text transition-colors cursor-pointer"></button>
+        </div>
+        <div class="flex items-center justify-between gap-3">
+          <span class="text-sm" data-i18n="card.vibration"></span>
+          <button id="settings-vibration" type="button" aria-pressed="false" class="shrink-0 inline-flex items-center justify-center w-9 h-9 rounded-lg bg-panel border border-panel-border text-muted hover:border-accent hover:text-text transition-colors cursor-pointer"></button>
+        </div>
+        <label class="flex items-center justify-between gap-3" for="settings-layout">
+          <span class="text-sm" data-i18n="settings.layout"></span>
+          <select id="settings-layout" class="min-w-36 rounded-lg bg-panel-hover border border-panel-border px-2.5 py-1.5 text-sm text-text"></select>
+        </label>
+      </div>
+      <!-- The foot: the mark and the version, the pair the header used to hold. -->
+      <div class="flex items-center justify-center gap-2 pt-3 border-t border-panel-border text-muted">
+        <img id="settings-mark" src="/logo.svg" alt="" aria-hidden="true" class="h-5 w-auto shrink-0">
+        <span id="settings-version" class="text-sm"></span>
+      </div>
     </div>
   </dialog>
 
-  <script>
+  <!-- One module: it holds the dictionary import the panel needs, so every string
+       this script writes and every string the markup carries is translated through
+       it. `admin.html` ships no user-facing text of its own. -->
+  <script type="module">
+    import { applyTranslations, setLocale, t } from '/i18n.js'
+
     let _layouts = []
     // One card per connected pad, keyed by the player id the server assigned.
     let _pads = new Map()
     let _adminSocket = null
     let _reconnect = null
-    let _emptyNotice = 'Ningún dispositivo conectado.'
+    // The key of the sentence the empty state shows. It changes when the channel
+    // closes, and it is translated when it is painted, so a language change reaches
+    // it without a reload.
+    let _emptyKey = 'empty.title'
+    // The global defaults as `/api/settings` answered them last: the language of the
+    // panel, the two feedbacks and the layout a new device receives.
+    let _settings = null
     // One detail read at a time: the snapshot creates up to eight cards in a row
     // and every one of them would otherwise ask for the same list.
     let _detailsPending = false
@@ -122,18 +158,24 @@
       try { const res = await fetch('/api/layouts'); _layouts = await res.json(); } catch { _layouts = []; }
     }
 
-    // One fetch for everything the load needs: the version beside the title and the
-    // pill's tooltip. On failure `_status` stays null, the version stays empty, and
-    // the tooltip never opens — no blanks.
+    // One fetch for everything the load needs: the version at the foot of the
+    // settings modal and the pill's tooltip. On failure `_status` stays null, the
+    // version stays empty, and the tooltip never opens — no blanks.
     let _status = null
     let _tooltipSignature = ''
 
     async function loadStatus() {
       _status = await fetchStatus();
-      if (_status && _status.version) {
-        document.getElementById('app-version').textContent = `v${_status.version}`;
-      }
+      paintVersion();
       renderStatusTooltip();
+    }
+
+    // The version at the foot of the settings modal. It is painted here and again
+    // after a language change, because the word in front of the number is a
+    // dictionary entry like any other.
+    function paintVersion() {
+      if (!_status || !_status.version) return;
+      document.getElementById('settings-version').textContent = t('settings.version', { version: `v${_status.version}` });
     }
 
     function tooltipRow(label, value) {
@@ -161,24 +203,28 @@
         _tooltipSignature = '';
         return;
       }
-      const signature = `${_status.localIp}:${_status.port}|${_status.mdns}|${_status.version}|${_pads.size}`;
+      const signature = `${_status.localIp}:${_status.port}|${_status.mdns}|${_status.version}|${_pads.size}|${_settings ? _settings.language : ''}`;
       if (signature === _tooltipSignature) return;
       _tooltipSignature = signature;
 
       const rows = [
-        tooltipRow('Dirección', `http://${_status.localIp}:${_status.port}`)
+        tooltipRow(t('common.address'), `http://${_status.localIp}:${_status.port}`)
       ];
+      // `mDNS` is the name of a protocol, not a word of the panel: it is the same in
+      // both locales and stays as it is.
       if (_status.mdns) rows.push(tooltipRow('mDNS', _status.mdns));
-      rows.push(tooltipRow('Versión', `v${_status.version}`));
-      rows.push(tooltipRow('Dispositivos', String(_pads.size)));
+      rows.push(tooltipRow(t('status.version'), `v${_status.version}`));
+      rows.push(tooltipRow(t('status.devices'), String(_pads.size)));
       tooltip.replaceChildren(...rows);
       wrap.setAttribute('data-ready', 'true');
     }
 
     // `layout-builder.js` calls this after saving a layout: the catalogue changed,
-    // so every card has to name its layout again against the new list.
+    // so every card has to name its layout again against the new list, and the
+    // modal's select has to offer the new entry.
     window._refreshLayouts = async () => {
       await fetchLayouts();
+      fillLayoutOptions();
       for (const entry of _pads.values()) paintLayout(entry);
     };
 
@@ -192,7 +238,7 @@
     function setServerState(online) {
       const chip = document.getElementById('status-chip');
       const dot = document.getElementById('status-dot');
-      document.getElementById('status-server').textContent = online ? 'En línea' : 'Sin conexión';
+      document.getElementById('status-server').textContent = t(online ? 'status.online' : 'status.offline');
       dot.className = 'w-2 h-2 rounded-full ' + (online ? 'bg-success' : 'bg-danger');
       // Bare, not a pill: the header stopped wearing them, and this assignment is
       // what used to put it back on every state change.
@@ -200,7 +246,7 @@
     }
 
     function renderQR(url) {
-      document.getElementById('qr-code').innerHTML = `<img src="/api/qr?url=${encodeURIComponent(url)}" alt="Código QR" class="max-w-[260px] w-full h-auto bg-white rounded-lg p-3">`;
+      document.getElementById('qr-code').innerHTML = `<img src="/api/qr?url=${encodeURIComponent(url)}" alt="${t('connect.qrAlt')}" class="max-w-[260px] w-full h-auto bg-white rounded-lg p-3">`;
     }
 
     function renderUrls(urls) {
@@ -210,7 +256,7 @@
             <code class="text-[0.95rem] break-all">${url}</code>
             ${label ? `<div class="text-xs text-muted mt-0.5">${label}</div>` : ''}
           </div>
-          <button onclick="navigator.clipboard.writeText('${url}')" class="px-3 py-1.5 bg-panel-hover border border-panel-border rounded-md text-sm whitespace-nowrap hover:border-accent transition-colors">Copiar</button>
+          <button onclick="navigator.clipboard.writeText('${url}')" class="px-3 py-1.5 bg-panel-hover border border-panel-border rounded-md text-sm whitespace-nowrap hover:border-accent transition-colors">${t('connect.copy')}</button>
         </div>
       `).join('');
     }
@@ -222,7 +268,7 @@
       const status = await fetchStatus();
       const qr = document.getElementById('qr-code');
       if (!status) {
-        qr.textContent = 'No se pudo consultar el servidor.';
+        qr.textContent = t('connect.unreachable');
         document.getElementById('url-list').replaceChildren();
         return;
       }
@@ -230,10 +276,10 @@
       const ipUrl = `http://${status.localIp}:${status.port}/`;
       renderQR(ipUrl);
       const urls = [
-        { url: ipUrl, label: 'Recomendada para dispositivos' }
+        { url: ipUrl, label: t('connect.recommended') }
       ];
       if (status.mdns) {
-        urls.push({ url: `http://${status.mdns}/`, label: 'Alternativa (mDNS)' });
+        urls.push({ url: `http://${status.mdns}/`, label: t('connect.alternative') });
       }
       renderUrls(urls);
     }
@@ -245,7 +291,7 @@
 
     async function openConnectDialog() {
       const dialog = document.getElementById('connect-dialog');
-      document.getElementById('qr-code').textContent = 'Cargando QR...';
+      document.getElementById('qr-code').textContent = t('connect.loading');
       document.getElementById('url-list').replaceChildren();
       if (!dialog.open) dialog.showModal();
       // `showModal` moves the focus into the dialog; naming the close button keeps
@@ -268,19 +314,20 @@
         });
         const data = await res.json().catch(() => null);
         if (!res.ok) {
-          alert((data && data.error) || 'No se pudo actualizar el ajuste');
+          alert((data && data.error) || t('card.settingFailed'));
           return;
         }
         const notice = data && (data.layoutNotice || data.notice);
         if (notice) showCardNotice(entry, notice);
       } catch {
-        alert('No se pudo actualizar el ajuste');
+        alert(t('card.settingFailed'));
       }
     }
 
     // A change can be live and still not survive: the server says so in `notice`
     // when it could not write the settings file. The card says it once, at the
-    // bottom, and lets it fade on its own.
+    // bottom, and lets it fade on its own. The sentence is the server's own and is
+    // shown verbatim: it is the product's voice, in Spanish, in both locales.
     function showCardNotice(entry, text) {
       const previous = entry.card.querySelector('.card-notice');
       if (previous) previous.remove();
@@ -294,7 +341,8 @@
 
     // The card's icons. Each accessory control draws its own state: one element
     // carries both shapes and CSS shows one, so "on" and "off" differ in drawing
-    // and not only in colour.
+    // and not only in colour. The settings modal draws the two feedback controls
+    // with these very constants.
     const SOUND_ICON = '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false" class="toggle-icon"><path d="M4 9.5h3.2L11.5 5v14L7.2 14.5H4z"/><g class="icon-on"><path d="M15 9.2a4 4 0 0 1 0 5.6"/><path d="M18 6.5a8.2 8.2 0 0 1 0 11"/></g><g class="icon-off"><path d="M4 4l16 16"/></g></svg>';
     const VIBRATION_ICON = '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false" class="toggle-icon"><rect x="8" y="3.5" width="8" height="17" rx="2"/><g class="icon-on"><path d="M4.5 9.5v5"/><path d="M19.5 9.5v5"/></g><g class="icon-off"><path d="M4 4l16 16"/></g></svg>';
     const INFO_ICON = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="9"/><path d="M12 11v6"/><path d="M12 7.5h.01"/></svg>';
@@ -302,15 +350,17 @@
 
     // One accessory control: an icon and nothing else, so the drawing stays the
     // protagonist. `title` is the tooltip that explains the control, `aria-label`
-    // its name and `aria-pressed` the state a screen reader announces. The click
-    // only sends the change: what the button shows is what the device reports.
-    function accessoryButton(entry, setting, label, hint, icon) {
+    // its name and `aria-pressed` the state a screen reader announces. Both texts
+    // are dictionary keys, translated at the moment the control is built and again
+    // when the language changes. The click only sends the change: what the button
+    // shows is what the device reports.
+    function accessoryButton(entry, setting, labelKey, hintKey, icon) {
       const button = document.createElement('button');
       button.type = 'button';
       button.className = 'shrink-0 inline-flex items-center justify-center w-9 h-9 rounded-lg bg-panel border border-panel-border text-muted hover:border-accent hover:text-text transition-colors cursor-pointer';
-      button.setAttribute('aria-label', label);
+      button.setAttribute('aria-label', t(labelKey));
       button.setAttribute('aria-pressed', 'false');
-      button.title = hint;
+      button.title = t(hintKey);
       button.innerHTML = icon;
       button.addEventListener('click', () => {
         const next = button.getAttribute('aria-pressed') !== 'true';
@@ -338,19 +388,19 @@
     // changed: the pad channel calls here thirty times a second while a stick moves.
     function renderDeviceTooltip(entry) {
       const detail = entry.detail;
-      const signature = [detail ? detail.platform || '' : '', detail ? 'detail' : 'pending', entry.remoteAddress].join('|');
+      const signature = [detail ? detail.platform || '' : '', detail ? 'detail' : 'pending', entry.remoteAddress, _settings ? _settings.language : ''].join('|');
       if (signature === entry.tooltipSignature) return;
       entry.tooltipSignature = signature;
 
       const rows = [];
-      if (detail && detail.platform) rows.push(tooltipRow('Plataforma', detail.platform));
-      if (entry.remoteAddress) rows.push(tooltipRow('Dirección', entry.remoteAddress));
+      if (detail && detail.platform) rows.push(tooltipRow(t('device.platform'), detail.platform));
+      if (entry.remoteAddress) rows.push(tooltipRow(t('common.address'), entry.remoteAddress));
       if (!detail) {
         // Not a blank line: the server has no report from this device yet, and
         // saying so is the difference between "unknown" and "empty".
         const note = document.createElement('p');
         note.className = 'mt-1 text-muted';
-        note.textContent = 'El dispositivo aún no ha enviado sus datos.';
+        note.textContent = t('device.pending');
         rows.push(note);
       }
       entry.tooltip.replaceChildren(...rows);
@@ -423,7 +473,7 @@
     function paintNumber(badge, number) {
       badge.className = `squircle squircle--${((number - 1) % 8) + 1} shrink-0 flex items-center justify-center text-base font-semibold`;
       badge.textContent = String(number);
-      badge.setAttribute('aria-label', `Mando ${number}`);
+      badge.setAttribute('aria-label', t('card.padNumber', { number }));
     }
 
     function createCard(pad) {
@@ -451,8 +501,8 @@
       info.className = 'card-info relative shrink-0';      const infoButton = document.createElement('button');
       infoButton.type = 'button';
       infoButton.className = 'inline-flex items-center justify-center w-7 h-7 rounded-md bg-panel border border-panel-border text-muted hover:border-accent hover:text-text transition-colors cursor-pointer';
-      infoButton.title = 'Qué sabemos de este dispositivo';
-      infoButton.setAttribute('aria-label', 'Información del dispositivo');
+      infoButton.title = t('device.infoTitle');
+      infoButton.setAttribute('aria-label', t('device.info'));
       infoButton.setAttribute('aria-describedby', `device-info-${pad.playerId}`);
       infoButton.innerHTML = INFO_ICON;
 
@@ -480,8 +530,8 @@
         detail: null, remoteAddress: '', tooltipSignature: '', detailSeen: false
       };
 
-      entry.sound = accessoryButton(entry, 'soundEnabled', 'Sonido al pulsar los botones', 'Activar o desactivar el sonido al pulsar los botones', SOUND_ICON);
-      entry.vibration = accessoryButton(entry, 'vibrationEnabled', 'Vibración al pulsar los botones', 'Activar o desactivar la vibración al pulsar los botones', VIBRATION_ICON);
+      entry.sound = accessoryButton(entry, 'soundEnabled', 'card.sound', 'card.soundHint', SOUND_ICON);
+      entry.vibration = accessoryButton(entry, 'vibrationEnabled', 'card.vibration', 'card.vibrationHint', VIBRATION_ICON);
 
       // The layout control is a button, not a select control: it opens the editor,
       // which draws the layout the device will render and lists the catalogue beside
@@ -489,8 +539,8 @@
       const layoutButton = document.createElement('button');
       layoutButton.type = 'button';
       layoutButton.className = 'flex items-center gap-1.5 min-w-0 max-w-40 px-3 py-1.5 rounded-lg bg-panel border border-panel-border text-sm text-muted hover:border-accent hover:text-text transition-colors cursor-pointer';
-      layoutButton.title = 'Elegir la disposición de los botones';
-      layoutButton.setAttribute('aria-label', 'Elegir la disposición de los botones');
+      layoutButton.title = t('card.layout');
+      layoutButton.setAttribute('aria-label', t('card.layout'));
       layoutButton.setAttribute('aria-haspopup', 'dialog');
       layoutButton.innerHTML = LAYOUT_ICON;
       const layoutText = document.createElement('span');
@@ -571,7 +621,7 @@
       const empty = document.getElementById('clients-empty');
       shapeGrid();
       renderStatusTooltip();
-      document.getElementById('clients-empty-text').textContent = _emptyNotice;
+      document.getElementById('clients-empty-text').textContent = t(_emptyKey);
       if (_pads.size === 0) {
         empty.classList.remove('hidden');
       } else {
@@ -579,8 +629,8 @@
       }
     }
 
-    function resetPads(notice) {
-      _emptyNotice = notice;
+    function resetPads(emptyKey) {
+      _emptyKey = emptyKey;
       for (const playerId of [..._pads.keys()]) removePad(playerId);
       updateEmptyState();
     }
@@ -594,7 +644,7 @@
 
       socket.addEventListener('open', () => {
         setServerState(true);
-        _emptyNotice = 'Ningún dispositivo conectado.';
+        _emptyKey = 'empty.title';
         updateEmptyState();
       });
 
@@ -615,7 +665,7 @@
         if (_adminSocket !== socket) return;
         _adminSocket = null;
         setServerState(false);
-        resetPads('Sin conexión con el servidor. Reintentando...');
+        resetPads('empty.offline');
         if (_reconnect === null) {
           _reconnect = setTimeout(() => { _reconnect = null; connectAdmin(); }, 2000);
         }
@@ -637,28 +687,183 @@
       });
     }
 
+    // ---- Ajustes ------------------------------------------------------------
+    //
+    // `/api/settings` is the one route: it answers with the four values — the
+    // language, the two feedbacks and the default layout — and takes a patch of the
+    // ones the user touched. The server applies a change before it answers, so what
+    // is painted next is what the next device receives. A connected pad is never
+    // touched: a default is what comes next, not what is on screen.
+
+    // The modal's state, painted from the last answer of the route.
+    function paintSettings() {
+      if (!_settings) return;
+      document.getElementById('settings-language').value = _settings.language;
+      document.getElementById('settings-layout').value = _settings.defaultLayout;
+      setPressed(document.getElementById('settings-sound'), _settings.soundEnabled);
+      setPressed(document.getElementById('settings-vibration'), _settings.vibrationEnabled);
+    }
+
+    // The layouts the catalogue serves, in the select the modal shows. The value the
+    // modal opens on is the global default, so choosing another one changes what the
+    // next device receives.
+    function fillLayoutOptions() {
+      const select = document.getElementById('settings-layout');
+      if (!select) return;
+      const previous = select.value;
+      select.replaceChildren(..._layouts.map((layout) => {
+        const option = document.createElement('option');
+        option.value = layout.id;
+        option.textContent = layout.name;
+        return option;
+      }));
+      const wanted = (_settings && _settings.defaultLayout) || previous;
+      if (wanted) select.value = wanted;
+    }
+
+    async function loadSettings() {
+      try {
+        const res = await fetch('/api/settings');
+        if (!res.ok) return null;
+        _settings = await res.json();
+      } catch {
+        return null;
+      }
+      return _settings;
+    }
+
+    // One write, one answer with the whole state: the panel paints what the server
+    // stored, never what it hoped for. A refused value — an unknown layout, a
+    // language the dictionary cannot speak — comes back as a `400` with the server's
+    // own Spanish sentence, and it is shown as it arrives.
+    async function updateGlobalSetting(patch) {
+      try {
+        const res = await fetch('/api/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(patch)
+        });
+        const data = await res.json().catch(() => null);
+        if (!res.ok) {
+          alert((data && data.error) || t('card.settingFailed'));
+          return false;
+        }
+        applySettings(data);
+        return true;
+      } catch {
+        alert(t('card.settingFailed'));
+        return false;
+      }
+    }
+
+    // Everything an answer carries is written here, in one place: the language
+    // repaints the whole panel through the dictionary, and the three defaults
+    // repaint the modal.
+    function applySettings(settings) {
+      _settings = settings;
+      setLocale(settings.language);
+      applyTranslations(document);
+      fillLayoutOptions();
+      repaintPanel();
+    }
+
+    // The strings this script wrote are asked for again after a language change:
+    // the dictionary is the only source, so painting again is translating again.
+    function repaintPanel() {
+      _tooltipSignature = '';
+      paintVersion();
+      renderStatusTooltip();
+      for (const entry of _pads.values()) {
+        paintNumber(entry.badge, entry.number);
+        entry.sound.setAttribute('aria-label', t('card.sound'));
+        entry.sound.title = t('card.soundHint');
+        entry.vibration.setAttribute('aria-label', t('card.vibration'));
+        entry.vibration.title = t('card.vibrationHint');
+        entry.infoButton.title = t('device.infoTitle');
+        entry.infoButton.setAttribute('aria-label', t('device.info'));
+        entry.layoutButton.title = t('card.layout');
+        entry.layoutButton.setAttribute('aria-label', t('card.layout'));
+        entry.tooltipSignature = '';
+        paintLayout(entry);
+      }
+      document.getElementById('clients-empty-text').textContent = t(_emptyKey);
+      if (_adminSocket) setServerState(_adminSocket.readyState === WebSocket.OPEN);
+      const soundToggle = document.getElementById('settings-sound');
+      soundToggle.setAttribute('aria-label', t('card.sound'));
+      soundToggle.title = t('card.soundHint');
+      const vibrationToggle = document.getElementById('settings-vibration');
+      vibrationToggle.setAttribute('aria-label', t('card.vibration'));
+      vibrationToggle.title = t('card.vibrationHint');
+      paintSettings();
+    }
+
+    function wireSettings() {
+      const dialog = document.getElementById('settings-dialog');
+      const gear = document.getElementById('settings-button');
+      const close = document.getElementById('settings-close');
+      if (!dialog || !gear || !close) return;
+
+      // The two toggles are the cards' controls moved into the dialog: the same
+      // icons, the same names from the same keys, and `aria-pressed` as the state.
+      document.getElementById('settings-sound').innerHTML = SOUND_ICON;
+      document.getElementById('settings-vibration').innerHTML = VIBRATION_ICON;
+
+      const toggle = (id, setting, labelKey, hintKey) => {
+        const button = document.getElementById(id);
+        button.setAttribute('aria-label', t(labelKey));
+        button.title = t(hintKey);
+        button.setAttribute('aria-pressed', 'false');
+        button.addEventListener('click', () => {
+          const next = button.getAttribute('aria-pressed') !== 'true';
+          updateGlobalSetting({ [setting]: next });
+        });
+      };
+      toggle('settings-sound', 'soundEnabled', 'card.sound', 'card.soundHint');
+      toggle('settings-vibration', 'vibrationEnabled', 'card.vibration', 'card.vibrationHint');
+
+      document.getElementById('settings-language').addEventListener('change', (event) => {
+        updateGlobalSetting({ language: event.target.value });
+      });
+      document.getElementById('settings-layout').addEventListener('change', (event) => {
+        updateGlobalSetting({ defaultLayout: event.target.value });
+      });
+
+      gear.addEventListener('click', openSettings);
+      close.addEventListener('click', () => dialog.close());
+      dialog.addEventListener('click', (event) => {
+        if (event.target === dialog) dialog.close();
+      });
+    }
+
+    // The modal is read again every time it opens: another tab, or a hand-edited
+    // file, must not leave the panel showing a value the server no longer holds.
+    async function openSettings() {
+      const dialog = document.getElementById('settings-dialog');
+      await loadSettings();
+      fillLayoutOptions();
+      paintSettings();
+      if (!dialog.open) dialog.showModal();
+      document.getElementById('settings-close').focus();
+    }
+
     async function boot() {
+      // The language comes first: every sentence painted below is asked for through
+      // the dictionary, so the locale has to be known before the first one.
+      await loadSettings();
+      if (_settings) {
+        setLocale(_settings.language);
+        applyTranslations(document);
+        paintSettings();
+      }
       wireConnectDialog();
+      wireSettings();
       await fetchLayouts();
+      fillLayoutOptions();
       await loadStatus();
       updateEmptyState();
       connectAdmin();
     }
     boot();
-  </script>
-  <script>
-    // The gear opens the shell. Nothing else to wire yet, and nothing invented.
-    ;(() => {
-      const dialog = document.getElementById('settings-dialog')
-      const gear = document.getElementById('settings-button')
-      const close = document.getElementById('settings-close')
-      if (!dialog || !gear || !close) return
-      gear.addEventListener('click', () => dialog.showModal())
-      close.addEventListener('click', () => dialog.close())
-      dialog.addEventListener('click', (event) => {
-        if (event.target === dialog) dialog.close()
-      })
-    })()
   </script>
 </body>
 
