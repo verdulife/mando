@@ -2,13 +2,14 @@
 //!
 //! Two callers need them and neither may drag a client crate into the binary:
 //! the startup check that decides whether another instance already answers on the
-//! port ([`crate::instance`]), and the tray icon, which reads how many pads are
-//! connected ([`crate::tray`]). Both talk to `127.0.0.1` over plain HTTP with
-//! `Connection: close`, so one request is one read up to the end of the stream and
-//! the JSON is parsed with the same `serde_json` the rest of the tree uses.
+//! port ([`crate::instance`]), and the tray icon, which reads the pads the server
+//! is driving and writes their settings back ([`crate::tray`]). Both talk to
+//! `127.0.0.1` over plain HTTP with `Connection: close`, so one request is one read
+//! up to the end of the stream and the JSON is parsed with the same `serde_json`
+//! the rest of the tree uses.
 
 use anyhow::{Context, Result, anyhow};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::net::Ipv4Addr;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -30,41 +31,106 @@ pub struct Health {
     pub protocol: u32,
 }
 
-/// The fields of `/api/status` Mando reads. Everything else is ignored, so a
-/// field added to the panel's contract does not break the tray.
+/// One pad the server is driving right now, as `/api/clients` reports it.
+///
+/// Only the fields the tray shows are declared: the rest of the document the panel
+/// reads (addresses, counters, device details) is ignored, so a field added there
+/// never breaks the tray.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Status {
-    /// Pads handed to connected devices.
-    pub active_controllers: usize,
+pub struct Client {
+    /// 1-based position in the roster: the number a person reads.
+    pub number: u8,
+    /// Stable identity of this connection, which the settings routes take.
+    pub player_id: u8,
+    /// Whether this device wants key feedback sounds.
+    pub sound_enabled: bool,
+    /// Whether this device wants haptic feedback.
+    pub vibration_enabled: bool,
+    /// Layout identifier this device is using.
+    pub layout: String,
+    /// Custom name the panel stored for this device, when it has one.
+    pub name: Option<String>,
+}
+
+/// One entry of the layout catalogue, as `/api/layouts` reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Layout {
+    /// Identifier used in URLs and in the device settings.
+    pub id: String,
+    /// Human readable name shown in the admin panel.
+    pub name: String,
+}
+
+/// A partial write of one client's settings.
+///
+/// Absent fields are not sent at all: the server treats a missing key as "leave it
+/// alone", so a toggle for sound can never clear the layout a device is holding.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Patch {
+    /// Whether this device wants key feedback sounds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sound_enabled: Option<bool>,
+    /// Whether this device wants haptic feedback.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vibration_enabled: Option<bool>,
+    /// Layout identifier, which the server refuses when the catalogue lacks it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub layout: Option<String>,
 }
 
 /// `GET /health` on the server that serves `port`.
 pub async fn health(port: u16) -> Result<Health> {
-    let body = get(port, "/health").await?;
+    let body = request(port, "GET", "/health", None).await?;
     serde_json::from_str(&body).with_context(|| format!("respuesta de /health: {body}"))
 }
 
-/// How many pads the server that serves `port` reports.
-pub async fn pads(port: u16) -> Result<usize> {
-    let body = get(port, "/api/status").await?;
-    let status: Status =
-        serde_json::from_str(&body).with_context(|| format!("respuesta de /api/status: {body}"))?;
-    Ok(status.active_controllers)
+/// The pads the server that serves `port` is driving, in roster order.
+pub async fn clients(port: u16) -> Result<Vec<Client>> {
+    let body = request(port, "GET", "/api/clients", None).await?;
+    serde_json::from_str(&body).with_context(|| format!("respuesta de /api/clients: {body}"))
 }
 
-/// One `GET` with `Connection: close`, returning the body of a `200`.
-async fn get(port: u16, path: &str) -> Result<String> {
+/// The layouts the catalogue can serve right now.
+pub async fn layouts(port: u16) -> Result<Vec<Layout>> {
+    let body = request(port, "GET", "/api/layouts", None).await?;
+    serde_json::from_str(&body).with_context(|| format!("respuesta de /api/layouts: {body}"))
+}
+
+/// Writes one client's settings and waits for the server to accept them.
+///
+/// The answer is not the new state: the caller that needs one asks
+/// [`clients`] again, which is the only way to know the change was stored.
+pub async fn set_client(port: u16, player_id: u8, patch: &Patch) -> Result<()> {
+    let body = serde_json::to_string(patch).context("serializando los ajustes de un mando")?;
+    let route = format!("/api/clients/{player_id}/settings");
+    request(port, "POST", &route, Some(&body)).await.map(|_| ())
+}
+
+/// One request with `Connection: close`, returning the body of a `200`.
+async fn request(port: u16, method: &str, path: &str, body: Option<&str>) -> Result<String> {
     let mut stream =
         tokio::time::timeout(DEADLINE, TcpStream::connect((Ipv4Addr::LOCALHOST, port)))
             .await
             .map_err(|_| anyhow!("127.0.0.1:{port} no aceptó la conexión en {DEADLINE:?}"))?
             .map_err(|error| anyhow!("no se pudo conectar a 127.0.0.1:{port}: {error}"))?;
 
-    let request =
-        format!("GET {path} HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n");
+    let mut head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        body.map_or(0, str::len)
+    );
+    if body.is_some() {
+        head.push_str("Content-Type: application/json\r\n");
+    }
+    head.push_str("\r\n");
+    let mut request = head.into_bytes();
+    if let Some(body) = body {
+        request.extend_from_slice(body.as_bytes());
+    }
+
     let exchange = async {
-        stream.write_all(request.as_bytes()).await?;
+        stream.write_all(&request).await?;
         stream.flush().await?;
         let mut raw = Vec::new();
         stream.read_to_end(&mut raw).await?;
@@ -165,14 +231,103 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_pad_count_is_read_from_the_status_document() {
-        // Red if the camelCase field stops being read: the tray would say no pad
-        // is connected while phones are driving them.
+    async fn the_pad_list_is_read_from_the_clients_document() {
+        // Red if the camelCase fields stop being read: the tray would name a pad
+        // by the wrong number, or address a toggle to the wrong identity, and the
+        // menu would list a pad whose controls change nothing.
         let fake = Fake::answer(
-            "status",
-            response(r#"{"status":"ok","activeControllers":3,"version":"0.1.0"}"#),
+            "clients",
+            response(
+                r#"[{"number":2,"playerId":5,"remoteAddress":"10.0.0.2","buttonsCount":0,"axesCount":0,"soundEnabled":false,"vibrationEnabled":true,"layout":"arcade-dpad","name":"iPhone de Ana"},{"number":1,"playerId":1,"remoteAddress":"10.0.0.3","buttonsCount":1,"axesCount":0,"soundEnabled":true,"vibrationEnabled":false,"layout":"default","name":null}]"#,
+            ),
         );
-        assert_eq!(pads(fake.port).await.expect("a Mando answer"), 3);
+        let pads = clients(fake.port).await.expect("a Mando answer");
+        assert_eq!(pads.len(), 2);
+        assert_eq!((pads[0].number, pads[0].player_id), (2, 5));
+        assert!(!pads[0].sound_enabled);
+        assert!(pads[0].vibration_enabled);
+        assert_eq!(pads[0].layout, "arcade-dpad");
+        assert_eq!(pads[0].name.as_deref(), Some("iPhone de Ana"));
+        assert_eq!(pads[1].name, None);
+    }
+
+    #[tokio::test]
+    async fn the_catalogue_is_read_as_identifiers_and_names() {
+        // Red if the tray stops reading the catalogue: its layout submenu would be
+        // empty and a layout could not be handed to a pad from the menu.
+        let fake = Fake::answer(
+            "layouts",
+            response(
+                r#"[{"id":"default","name":"Predeterminado"},{"id":"racing","name":"Carreras"}]"#,
+            ),
+        );
+        let layouts = layouts(fake.port).await.expect("a Mando answer");
+        assert_eq!(layouts.len(), 2);
+        assert_eq!(layouts[1].id, "racing");
+        assert_eq!(layouts[1].name, "Carreras");
+    }
+
+    #[tokio::test]
+    async fn one_toggle_posts_a_patch_with_only_the_field_it_touches() {
+        // Red if the patch carries every field: a click on «Sonido» would send
+        // `layout: null` as well and the server would clear the layout the device
+        // is holding, or refuse the whole patch.
+        let recorded = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a free port");
+        listener
+            .set_nonblocking(true)
+            .expect("poll the fake server");
+        let port = listener.local_addr().expect("the bound address").port();
+        let seen = std::sync::Arc::clone(&recorded);
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut buffer = [0_u8; 4096];
+                        let read = std::io::Read::read(&mut stream, &mut buffer).unwrap_or(0);
+                        let text = String::from_utf8_lossy(&buffer[..read]).into_owned();
+                        if let Some(seen) = seen.lock().ok().as_mut() {
+                            **seen = text;
+                        }
+                        let _ = std::io::Write::write_all(
+                            &mut stream,
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                        );
+                        return;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => return,
+                }
+            }
+        });
+
+        set_client(
+            port,
+            5,
+            &Patch {
+                sound_enabled: Some(false),
+                ..Patch::default()
+            },
+        )
+        .await
+        .expect("the fake server accepts the write");
+
+        let request = recorded.lock().expect("the recorded request").clone();
+        assert!(
+            request.starts_with("POST /api/clients/5/settings HTTP/1.1\r\n"),
+            "{request}"
+        );
+        assert!(
+            request.contains("Content-Type: application/json"),
+            "the server refuses a body it cannot read: {request}"
+        );
+        assert!(
+            request.ends_with(r#"{"soundEnabled":false}"#),
+            "only the field the click touched may travel: {request}"
+        );
     }
 
     #[tokio::test]

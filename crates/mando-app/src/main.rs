@@ -109,7 +109,7 @@ async fn run(port: u16) -> Result<()> {
     // `quit` stays owned here as well: a tray that could not start drops its clone,
     // and a notification nobody sent must never stop the server.
     let quit = std::sync::Arc::new(tokio::sync::Notify::new());
-    let _tray = tray::start(port, std::sync::Arc::clone(&quit)).await;
+    let _tray = tray::start(port, VERSION, std::sync::Arc::clone(&quit)).await;
     mando_server::serve_until(state, addr, async move {
         quit.notified().await;
     })

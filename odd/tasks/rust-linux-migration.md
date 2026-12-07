@@ -72,6 +72,7 @@ compartidas, que es lo que hace válida esta afirmación.
 | T27 | El cortafuegos deja de ser la razón silenciosa por la que un móvil no conecta: el instalador abre el puerto que sirve Mando cuando hay uno activo (ufw o firewalld, de forma idempotente), `mando doctor` lo comprueba y `--fix-firewall` lo abre, y el modal de ajustes enseña el puerto y el estado —solo lectura, sin escalar privilegios— con el comando para copiar | S1 | inline | ✔ L57 |
 | T28 | El camino de release deja de ser un archivo que nadie ha ejecutado: se audita contra los ficheros reales (nombres de los cuatro activos en los cuatro pasos, destino musl estático, versión de la etiqueta frente a la del binario, alcance de la attestation), se arregla el horneado de la versión que publicaba un instalador que se negaba a instalar, se añade `workflow_dispatch` que construye sin publicar, y se prueba en local todo lo que no necesita musl: AppImage real desde un binario debug, reenvío de `serve`/`doctor` en su `AppRun`, instalador horneado, instalación escalonada sin red y rechazo de una suma incorrecta | S1, S3, S6, S7 | inline | ✔ L58 |
 | T29 | Presencia en el escritorio: icono de bandeja (`ksni` sobre `zbus`, sin GTK ni Qt) con `Abrir el panel`, `Estado` y `Salir`, cuya ausencia solo deja una línea de registro; un único mecanismo de arranque —la entrada XDG, sin unidad de `systemd --user`— con `mando doctor` informando de instalar una, ninguna o dos; y una segunda instancia que reconoce a Mando por `/health` y su versión de protocolo, dice en una frase dónde está el servidor que ya corre y sale con 0 | S1 | inline | ✔ L59 |
+| T30 | La bandeja pasa a ser la de verdad: el casco de `web/logo.svg` como icono —nombre `-symbolic` publicado en el tema de iconos para que la barra lo tiña con su color, más mapas de bits blancos y negros embebidos para las barras que ignoran los nombres— y un menú que lista cada mando con su número y su color, su sonido, su vibración y su layout, con cabecera de marca, versión y estado del servidor y un pie con abrir el panel, añadir un mando y salir | S1 | inline | ✔ L60 |
 
 ## Log
 
@@ -4600,3 +4601,245 @@ registro y `serve` sigue sirviendo.
   real actualizada. (4) `README.md` sigue describiendo las dos unidades de
   arranque (líneas 94-95 y 104) y no estaba entre las rutas que este trabajo podía
   tocar: queda para el siguiente cambio.
+
+**L60 (T30: la bandeja es el casco y su menú son los mandos, 2026-12-07):** la
+bandeja de L59 era un cuadrado de color con tres entradas. Ahora es la marca y el
+producto: un casco que se pinta con el color de la barra y un menú que dice qué
+mandos hay conectados y los cambia.
+
+- **Lo que la barra de este equipo honra de verdad, medido, no supuesto.** La
+  barra de Omarchy es Quickshell:
+  `/usr/share/omarchy/shell/plugins/bar/widgets/Tray.qml` dibuja cada item con
+  `Image { source: item.icon }` y, si el nombre acaba en `-symbolic`, no lo pinta
+  tal cual: lo usa como **máscara** (`MultiEffect` con `maskSource`) y le pasa por
+  encima `bar.foreground`. Todo lo demás se dibuja como llega. Y para saber qué
+  elige Quickshell entre `IconName` e `IconPixmap` se arrancó una segunda instancia
+  de `qs` con una config propia de sondeo (`qs -p`, sin ventanas, matada por PID)
+  contra el bus de la sesión: con el binario anterior el item llegaba como
+  `icon=image://icon/input-gaming` aunque también publicaba `IconPixmap`, es decir
+  **gana el nombre**; el `Sunshine` del escritorio, que solo da mapa de bits, llega
+  como `image://qspixmap/2/1`. Tercer hallazgo, y el que decidió el diseño:
+  `IconThemePath` y su `?path=` **no** funcionan en este Quickshell — pide
+  `image://icon/mando-symbolic?path=/tmp/…` y el registro dice
+  `Could not load icon "mando-symbolic?path=/tmp/…"`, con lo que el icono no se
+  dibuja. Con el fichero en `$XDG_DATA_HOME/icons/hicolor/scalable/apps/`, el
+  mismo `image://icon/mando-symbolic` carga (`Image.status = Ready`, 22×22) y no
+  hay ningún `Could not load icon`.
+- **Por eso hay dos mecanismos, y este es el orden.** (1) `IconName =
+  mando-symbolic`: el casco monocromo se publica en el directorio del tema
+  `hicolor` del usuario (el que todo tema hereda) y la barra lo tiñe con su propio
+  `foreground`, que es el único mecanismo que sigue el color exacto de una barra y
+  sobrevive a un cambio de tema sin que el servidor haga nada. (2) `IconPixmap`,
+  siempre presente: 16, 22, 24, 32, 48 y 64 px en ARGB32, blancos para barra oscura
+  y negros para barra clara. Un host que ignora los nombres, o al que le falla la
+  búsqueda en el tema, dibuja uno de esos; y si el fichero no se puede escribir,
+  `IconName` se apaga (`""`) para que ningún host se quede pidiendo un nombre que
+  no existe. Ese es el escalón de degradación, y está probado.
+- **Los mapas de bits se generan una vez y se commitean.**
+  `scripts/generate-tray-icons.sh` (necesita `rsvg-convert` y `python3`, ninguno
+  entra en el binario) centra el `viewBox` de `web/logo.svg` en un cuadrado con un
+  12 % de margen, escribe `crates/mando-app/assets/mando-symbolic.svg` con un
+  relleno plano y rasteriza los doce `.argb` (6 tamaños × 2 tonos) decodificando el
+  PNG que emite librsvg con `zlib` de la biblioteca estándar. `include_bytes!` en
+  el binario: sin rasterizador en tiempo de ejecución, sin decoder de imágenes y
+  sin descarga en el build. Los tamaños son los del slot de la barra (16, 22), el
+  panel de GNOME y Plasma (24) y esos mismos slots a 2x (32, 48, 64); el host elige
+  el más cercano.
+- **De dónde sale el color de la barra.** Del fichero que la propia barra lee:
+  `~/.local/state/omarchy/current/theme/colors.toml` (`Commons/Color.qml` toma de
+  ahí su `foreground`). Manda `mode`; si no está, decide el brillo de `foreground`
+  (un `foreground` claro es una barra oscura). Se relee en cada refresco, así que
+  cambiar de tema mueve el icono. Sin ese fichero —cualquier otro escritorio— la
+  respuesta por defecto es «barra oscura», que es el caso normal, y las barras que
+  tiñen el nombre cubren el resto. La costura está detrás de un trait (`Hint`) para
+  que el test le dé la respuesta de una barra que no existe en vez de escribir un
+  tema en `$HOME`.
+- **El menú, tal como se lee.** Cabecera `Mando 0.1.0` + `Servidor en línea` (o
+  `Servidor sin conexión`), y por cada mando del servidor una fila de título
+  `Mando N · <color>` (más ` — <nombre>` si el panel guardó uno), `Sonido` y
+  `Vibración` como casillas y un submenú `Layout` con el catálogo y el del mando
+  marcado. Sin mandos, una fila `Ningún mando conectado`. Pie: `Abrir el panel`,
+  `Añadir un mando`, `Salir`. Los colores son los ocho tonos del panel
+  (`--color-pad-1..8` de `web/styles-input.css`) por el número que da el servidor,
+  en palabras porque una fila de menú no se pinta; un test lee la hoja y compara la
+  tabla para que no se separen. Con un mando son once filas; con tres, veinte.
+- **Añadir un mando: cómo se llega.** El diálogo de conexión es un `<dialog>` del
+  panel, sin dirección propia (su contenido se pide al abrirlo), así que la fila
+  abre `http://localhost:<puerto>/admin`, que es la página cuyo botón `Añadir` lo
+  abre. Se dice aquí porque la fila y `Abrir el panel` acaban en la misma
+  dirección: la diferencia está en el nombre de la acción, no en el destino.
+- **El clic izquierdo.** `ksni 0.3.8` expone `Tray::MENU_ON_ACTIVATE`, que publica
+  `ItemIsMenu` y retira `Activate` de la interfaz. Es lo que Quickshell lee como
+  `onlyMenu` para abrir el menú con el botón izquierdo: en el sondeo, el item nuevo
+  llega con `onlyMenu=true` y el viejo (binario anterior) con `onlyMenu=false`, y
+  el método `Activate` ya no aparece en la introspección. El botón derecho abre el
+  mismo menú, que es lo que hacía antes; lo que cambia es lo que hay dentro.
+- **Una casilla no se cree a sí misma.** El callback de una fila no puede esperar
+  (es síncrono y bloquea el menú), así que manda un `Command` por un canal sin
+  límite y una tarea hace `POST /api/clients/{playerId}/settings` con **solo** el
+  campo tocado (el servidor trata una clave ausente como «no lo toques»: apagar el
+  sonido no puede borrar el layout), relee `/api/clients` y `/api/layouts` y
+  repinta con esa respuesta. Si el servidor rechaza el cambio, la fila sigue como
+  estaba. El refresco de dos segundos es lo que hace que un cambio hecho en el
+  panel aparezca en el menú.
+- **Verificado en el bus de la sesión, con un mando de verdad.** Un cliente
+  WebSocket mínimo en `python3` (`/tmp/mando-verify/wsclient.py`) se conecta a
+  `/ws` y manda `device_info`; `/api/clients` pasa a listar un mando. Con el
+  binario debug en el puerto 7494, `gdbus`/`Gio` sobre el bus real dicen:
+  `IconName = 'mando-symbolic'`, `ItemIsMenu = True`, `IconThemePath = ''`,
+  `ToolTip = Mando 0.1.0 / Estado: 1 mando conectado`, `IconPixmap` con los seis
+  tamaños y `has Activate = False`. El volcado de `com.canonical.dbusmenu`
+  (`GetLayout`) devuelve el menú entero, con `Mando 1 · verde`, `Sonido
+  [checkmark=1]`, `Vibración [checkmark=1]`, el submenú `Layout` con el catálogo
+  del equipo y `Xbox [checkmark=1]` marcado. Un `POST {"soundEnabled":false}` a la
+  misma ruta que usa la bandeja devuelve 200, `/api/clients` lo refleja y **tres
+  segundos después el menú del item dice `Sonido [checkmark=0]`** sin que nadie
+  tocara la bandeja: el refresco trae la verdad del servidor. Un segundo `POST
+  {"layout":"racing"}` mueve la marca del submenú a `Racing`. Todos los procesos se
+  mataron por PID exacto (95589 el servidor, 83853/83851 el sondeo anterior). El
+  fichero `~/.local/share/icons/hicolor/scalable/apps/mando-symbolic.svg` que
+  escribe ese arranque se queda donde está: es lo que hace el producto.
+- **El binario estático, otra vez.** `PATH=$HOME/.cargo/bin:$PATH cargo build
+  --release --target x86_64-unknown-linux-musl -p mando-app` termina en 10,2 s y
+  produce `target/x86_64-unknown-linux-musl/release/mando`: **11 791 624 bytes**
+  (L59: 11 593 384; los ~69 KB de mapas de bits y el código nuevo), `file` dice
+  `ELF 64-bit LSB pie executable, x86-64, … static-pie linked`, `ldd` dice
+  `statically linked`, `--version` contesta `mando 0.1.0`, `doctor` da los siete
+  chequeos y un `serve` suyo en el puerto 7496 se registró en el vigilante con
+  `IconName = 'mando-symbolic'` e `ItemIsMenu = True`. Matado por PID exacto.
+- **Tests nuevos y qué los pone rojos.** Veintidós. En `crates/mando-app/src/tray.rs`
+  (veinte, cada uno con su entorno escrito en el comentario): los dos mapas de bits
+  de cada tamaño (`both_variants_are_embedded_at_every_size_a_bar_can_ask_for`,
+  rojo observado al mover un tamaño de la tabla: «left: 17, right: 16»), el tono
+  correcto por barra (`a_dark_bar_gets_the_white_helmet_and_a_light_bar_the_black_one`,
+  rojo al cruzar los dos ficheros: «a dark bar needs a light icon: left: Some(0),
+  right: Some(255)»), el nombre publicado en el tema
+  (`the_symbolic_icon_is_published_into_the_icon_theme_and_is_left_alone_after`,
+  rojo al no escribir el fichero), el nombre apagado cuando no se puede publicar
+  (`a_drawing_that_cannot_be_published_turns_the_name_off`, rojo al devolverlo
+  siempre: «left: "mando-symbolic", right: ""»), el nombre solo cuando está en
+  disco y con mapas de bits al lado (`the_name_is_advertised_only_when_it_is_on_disk`,
+  rojo con la publicación rota), la pista que elige variante con una barra de
+  mentira (`the_hint_decides_which_variant_the_item_draws`, rojo al ignorar la
+  pista: «the tint changed, so the item must be updated»), la lectura del tema de
+  Omarchy (`omarchy_state_says_which_tint_the_bar_uses`), el color y el nombre por
+  mando (`a_pad_named_in_the_panel_reaches_the_heading_with_its_colour`,
+  `the_palette_words_are_the_tones_the_panel_paints`, rojo al cambiar un tono de la
+  tabla), la forma del menú con uno, tres y ningún mando
+  (`one_pad_reads_as_a_heading_its_two_switches_and_its_layout_picker`,
+  `three_pads_read_as_three_headings_with_their_controls_under_them`,
+  `an_empty_menu_says_so_instead_of_listing_nothing`, rojos los tres al perder el
+  color del título), las tres acciones de siempre
+  (`the_menu_keeps_the_actions_the_desktop_needed`), que cada fila hable de su
+  mando (`every_row_asks_the_server_to_change_the_pad_it_belongs_to`, rojo si el
+  título pierde el color), el ida y vuelta de una casilla
+  (`a_toggle_is_sent_and_the_row_is_repainted_from_the_servers_answer`, rojo sin el
+  POST: «one click is one write: left: 0, right: 1», y rojo con el estado invertido
+  al llegar: «a refused change leaves the switch where the server says it is»), el
+  servidor que no contesta (`a_server_that_does_not_answer_keeps_the_pads_and_says_it_is_offline`,
+  rojo si se vacía la lista), el clic izquierdo
+  (`a_left_click_opens_the_menu_that_lists_the_pads`, rojo con la constante a
+  `false`), las dos frases de estado y el recuento del tooltip, y el cierre de
+  siempre. En `crates/mando-app/src/local.rs` dos más: la lista de
+  `/api/clients` (`the_pad_list_is_read_from_the_clients_document`, rojo si dejan
+  de leerse los campos `camelCase`) y el catálogo (`the_catalogue_is_read_as_identifiers_and_names`),
+  más `one_toggle_posts_a_patch_with_only_the_field_it_touches`, rojo si el cuerpo
+  lleva los cuatro campos en vez de uno. Total: **397 tests en 27 suites** (L59:
+  379), 0 fallos, 71 unitarios de `mando-app` (eran 53). `fmt --all --check` y
+  `clippy --workspace --all-targets -- -D warnings` limpios, sin `#[allow]` y sin
+  `unsafe`.
+- **Lo que no se ha podido verificar aquí.** (1) El píxel en la barra: se ha
+  comprobado por D-Bus lo que recibe (`image://icon/mando-symbolic`,
+  `onlyMenu=true`) y que Quickshell carga la imagen, no que el casco esté pintado
+  en la pantalla en ese color. (2) Que la barra del escritorio ya en marcha vuelva
+  a mirar el tema de iconos: el fichero se escribió con la sesión empezada y no se
+  ha reiniciado Quickshell, así que el icono puede aparecer al siguiente arranque.
+  (3) Un clic de verdad sobre `Abrir el panel`/`Añadir un mando`/`Salir`: el menú
+  se ha leído por D-Bus y sus callbacks están probados, no pulsados. (4) Un tema
+  claro de Omarchy: la lectura está probada con ficheros de mentira, este equipo
+  está en oscuro.
+
+**L61 (T30, remate: la fila dice la verdad, el icono se publica cuando hay bandeja,
+y el diseño queda escrito, 2026-12-07):** tres cosas que L60 dejó a medias.
+
+- **`ARCHITECTURE.md`, § «Desktop presence».** Aprobado como superficie extra y
+  reescrito solo ahí: la sección «The tray icon.» deja las tres entradas y pasa a
+  describir el menú tal como es (cabecera con marca, versión y estado del servidor;
+  un bloque por mando con su número y color, sonido, vibración y el submenú de
+  layouts; pie con abrir el panel, añadir un mando y salir), por qué las dos
+  acciones del pie ya no son la misma dirección, y `MENU_ON_ACTIVATE`; y un párrafo
+  nuevo, «The icon is the helmet, and it follows the bar.», con los dos mecanismos
+  (`IconName` simbólico publicado en el tema frente a `IconPixmap` embebido), la
+  precedencia medida y la evidencia de esta máquina (Quickshell prefiere el nombre;
+  `IconThemePath` y `?path=` no los honra), los tamaños, el script que los genera y
+  de dónde sale el tinte. Nada más de ese fichero se tocó.
+- **`Añadir un mando` deja de ser un segundo nombre de `Abrir el panel`.** El panel
+  abre su diálogo de conexión cuando se le pide con `?connect=1`, y la fila de la
+  bandeja apunta a `http://localhost:<puerto>/admin?connect=1` (`panel_url(port,
+  true)`), mientras `Abrir el panel` sigue yendo a `/admin`. En `web/admin.html` es
+  una sola función nueva, `openConnectFromAddress`, llamada desde `boot() después
+  de `wireConnectDialog()`: lee el parámetro, lo quita de la dirección con
+  `history.replaceState` y abre el `<dialog>` que ya existe. No hay ruta nueva ni
+  ningún otro cambio de comportamiento: el «una vez» es exactamente el
+  `replaceState`, así que un recargado, un marcador o un ida y vuelta a `/admin` no
+  vuelven a abrir nada. `web/sw.js` sube `CACHE_NAME` de `mando-v34` a
+  `mando-v35` porque el panel es un fichero servido y cacheado; `web/styles.css` no
+  se mueve (sha256 `fae1b939…a552172` antes y después de `web/build-css.sh`, la
+  hoja regenerada es idéntica byte a byte).
+- **El test de la fila, y qué lo pone rojo.** Dos en
+  `crates/mando-app/tests/admin_connect.rs`, que leen el panel **servido** (las
+  mismas `mando_server::assets::get("admin.html")` con las que responde el router,
+  sin runtime de JavaScript que este árbol no tiene): el parámetro se lee con su
+  único valor (`searchParams.get('connect') !== '1'`), se consume
+  (`delete` + `history.replaceState`), la reescritura va **antes** de
+  `openConnectDialog()`, y el panel sigue teniendo **un** `id="connect-dialog"`,
+  el que abre el `+` de la cabecera, sin marcado nuevo dentro del manejador
+  (`!handler.contains('<')`). Rojos observados: al borrar el `delete`+`replaceState`
+  («the parameter is consumed, not left in the address»), al quitar el
+  `addEventListener` del `+` («the `+` of the header keeps opening that dialog by
+  hand»). El otro lado del contrato —la dirección que la fila entrega al
+  navegador— es un unitario en `src/tray.rs`,
+  `the_add_a_device_row_points_at_the_panels_connect_dialog`, rojo al volver a
+  `/admin`: `left: "http://localhost:7355/admin", right:
+  "http://localhost:7355/admin?connect=1"`.
+- **El icono se publica solo si la bandeja existe, y una casa que no lo acepta no
+  rompe nada.** `start()` ya no escribe antes de `spawn()`: el `Tray` nace con
+  `named` a `false` (`Arc<AtomicBool>`) y la publicación pasa por `announce(spawned,
+  data_home)`, que exige las dos cosas —item aceptado por la sesión y un
+  `XDG_DATA_HOME` que admita el fichero— antes de escribir y de encender el nombre
+  con un `handle.update`. Comprobado con el binario real: con
+  `XDG_RUNTIME_DIR`/`XDG_DATA_HOME` en un directorio temporal y sin bus, el
+  registro dice `sin bandeja del escritorio: el servidor sigue sirviendo sin icono`
+  y `/health` contesta, y `find` sobre ese `XDG_DATA_HOME` no encuentra **nada** (ni
+  el directorio `icons/`); con el bus de la sesión y un `XDG_DATA_HOME` en modo
+  500, el item arranca, deja un `WARN sin icono con nombre: la bandeja usará el
+  mapa de bits error=Permission denied … path=…/icons/hicolor/scalable/apps`, el
+  proceso sigue sirviendo, el directorio queda intacto y por D-Bus el item publica
+  `IconName = ''` con los seis `IconPixmap` (los dos procesos, PIDs 106611 y
+  106748, matados por PID exacto).
+- **Los iconos se regeneran idénticos.** `sha256sum` de los 13 activos antes y
+  `sha256sum -c` después de volver a ejecutar `scripts/generate-tray-icons.sh`:
+  13 de 13 «la suma coincide». Los dos de referencia:
+  `mando-symbolic.svg` `7318e61995c1f7248208354fa8686bc4cbb9881a0162b1c44da2bb44598882b4`
+  y `22-on-dark.argb`
+  `94b7156db5b08cc2b6ae23ad94945d521bd12187aa7ebf9db5361c2c0d75d822`.
+- **El binario estático, tras estos cambios.** `cargo build --release --target
+  x86_64-unknown-linux-musl -p mando-app` termina en 19,1 s y da
+  `target/x86_64-unknown-linux-musl/release/mando`: **11 797 296 bytes**, `file`
+  dice `ELF 64-bit LSB pie executable, x86-64, … static-pie linked`, `ldd` dice
+  `statically linked`, `--version` contesta `mando 0.1.0`. Un `serve` suyo en el
+  puerto 7501 con `XDG_DATA_HOME` temporal se registró en el vigilante con
+  `IconName = 'mando-symbolic'`, `ItemIsMenu = True` y los seis mapas, y escribió
+  el icono en ese `XDG_DATA_HOME`, no en el real. Matado por PID exacto.
+- **Verificación.** `cargo run -p xtask -- ci` en verde con **401 tests en 28
+  suites** (L60: 397 en 27), 0 fallos: 73 unitarios de `mando-app` (eran 71) y 2 de
+  `admin_connect` son los cuatro nuevos; el resto, igual. `fmt --all --check` y
+  `clippy --workspace --all-targets -- -D warnings` limpios, sin `#[allow]` nuevo
+  y sin `unsafe`. `web/styles.css` no cambia de hash; solo `web/admin.html` y
+  `web/sw.js` se mueven en `web/`.
+- **Lo que no se puede ver aquí.** Que la barra ya en marcha vuelva a mirar el tema
+  de iconos: se ha comprobado lo que recibe por D-Bus (`image://icon/mando-symbolic`,
+  `onlyMenu=true`) y que Quickshell carga la imagen, no que el casco esté pintado en
+  la pantalla, en el color de la barra, ahora mismo. Puede hacer falta reiniciar el
+  shell para que su caché de tema vea el fichero nuevo.
+

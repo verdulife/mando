@@ -367,18 +367,71 @@ the server to work.
 **The tray icon.** While `serve` runs it registers a `StatusNotifierItem` through
 `ksni`, which speaks the KDE/freedesktop protocol over `zbus` — the same pure-Rust
 D-Bus stack discovery already uses, so no GTK, no Qt and no C library joins the
-static binary. Its menu is three entries:
+static binary. Its menu is the product in miniature:
 
-- `Abrir el panel` runs `xdg-open http://localhost:<port>/admin`. A session without
-  `xdg-open` (bare TTY, remote shell, minimal WM) is one `DEBUG` line: the address
-  is printed at startup and the panel's QR code is the other way in.
-- `Estado` states how many pads are connected, or that there are none. It comes
-  from `/api/status` (`activeControllers`), the document the admin panel reads, so
-  the tray cannot disagree with the panel. It is refreshed every two seconds and
-  the item is only updated when the number changes.
-- `Salir` notifies a `tokio::sync::Notify` that `serve_until` awaits beside
-  `SIGTERM`/`SIGINT`: one graceful shutdown, whichever arrives first, which is what
-  withdraws `mando.local` from Avahi.
+- A header: `Mando <version>` and `Servidor en línea` (or `Servidor sin conexión`).
+- One block per connected pad, in roster order: a heading with its number and the
+  colour the panel gives that number (`Mando 1 · verde`), the name stored in the
+  panel when there is one, then `Sonido` and `Vibración` as checkable rows and a
+  `Layout` submenu holding the catalogue with the pad's current layout ticked.
+- A foot with `Abrir el panel` (`xdg-open http://localhost:<port>/admin`),
+  `Añadir un mando` (`/admin?connect=1`, which opens the connect dialog the panel
+  already has, once: the page reads the parameter and drops it with
+  `replaceState`, so a reload is a plain `/admin`) and `Salir`.
+
+Both mouse buttons reach it: `MENU_ON_ACTIVATE` publishes `ItemIsMenu`, which is
+what every host reads to send a left click to the menu, and it also withdraws the
+`Activate` method so hosts that ignore the property stop waiting for a
+double click. A left click that called `Activate` would leave the pads reachable
+only with the right button.
+
+No row changes the item it is drawn from. A row sends a `Command` down an
+unbounded channel — the callbacks may not `await` — and one task writes it with a
+`POST /api/clients/{playerId}/settings` carrying only the field the click touched
+(the server treats a missing key as "leave it alone", so turning sound off cannot
+clear the layout), reads `/api/clients` and `/api/layouts` again and redraws from
+that answer. A change the server refuses therefore shows as unchanged, which is
+the truth; the two-second refresh is what makes a change requested from the panel
+appear in the menu.
+
+**The icon is the helmet, and it follows the bar.** `scripts/generate-tray-icons.sh`
+renders `web/logo.svg` once, off line, with `rsvg-convert`: it writes
+`crates/mando-app/assets/mando-symbolic.svg` and two raw ARGB buffers per size,
+white for a dark bar and black for a light one, at 16, 22, 24, 32, 48 and 64 pixels
+(a thin bar's slot, GNOME's and Plasma's panel, and those slots at 2x). Everything
+is `include_bytes!`d, so neither an SVG rasteriser nor an image decoder joins the
+binary and the build stays hermetic.
+
+`org.kde.StatusNotifierItem` has no light/dark switch, so both mechanisms a host
+can use are provided:
+
+- `IconName` is `mando-symbolic`, and the drawing is published to
+  `$XDG_DATA_HOME/icons/hicolor/scalable/apps/` — but only once the session has
+  accepted the item, so a machine with no bus leaves nothing in the user's home —
+  the user icon-theme directory every theme inherits from. A host that resolves
+  names looks it up in the theme and, when the name ends in `-symbolic`, paints
+  *its own* foreground through the icon's alpha — the helmet then has the bar's
+  exact colour, and a theme swap needs nothing from the server. Measured on this
+  machine, in Omarchy's bar (`Quickshell`'s `SystemTray`,
+  `/usr/share/omarchy/shell/plugins/bar/widgets/Tray.qml`): the item arrives as
+  `image://icon/mando-symbolic` and the icon loads. `IconThemePath` and its
+  `?path=` query are **not** honoured by the Quickshell installed here — it logs
+  `Could not load icon "mando-symbolic?path=…"` and draws nothing — which is why the
+  drawing goes into the theme instead of riding on the item.
+- `IconPixmap` is always present, coloured for the bar's tint. A host that ignores
+  names, or whose theme lookup fails, draws one of those. In Omarchy's bar the name
+  wins whenever it is set (`image://icon/…` over `image://qspixmap/…`), so the
+  pixel maps are the floor, not the ceiling.
+
+The tint comes from the bar's own answer when the desktop publishes one: Omarchy
+generates `~/.local/state/omarchy/current/theme/colors.toml`, which is what its
+`Commons/Color.qml` reads for `foreground`, so `mode` — or the brightness of
+`foreground` when there is no `mode` — decides which pixel map is shipped. It is
+re-read on every refresh, so swapping theme moves the icon. Everywhere else the
+answer is a dark bar, the usual case, and hosts that tint the name cover the rest.
+A home that refuses the file turns `IconName` off and leaves the pixel maps doing
+the work: an unresolvable name is worse than no name, because a host that prefers
+names would then draw nothing at all.
 
 Absence is detected twice, because it has two shapes. A session with no bus makes
 `spawn()` fail (headless run, `ssh` without a session): one `WARN`, and the server

@@ -711,6 +711,22 @@
       });
     }
 
+    // `/admin?connect=1` opens that same dialog, once.
+    //
+    // It is how the tray's «Añadir un mando» means what it says instead of being a
+    // second name for «Abrir el panel»: no route of its own, no other behaviour —
+    // the parameter is read, dropped from the address with `replaceState` and the
+    // modal the `+` opens is opened. Dropping it is what keeps it to once: a
+    // reload, a bookmark or a back-and-forth is a plain `/admin`, so a dialog never
+    // appears on a visit nobody asked for.
+    function openConnectFromAddress() {
+      const address = new URL(location.href);
+      if (address.searchParams.get('connect') !== '1') return;
+      address.searchParams.delete('connect');
+      history.replaceState(null, '', `${address.pathname}${address.search}${address.hash}`);
+      openConnectDialog();
+    }
+
     // ---- Ajustes ------------------------------------------------------------
     //
     // `/api/settings` is the one route: it answers with the four values — the
@@ -982,6 +998,7 @@
         paintSettings();
       }
       wireConnectDialog();
+      openConnectFromAddress();
       wireSettings();
       await fetchLayouts();
       fillLayoutOptions();
