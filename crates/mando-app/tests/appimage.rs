@@ -128,6 +128,100 @@ fn a_dynamic_binary_is_refused() {
 }
 
 #[test]
+fn a_static_pie_binary_is_accepted() {
+    // Red environment: Rust's musl target produces `static-pie linked`, and a check
+    // that only matches the older "statically linked" spelling refuses the very
+    // binary the release builds, so the AppImage step could never pass. `file` is
+    // stubbed because a real static binary cannot be produced here.
+    let scratch = Scratch::new("static-pie");
+    fs::create_dir_all(scratch.join("tmp")).expect("create the temporary directory");
+    fs::create_dir_all(scratch.join("bin")).expect("create the stub directory");
+    fake_appimagetool(&scratch);
+    let stub = scratch.join("bin/file");
+    write_file(
+        &stub,
+        "#!/bin/sh\nprintf '%s\\n' 'ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), static-pie linked, not stripped'\n",
+        0o755,
+    );
+    let binary = scratch.join("mando-static");
+    write_file(&binary, "not a real binary", 0o755);
+    let path = std::env::var("PATH").unwrap_or_default();
+    let output = std::process::Command::new("bash")
+        .arg(repository().join("scripts/build-appimage.sh"))
+        .args([
+            "--binary",
+            &binary.display().to_string(),
+            "--output",
+            &scratch.join("mando.AppImage").display().to_string(),
+        ])
+        .env("PATH", format!("{}:{path}", scratch.join("bin").display()))
+        .env("APPIMAGETOOL", scratch.join("appimagetool"))
+        .env("MANDO_CAPTURE", scratch.join("capture"))
+        .env("TMPDIR", scratch.join("tmp"))
+        .current_dir(&scratch.root)
+        .output()
+        .expect("the AppImage recipe must run");
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "a static-pie binary must be accepted: {errors}"
+    );
+}
+
+#[test]
+fn the_runner_gives_options_to_mando_and_a_subcommand_as_it_comes() {
+    // Red environment: `AppRun --version` inserted `serve` and asked the server for
+    // its version, which clap answers with "unexpected argument". Options belong to
+    // `mando`; only a real subcommand is forwarded as it comes.
+    let scratch = Scratch::new("apprun-args");
+    fs::create_dir_all(scratch.join("usr/bin")).expect("create usr/bin");
+    fs::copy(
+        repository().join("scripts/appimage/AppRun"),
+        scratch.join("AppRun"),
+    )
+    .expect("the runner is checked in");
+    let recorder = scratch.join("usr/bin/mando");
+    write_file(
+        &recorder,
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" > \"$(dirname \"$0\")/../args\"\n",
+        0o755,
+    );
+    let run_runner = |args: &[&str]| {
+        std::process::Command::new("sh")
+            .arg(scratch.join("AppRun"))
+            .args(args)
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .expect("the runner runs")
+    };
+    let written_args = || {
+        fs::read_to_string(scratch.join("usr/args"))
+            .expect("the recorder wrote its arguments")
+            .trim()
+            .to_owned()
+    };
+
+    run_runner(&["--version"]);
+    assert_eq!(
+        written_args(),
+        "--version",
+        "an option goes to mando, not to serve"
+    );
+    run_runner(&["doctor", "--port", "7400"]);
+    assert_eq!(
+        written_args(),
+        "doctor --port 7400",
+        "a subcommand passes verbatim"
+    );
+    run_runner(&[]);
+    assert_eq!(
+        written_args(),
+        "serve",
+        "no arguments still starts the server"
+    );
+}
+
+#[test]
 fn the_appdir_carries_the_binary_runner_desktop_entry_and_icon() {
     // Red environment: an AppDir without AppRun, with the desktop entry missing
     // its version or icon, or with the binary outside `usr/bin`. The AppRun must
@@ -248,15 +342,16 @@ fn the_runner_forwards_a_subcommand_verbatim() {
 }
 
 #[test]
-fn the_runner_still_inserts_serve_for_server_options() {
-    // Red environment: passing every argument through untouched breaks
-    // `mando.AppImage --port 7400`, which is how the server is started without a
-    // subcommand. `serve --port 7400` must stay a no-op insertion.
+fn the_runner_hands_server_options_to_mando_without_inserting_serve() {
+    // Red environment: inserting `serve` in front of every option is what made
+    // `mando.AppImage --version` ask the server for its version and receive
+    // "unexpected argument". Options are mando's, and `serve` is already its default
+    // subcommand, so the insertion is unnecessary and harmful.
     let scratch = Scratch::new("forward-options");
     let appdir = appdir_with_recorder(&scratch);
     let output = run_apprun(&scratch, &appdir, &["--port", "7400"]);
     assert!(output.status.success(), "{output:?}");
-    assert_eq!(probe_log(&scratch).trim(), "serve --port 7400");
+    assert_eq!(probe_log(&scratch).trim(), "--port 7400");
 
     fs::write(scratch.join("probe.log"), "").expect("clear the recorder log");
     let explicit = run_apprun(&scratch, &appdir, &["serve", "--port", "7400"]);

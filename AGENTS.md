@@ -41,6 +41,18 @@ cargo run -p mando-app -- serve
 cargo run -p mando-app -- doctor
 cargo run -p mando-app -- doctor --fix-udev
 cargo run -p mando-app -- doctor --fix-udev --dry-run
+
+# The static binary the release ships. `rustup` is not needed for daily work, only
+# for this target: the system `rustc` carries the host std alone.
+rustup target add x86_64-unknown-linux-musl          # once
+cargo build --release --target x86_64-unknown-linux-musl -p mando-app
+file target/x86_64-unknown-linux-musl/release/mando  # "static-pie linked"
+```
+
+That binary is what `install.sh` accepts and what the AppImage wraps. Rust emits a
+**static-pie** executable, and `file` calls it `static-pie linked`, never
+`statically linked`: a check that only knows the older spelling refuses the very
+binary the release builds.
 cargo run -p mando-app -- doctor --probe-pad
 ```
 

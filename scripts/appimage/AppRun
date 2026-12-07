@@ -45,10 +45,17 @@ fi
 
 # Arranca el servidor, salvo que el primer argumento ya sea un subcomando de
 # Mando: así «mando.AppImage doctor --fix-udev» ejecuta doctor y no
-# «mando serve doctor --fix-udev», que clap rechaza con código 2. Sin subcomando
-# se sigue insertando `serve`, para que «mando.AppImage --port 7400» funcione.
+# «mando serve doctor --fix-udev», que clap rechaza con código 2.
+#
+# Una opción nunca se reenvía a `serve`: «mando.AppImage --version» preguntaba por
+# la versión del servidor y recibía un error de argumento, porque la opción viajaba
+# como `mando serve --version`. Las opciones son de `mando`, y `serve` ya es su
+# subcomando por defecto, así que se pasan tal cual.
 case "${1:-}" in
     serve | doctor)
+        exec "$BINARY" "$@"
+        ;;
+    -*)
         exec "$BINARY" "$@"
         ;;
     *)
