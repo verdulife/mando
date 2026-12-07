@@ -276,6 +276,68 @@ impl Drop for Server {
     }
 }
 
+/// The phone app speaks the language the panel stored, from the one dictionary.
+///
+/// Red environment: an `index.html` that never reads the stored language (the pad
+/// says «Conectando...» under an English panel), a dictionary module that is not the
+/// panel's (two copies of the same sentences, one of them stale), or a bootstrap that
+/// runs after the component so the chip is painted in Spanish and corrected on the
+/// next socket event. None of those is visible in the served text.
+#[test]
+fn the_phone_speaks_the_language_the_panel_chose() {
+    let Some(chrome) = chromium() else { return };
+    let scratch = Scratch::new("phone-language");
+    // The setting the panel writes, before the server starts: the language is the
+    // server's, not the browser's, so nothing here depends on `Accept-Language` or on
+    // a hand-driven click.
+    let config = scratch.join("config/mando");
+    fs::create_dir_all(&config).expect("create the config directory");
+    fs::write(
+        config.join("config.toml"),
+        "version = 2\ndefault_layout = \"default\"\nlanguage = \"en\"\nsound_enabled = true\nvibration_enabled = true\n",
+    )
+    .expect("write the config file");
+
+    let server = Server::start(&scratch, "phone-language");
+    let browser = Browser::start(&chrome, &scratch);
+    let mut page = open_admin(&server, &browser, "/");
+
+    // The pad's own words, painted from the dictionary in the stored language.
+    page.wait_for(
+        "document.getElementById('status') && document.getElementById('status').textContent === 'Connected'",
+        PAGE_TIMEOUT,
+        "the pad to greet in English",
+    );
+    let lang = page.evaluate("document.documentElement.lang");
+    assert_eq!(
+        lang.as_str(),
+        Some("en"),
+        "the page must declare the language it is speaking: {lang}"
+    );
+
+    // The drawing is built too, so the page is the real pad and not a stalled
+    // bootstrap: a translation that never finishes rendering is a blank screen.
+    page.wait_for(
+        "document.querySelector('#app mando-button, #app mando-pad, #app mando-joystick') !== null",
+        PAGE_TIMEOUT,
+        "the layout to be drawn",
+    );
+
+    // The server's greeting uses the same setting: the socket speaks the language of
+    // the page that opened it. The number is the pad's place in the roster — the page
+    // itself already holds one — so only the sentence is asserted.
+    let phone = Phone::connect(server.port);
+    let greeting = phone
+        .hello
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    assert!(
+        greeting.starts_with("Connected as Mando "),
+        "the greeting travels in the stored language, not in the browser's: {greeting:?}"
+    );
+}
+
 /// `MANDO_CHROMIUM`, then the usual names on `PATH`, then the Playwright cache.
 ///
 /// Returns `None` only when the local opt-out is set; every other way of not

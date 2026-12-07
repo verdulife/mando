@@ -1,4 +1,9 @@
+import { t } from '../i18n.js'
 import { buildLayout } from './grid-engine.js'
+
+// The key of the word the status chip shows once the socket is open, so a language
+// change paints the same sentence again instead of keeping a copy of it.
+const CONNECTED = 'phone.connected'
 
 class MandoGamepad extends HTMLElement {
   constructor() {
@@ -39,7 +44,7 @@ class MandoGamepad extends HTMLElement {
     this._statusEl = document.createElement('div')
     this._statusEl.id = 'status'
     this._statusEl.className = 'fixed top-2 left-1/2 -translate-x-1/2 max-w-[calc(100%-20px)] px-3.5 py-1.5 text-xs text-white bg-danger/90 rounded-full opacity-0 pointer-events-none transition-opacity duration-200 z-50 whitespace-nowrap'
-    this._statusEl.textContent = 'Conectando...'
+    this._statusEl.textContent = t('phone.connecting')
     this.appendChild(this._statusEl)
 
     // Layout
@@ -76,13 +81,13 @@ class MandoGamepad extends HTMLElement {
 
   connect() {
     if (this._ws) return
-    this.setStatus('Conectando...')
+    this.setStatus('phone.connecting')
     const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:'
     const wsUrl = `${protocol}//${location.host}/ws`
     this._ws = new WebSocket(wsUrl)
 
     this._ws.onopen = () => {
-      this.setStatus('Conectado')
+      this.setStatus(CONNECTED)
       setTimeout(() => {
         if (this._ws && this._ws.readyState === WebSocket.OPEN) {
           this._ws.send(JSON.stringify({
@@ -99,13 +104,13 @@ class MandoGamepad extends HTMLElement {
     }
 
     this._ws.onclose = () => {
-      this.setStatus('Desconectado. Reconectando...')
+      this.setStatus('phone.disconnected')
       this._ws = null
       this._reconnectTimer = setTimeout(() => this.connect(), 1000)
     }
 
     this._ws.onerror = () => {
-      this.setStatus('Error de conexión')
+      this.setStatus('phone.error')
     }
 
     this._ws.onmessage = (event) => {
@@ -217,9 +222,12 @@ class MandoGamepad extends HTMLElement {
 
   // ===== UI helpers =====
 
-  setStatus(text) {
-    this._statusEl.textContent = text
-    this._statusEl.classList.toggle('visible', text !== 'Conectado')
+  // One word, drawn from the dictionary at the moment it is shown: `key` is a
+  // `phone.*` entry and never a sentence, so the app cannot hold a language of its
+  // own. Everything but the connected state stays on screen.
+  setStatus(key) {
+    this._statusEl.textContent = t(key)
+    this._statusEl.classList.toggle('visible', key !== CONNECTED)
   }
 }
 customElements.define('mando-gamepad', MandoGamepad)

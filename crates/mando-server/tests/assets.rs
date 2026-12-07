@@ -234,8 +234,12 @@ async fn admin_header_carries_the_source_pill_and_never_the_version() {
         "the version element must have moved into the modal, not been renamed in place"
     );
     assert!(
-        body.contains("status.version"),
-        "the version must come from /api/status, never from the markup"
+        body.contains("_status.version") && body.contains("t('settings.version'"),
+        "the version must come from /api/status into the modal's foot, never from the markup"
+    );
+    assert!(
+        !body.contains("t('status.version'"),
+        "the status sheet gave the version up: the modal foot is its only home"
     );
     assert!(
         !body.contains("v0.1.0"),
@@ -875,12 +879,15 @@ async fn admin_status_pill_describes_itself_with_a_tooltip() {
         "the tooltip must ship empty; its values come from /api/status and the pad map"
     );
 
-    // Filled from the one fetch the load already makes, plus the pad map.
+    // Filled from the one fetch the load already makes, plus the pad map. The
+    // version is not one of these rows any more: the sheet says the address, the
+    // mDNS name and how many pads are on, and the running version has one home at
+    // the foot of the settings modal — which
+    // [`the_status_sheet_no_longer_carries_the_version`] pins.
     for marker in [
         "renderStatusTooltip",
         "_status.localIp",
         "_status.mdns",
-        "_status.version",
         "_pads.size",
         "removeAttribute('data-ready')",
     ] {
@@ -2291,6 +2298,158 @@ async fn the_settings_modal_offers_two_resets_and_asks_first() {
         assert!(
             !body.contains(forbidden),
             "the panel must never run «{forbidden}»: it reports, it does not escalate"
+        );
+    }
+}
+
+/// The status sheet under the chip stopped carrying the version.
+///
+/// Red in the tree this test was written against, where the sheet listed the
+/// address, the mDNS name, the running version and the pad count: the version had
+/// two homes, the sheet and the foot of the settings modal, and the header's promise
+/// to show it nowhere else was only half kept. Green only when the sheet is the
+/// address, the mDNS name and the pads, and `paintVersion` is the one reader of
+/// `_status.version`.
+#[tokio::test]
+async fn the_status_sheet_no_longer_carries_the_version() {
+    let page = get("/admin").await;
+    assert_eq!(page.status, StatusCode::OK);
+    let body = page.text();
+
+    let start = body
+        .find("function renderStatusTooltip()")
+        .expect("the panel needs the sheet's renderer");
+    let sheet = &body[start
+        ..start
+            + body[start..]
+                .find("data-ready', 'true')")
+                .expect("the sheet ends")];
+
+    for marker in ["_status.localIp", "_status.mdns", "_pads.size"] {
+        assert!(
+            sheet.contains(marker),
+            "the sheet still says the address, the mDNS name and the pad count: {marker} is missing"
+        );
+    }
+    assert!(
+        !sheet.contains("version"),
+        "the status sheet must not carry the version any more: {sheet}"
+    );
+
+    // One home for the number, and it is the modal's foot.
+    assert!(
+        body.contains("t('settings.version'"),
+        "the modal's foot must still print the running version"
+    );
+
+    // And the dictionary cannot hand the sheet a word it no longer uses, so a
+    // leftover key never looks like permission to put the row back.
+    let dictionary = get("/i18n.js").await;
+    assert_eq!(dictionary.status, StatusCode::OK);
+    assert!(
+        !dictionary.text().contains("'status.version'"),
+        "the panel stopped using status.version: the dictionary must not carry it"
+    );
+}
+
+/// The phone app speaks the language the panel chose, from the same dictionary.
+///
+/// Red in the tree this test was written against, where `index.html` carried no
+/// dictionary at all and `mando-gamepad.js` hardcoded `Conectando...`,
+/// `Conectado`, `Desconectado. Reconectando...` and `Error de conexión`: the panel
+/// was translated and the pad in the hand was not, which is the half-finished job
+/// this task closes. Green only when the page reads the stored language before the
+/// pad defines its words, the component asks the dictionary for every sentence it
+/// shows, and both columns carry the four `phone.*` keys.
+#[tokio::test]
+async fn the_phone_speaks_the_language_the_server_stores() {
+    let page = get("/").await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(
+        page.content_type_starts_with("text/html"),
+        "the phone gets a page: {}",
+        page.content_type
+    );
+    let body = page.text();
+
+    // The page carries the dictionary and takes the language from the server, from
+    // the same route the panel writes.
+    must_carry(
+        &body,
+        "the phone must take the language from the server",
+        &[
+            "import { loadStoredLocale } from '/i18n.js'",
+            "await loadStoredLocale()",
+        ],
+    );
+
+    // Before the pad defines its words: the components below run in order, so the
+    // status chip starts in the right language instead of correcting itself.
+    let language_at = body
+        .find("loadStoredLocale")
+        .expect("the page reads the stored language");
+    let component_at = body
+        .find("/components/mando-gamepad.js")
+        .expect("the page loads the pad");
+    assert!(
+        language_at < component_at,
+        "the language must be read before the pad component runs"
+    );
+
+    // Every sentence the pad shows is a key, and no Spanish literal survives in it.
+    let component = get("/components/mando-gamepad.js").await;
+    assert_eq!(component.status, StatusCode::OK);
+    let component = component.text();
+    must_carry(
+        &component,
+        "the touch app must read its words from the dictionary",
+        &[
+            "import { t } from '../i18n.js'",
+            "t('phone.connecting')",
+            "setStatus('phone.connecting')",
+            "setStatus('phone.disconnected')",
+            "setStatus('phone.error')",
+            "this._statusEl.textContent = t(key)",
+        ],
+    );
+    for literal in [
+        "'Conectando...'",
+        "'Conectado'",
+        "'Desconectado. Reconectando...'",
+        "'Error de conexión'",
+    ] {
+        assert!(
+            !component.contains(literal),
+            "{literal} still lives in the component instead of the dictionary"
+        );
+    }
+
+    // One dictionary, not two: both columns carry the four keys, and they really
+    // are two languages of the same sentences.
+    let dictionary = get("/i18n.js").await;
+    assert_eq!(dictionary.status, StatusCode::OK);
+    let dictionary = dictionary.text();
+    for key in [
+        "phone.connecting",
+        "phone.connected",
+        "phone.disconnected",
+        "phone.error",
+    ] {
+        assert_eq!(
+            dictionary.matches(&format!("'{key}'")).count(),
+            2,
+            "{key} must exist in both columns, or one locale paints a bare key"
+        );
+    }
+    for sentence in [
+        "'phone.connected': 'Conectado'",
+        "'phone.connected': 'Connected'",
+        "'phone.disconnected': 'Desconectado. Reconectando...'",
+        "'phone.disconnected': 'Disconnected. Reconnecting...'",
+    ] {
+        assert!(
+            dictionary.contains(sentence),
+            "the phone's sentences must be translated, not copied: {sentence} is missing"
         );
     }
 }

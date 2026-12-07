@@ -33,9 +33,10 @@
             <span id="status-dot" class="w-2 h-2 rounded-full bg-muted"></span>
             <span id="status-server" data-i18n="status.connecting"></span>
           </span>
-          <!-- What the header stopped showing: the address, the mDNS name, the
-               version and how many pads are on. It ships empty because every value
-               comes from `/api/status` and the pad map. -->
+          <!-- What the header stopped showing: the address, the mDNS name and how
+               many pads are on. The running version is not here either — it has one
+               home, the foot of the settings modal. It ships empty because every
+               value comes from `/api/status` and the pad map. -->
           <div id="status-details" role="tooltip" aria-hidden="true" class="status-tooltip"></div>
         </div>
         <button id="connect-button" type="button" data-i18n-title="header.addAria" data-i18n-aria-label="header.addAria" class="inline-flex items-center gap-1.5 pl-3 pr-4 py-1.5 rounded-full accent-fill text-white text-sm font-semibold hover:brightness-110 transition-all cursor-pointer"><span aria-hidden="true" class="text-lg leading-none">+</span><span data-i18n="header.add"></span></button>
@@ -223,9 +224,9 @@
       renderStatusTooltip();
     }
 
-    // The version at the foot of the settings modal. It is painted here and again
-    // after a language change, because the word in front of the number is a
-    // dictionary entry like any other.
+    // The version at the foot of the settings modal, and the only place the panel
+    // shows it. It is painted here and again after a language change, because the
+    // word in front of the number is a dictionary entry like any other.
     function paintVersion() {
       if (!_status || !_status.version) return;
       document.getElementById('settings-version').textContent = t('settings.version', { version: `v${_status.version}` });
@@ -243,10 +244,12 @@
       return row;
     }
 
-    // The panel under the pill: address, mDNS name when the server published one,
-    // version, and the number of pads, read from the map so it stays true as pads
-    // come and go. It is rebuilt only when one of those values changes, because the
-    // pad channel calls here on every update.
+    // The panel under the pill: the address, the mDNS name when the server published
+    // one, and the number of pads, read from the map so it stays true as pads come and
+    // go. The version is not part of it: the modal's foot is where the running version
+    // lives, and two places for one number is one place too many. It is rebuilt only
+    // when one of those values changes, because the pad channel calls here on every
+    // update.
     function renderStatusTooltip() {
       const wrap = document.getElementById('status-wrap');
       const tooltip = document.getElementById('status-details');
@@ -256,7 +259,7 @@
         _tooltipSignature = '';
         return;
       }
-      const signature = `${_status.localIp}:${_status.port}|${_status.mdns}|${_status.version}|${_pads.size}|${_settings ? _settings.language : ''}`;
+      const signature = `${_status.localIp}:${_status.port}|${_status.mdns}|${_pads.size}|${_settings ? _settings.language : ''}`;
       if (signature === _tooltipSignature) return;
       _tooltipSignature = signature;
 
@@ -266,7 +269,6 @@
       // `mDNS` is the name of a protocol, not a word of the panel: it is the same in
       // both locales and stays as it is.
       if (_status.mdns) rows.push(tooltipRow('mDNS', _status.mdns));
-      rows.push(tooltipRow(t('status.version'), `v${_status.version}`));
       rows.push(tooltipRow(t('status.devices'), String(_pads.size)));
       tooltip.replaceChildren(...rows);
       wrap.setAttribute('data-ready', 'true');
@@ -380,7 +382,8 @@
     // A change can be live and still not survive: the server says so in `notice`
     // when it could not write the settings file. The card says it once, at the
     // bottom, and lets it fade on its own. The sentence is the server's own and is
-    // shown verbatim: it is the product's voice, in Spanish, in both locales.
+    // shown verbatim, in the language the server stored: translating it here would
+    // be the second copy of a sentence this panel does not own.
     function showCardNotice(entry, text) {
       const previous = entry.card.querySelector('.card-notice');
       if (previous) previous.remove();
@@ -1041,7 +1044,7 @@
     // One write, one answer with the whole state: the panel paints what the server
     // stored, never what it hoped for. A refused value — an unknown layout, a
     // language the dictionary cannot speak — comes back as a `400` with the server's
-    // own Spanish sentence, and it is shown as it arrives.
+    // own sentence, written in the stored language, and it is shown as it arrives.
     async function updateGlobalSetting(patch) {
       try {
         const res = await fetch('/api/settings', {

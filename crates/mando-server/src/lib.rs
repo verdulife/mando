@@ -11,11 +11,12 @@ pub mod diagnostics;
 pub mod discovery;
 pub mod firewall;
 pub mod layouts;
+pub mod messages;
 pub mod network;
 pub mod session;
 
 use axum::extract::rejection::JsonRejection;
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -38,25 +39,14 @@ use crate::admin::{AdminChannel, PadEvent};
 use crate::config::{ConfigStore, Defaults, DefaultsChange, Remembered, supports_language};
 use crate::discovery::{Announcement, Publication, Publisher};
 use crate::layouts::{LayoutDraft, LayoutEdit, LayoutSummary};
-use crate::session::{
-    ClientSummary, NAME_NOT_SAVED, NAME_WITHOUT_DEVICE, Session, SessionManager, clean_name,
-};
+use crate::messages::{Locale, Message};
+use crate::session::{ClientSummary, Session, SessionManager, clean_name};
 
 /// Port Mando listens on when nothing else is configured.
 pub const DEFAULT_PORT: u16 = 7355;
 
 /// Layout used for clients that have not chosen one.
 pub const DEFAULT_LAYOUT: &str = config::DEFAULT_LAYOUT;
-
-/// What the settings answer when the layout could not be written to the file.
-const LAYOUT_NOT_SAVED: &str = "No se pudo guardar el layout: no sobrevivirá a un reinicio";
-
-/// What the global settings answer when the file could not be written.
-///
-/// The write of the global defaults is all or nothing, so this sentence means the
-/// values on screen never changed either.
-const SETTINGS_NOT_SAVED: &str =
-    "No se pudieron guardar los ajustes: no sobrevivirán a un reinicio";
 
 /// Configuration the server is created with.
 #[derive(Debug, Clone)]
@@ -229,6 +219,21 @@ pub struct SharedState {
 
 /// Handle to the shared state, cloneable into handlers.
 pub type Shared = Arc<Mutex<SharedState>>;
+
+impl SharedState {
+    /// The language the server writes its own sentences in.
+    ///
+    /// Read from the stored settings every time one is built, so the answer a
+    /// refused route gives follows the language the panel wrote a moment earlier
+    /// without a restart, and the phone's greeting follows the same setting.
+    /// [`Locale::from_setting`] is where an unknown or absent value lands in
+    /// Spanish; the file is already validated when it is written and normalised when
+    /// it is loaded, so that is a guard rather than the usual path.
+    #[must_use]
+    pub fn locale(&self) -> Locale {
+        Locale::from_setting(self.config.language())
+    }
+}
 
 /// Body of `/health`.
 #[derive(Debug, Clone, Serialize)]
@@ -654,12 +659,6 @@ struct ResetReport {
     settings: GlobalSettings,
 }
 
-/// The sentence a reset answers with when the file could not be written.
-///
-/// The write is all or nothing, so this means nothing was forgotten either: the
-/// panel may show it and the server is still running on what the file holds.
-const RESET_NOT_SAVED: &str = "No se pudo guardar el cambio: no se ha olvidado nada";
-
 /// `POST /api/devices/forget`: forget every remembered device.
 ///
 /// This is the smaller of the two resets on purpose. A device has a name the panel
@@ -672,6 +671,7 @@ const RESET_NOT_SAVED: &str = "No se pudo guardar el cambio: no se ha olvidado n
 /// arrives as a device nobody knows, with the defaults.
 async fn forget_devices(State(shared): State<Shared>) -> Response {
     let mut state = lock(&shared);
+    let locale = state.locale();
     let settings = match state.config.forget_devices() {
         Ok(forgotten) => {
             let settings = global_settings(&state);
@@ -686,7 +686,7 @@ async fn forget_devices(State(shared): State<Shared>) -> Response {
         Err(error) => {
             drop(state);
             warn!(%error, "no se pudieron olvidar los dispositivos");
-            return reset_refused();
+            return reset_refused(locale);
         }
     };
     Json(settings).into_response()
@@ -704,6 +704,7 @@ async fn forget_devices(State(shared): State<Shared>) -> Response {
 /// receives, never what a connected one is holding.
 async fn reset_settings(State(shared): State<Shared>) -> Response {
     let mut state = lock(&shared);
+    let locale = state.locale();
     let settings = match state.config.reset_to_factory() {
         Ok(forgotten) => {
             // The next device receives the factory values; the ones already
@@ -721,7 +722,7 @@ async fn reset_settings(State(shared): State<Shared>) -> Response {
         Err(error) => {
             drop(state);
             warn!(%error, "no se pudieron restaurar los valores de fábrica");
-            return reset_refused();
+            return reset_refused(locale);
         }
     };
     Json(settings).into_response()
@@ -732,12 +733,12 @@ async fn reset_settings(State(shared): State<Shared>) -> Response {
 /// `500` and nothing changed: the write of the config is all or nothing, and a
 /// failure restores what the process was reading, so a panel that shows this
 /// sentence is still looking at the values the file holds.
-fn reset_refused() -> Response {
-    (
+fn reset_refused(locale: Locale) -> Response {
+    message_response(
         StatusCode::INTERNAL_SERVER_ERROR,
-        Json(json!({ "error": RESET_NOT_SAVED })),
+        locale,
+        Message::ResetNotSaved,
     )
-        .into_response()
 }
 
 /// The layout catalogue: built-in layouts plus the user directory.
@@ -748,10 +749,13 @@ async fn list_layouts(State(shared): State<Shared>) -> Json<Vec<LayoutSummary>> 
 
 /// One layout, exactly as stored, so the frontend can render it unchanged.
 async fn get_layout(State(shared): State<Shared>, Path(id): Path<String>) -> Response {
-    let directory = lock(&shared).layouts_directory.clone();
+    let (locale, directory) = {
+        let state = lock(&shared);
+        (state.locale(), state.layouts_directory.clone())
+    };
     let Some(bytes) = layouts::find(directory.as_deref(), &id) else {
         debug!(%id, "layout no encontrado");
-        return layout_not_found();
+        return layout_not_found(locale);
     };
     (
         [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
@@ -760,20 +764,25 @@ async fn get_layout(State(shared): State<Shared>, Path(id): Path<String>) -> Res
         .into_response()
 }
 
+/// A `status` carrying the server's own sentence for `message`, in `locale`.
+///
+/// Every refusal the server answers with is built here: the body shape
+/// (`{"error": …}`) has one home, and the wording comes from [`messages`], so a
+/// route can neither invent its own sentence nor mismatch a language.
+fn message_response(status: StatusCode, locale: Locale, message: Message) -> Response {
+    (status, Json(json!({ "error": message.text(locale) }))).into_response()
+}
+
 /// The `404` every layout route answers with, in the shape the admin panel reads
 /// (`err.error`).
-fn layout_not_found() -> Response {
-    (
-        StatusCode::NOT_FOUND,
-        Json(json!({ "error": "Layout no encontrado" })),
-    )
-        .into_response()
+fn layout_not_found(locale: Locale) -> Response {
+    message_response(StatusCode::NOT_FOUND, locale, Message::LayoutNotFound)
 }
 
 /// The `400` the layout writes answer with when the request itself is refused, in
 /// the same shape the panel reads (`err.error`).
-fn layout_refused(message: &str) -> Response {
-    (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response()
+fn layout_refused(locale: Locale, message: Message) -> Response {
+    message_response(StatusCode::BAD_REQUEST, locale, message)
 }
 
 /// Body of a layout write, in the shape `web/layout-builder.js` posts.
@@ -781,22 +790,23 @@ async fn save_layout(
     State(shared): State<Shared>,
     body: Result<Json<LayoutDraft>, JsonRejection>,
 ) -> Response {
+    let locale = lock(&shared).locale();
     let Ok(Json(draft)) = body else {
-        return layout_refused("Body inválido");
+        return layout_refused(locale, Message::InvalidBody);
     };
     if !layouts::is_valid_id(&draft.id) {
         warn!(id = %draft.id, "identificador de layout rechazado");
-        return layout_refused("Identificador de layout inválido");
+        return layout_refused(locale, Message::InvalidLayoutId);
     }
     if !layouts::is_valid_name(&draft.name) {
         warn!(id = %draft.id, "nombre de layout rechazado");
-        return layout_refused(BLANK_LAYOUT_NAME);
+        return layout_refused(locale, Message::BlankLayoutName);
     }
 
     let directory = lock(&shared).layouts_directory.clone();
     let Some(directory) = directory else {
         warn!(id = %draft.id, "sin directorio de layouts donde guardar");
-        return layout_not_saved();
+        return layout_not_saved(locale);
     };
 
     match layouts::save(&directory, &draft) {
@@ -818,22 +828,18 @@ async fn save_layout(
         }
         Err(error) => {
             warn!(id = %draft.id, %error, "no se pudo guardar el layout");
-            layout_not_saved()
+            layout_not_saved(locale)
         }
     }
 }
 
-/// The message both write routes use for a name that carries nothing, in Spanish
-/// like every phrase the server says.
-const BLANK_LAYOUT_NAME: &str = "El nombre del layout no puede estar vacío";
-
 /// The `500` both write routes answer with when the file cannot be written.
-fn layout_not_saved() -> Response {
-    (
+fn layout_not_saved(locale: Locale) -> Response {
+    message_response(
         StatusCode::INTERNAL_SERVER_ERROR,
-        Json(json!({ "error": "No se pudo guardar el layout" })),
+        locale,
+        Message::LayoutNotSaved,
     )
-        .into_response()
 }
 
 /// Saves an edit over the entry the path names — `PUT /api/layouts/{id}`.
@@ -850,26 +856,27 @@ async fn update_layout(
     Path(id): Path<String>,
     body: Result<Json<LayoutEdit>, JsonRejection>,
 ) -> Response {
+    let locale = lock(&shared).locale();
     let Ok(Json(edit)) = body else {
-        return layout_refused("Body inválido");
+        return layout_refused(locale, Message::InvalidBody);
     };
     if !layouts::is_valid_id(&id) {
         warn!(%id, "identificador de layout rechazado");
-        return layout_refused("Identificador de layout inválido");
+        return layout_refused(locale, Message::InvalidLayoutId);
     }
     if !layouts::is_valid_name(&edit.name) {
         warn!(%id, "nombre de layout rechazado");
-        return layout_refused(BLANK_LAYOUT_NAME);
+        return layout_refused(locale, Message::BlankLayoutName);
     }
 
     let directory = lock(&shared).layouts_directory.clone();
     let Some(directory) = directory else {
         warn!(%id, "sin directorio de layouts donde guardar");
-        return layout_not_saved();
+        return layout_not_saved(locale);
     };
     if !layouts::exists(Some(&directory), &id) {
         debug!(%id, "layout no encontrado");
-        return layout_not_found();
+        return layout_not_found(locale);
     }
 
     let draft = LayoutDraft {
@@ -890,7 +897,7 @@ async fn update_layout(
         }
         Err(error) => {
             warn!(%id, %error, "no se pudo guardar el layout");
-            layout_not_saved()
+            layout_not_saved(locale)
         }
     }
 }
@@ -898,23 +905,16 @@ async fn update_layout(
 /// Removes a user layout. An embedded one is never touched, so deleting an id that
 /// only exists in the binary answers `404`.
 async fn delete_layout(State(shared): State<Shared>, Path(id): Path<String>) -> Response {
+    let locale = lock(&shared).locale();
     if !layouts::is_valid_id(&id) {
         warn!(%id, "identificador de layout rechazado");
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "Identificador de layout inválido" })),
-        )
-            .into_response();
+        return layout_refused(locale, Message::InvalidLayoutId);
     }
 
     let directory = lock(&shared).layouts_directory.clone();
     let Some(directory) = directory else {
         warn!(%id, "sin directorio de layouts donde borrar");
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": "No se pudo borrar el layout" })),
-        )
-            .into_response();
+        return layout_not_deleted(locale);
     };
     match layouts::delete(&directory, &id) {
         Ok(true) => {
@@ -923,17 +923,22 @@ async fn delete_layout(State(shared): State<Shared>, Path(id): Path<String>) -> 
         }
         Ok(false) => {
             debug!(%id, "layout no encontrado");
-            layout_not_found()
+            layout_not_found(locale)
         }
         Err(error) => {
             warn!(%id, %error, "no se pudo borrar el layout");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": "No se pudo borrar el layout" })),
-            )
-                .into_response()
+            layout_not_deleted(locale)
         }
     }
+}
+
+/// The `500` a deletion answers with when the file could not be removed.
+fn layout_not_deleted(locale: Locale) -> Response {
+    message_response(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        locale,
+        Message::LayoutNotDeleted,
+    )
 }
 
 async fn list_clients(State(shared): State<Shared>) -> Json<Vec<ClientSummary>> {
@@ -1121,13 +1126,17 @@ fn persist_settings(config: &mut ConfigStore, pending: PendingSettings) -> Saved
 ///
 /// The shape of a request that saved is unchanged: `{"success": true}`, plus
 /// `nameRemembered` when the patch carried a name. Fields about a failed write
-/// appear only when the write failed, and each carries the Spanish sentence the
-/// panel shows as it is.
-fn settings_response(name: &NameChange, saved: &SavedSettings) -> serde_json::Value {
+/// appear only when the write failed, and each carries the sentence the panel shows
+/// as it is, in `locale`.
+fn settings_response(
+    name: &NameChange,
+    saved: &SavedSettings,
+    locale: Locale,
+) -> serde_json::Value {
     let mut response = json!({ "success": true });
     if saved.layout == Some(false) {
         response["layoutRemembered"] = json!(false);
-        response["layoutNotice"] = json!(LAYOUT_NOT_SAVED);
+        response["layoutNotice"] = json!(Message::LayoutNotSurvivingRestart.text(locale));
     }
     if !name.is_untouched() {
         let remembered = saved.name == Some(true);
@@ -1135,10 +1144,10 @@ fn settings_response(name: &NameChange, saved: &SavedSettings) -> serde_json::Va
         if !remembered {
             if saved.name == Some(false) {
                 // The write failed: the name is live but will not survive a restart.
-                response["notice"] = json!(NAME_NOT_SAVED);
+                response["notice"] = json!(Message::NameNotSaved.text(locale));
             } else if matches!(name, NameChange::Set(_)) {
                 // There is no fingerprint to key the name on: session only.
-                response["notice"] = json!(NAME_WITHOUT_DEVICE);
+                response["notice"] = json!(Message::NameWithoutDevice.text(locale));
             }
         }
     }
@@ -1150,12 +1159,14 @@ async fn update_settings(
     Path(player_id): Path<u8>,
     body: Result<Json<SettingsPatch>, JsonRejection>,
 ) -> Response {
+    // The language and the catalogue are read before any refusal: both early exits
+    // below answer with a sentence, and that sentence speaks the stored language.
+    let (locale, directory) = {
+        let state = lock(&shared);
+        (state.locale(), state.layouts_directory.clone())
+    };
     let Ok(Json(patch)) = body else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "Body inválido" })),
-        )
-            .into_response();
+        return layout_refused(locale, Message::InvalidBody);
     };
 
     // A layout the catalogue cannot serve is refused before anything changes: the
@@ -1163,14 +1174,13 @@ async fn update_settings(
     // the whole patch keeps sound and vibration from being applied behind a layout
     // change that never happened.
     if let Some(layout) = patch.layout.as_deref() {
-        let directory = lock(&shared).layouts_directory.clone();
         if !layouts::exists(directory.as_deref(), layout) {
             warn!(%layout, "layout desconocido en los ajustes de un cliente");
-            return (
+            return message_response(
                 StatusCode::BAD_REQUEST,
-                Json(json!({ "error": format!("El layout {layout} no existe") })),
-            )
-                .into_response();
+                locale,
+                Message::LayoutUnknown(layout.to_owned()),
+            );
         }
     }
 
@@ -1183,12 +1193,8 @@ async fn update_settings(
             Ok(Some(value)) => NameChange::Set(value),
             Ok(None) => NameChange::Forget,
             Err(error) => {
-                warn!(reason = error.message(), "nombre de dispositivo rechazado");
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": error.message() })),
-                )
-                    .into_response();
+                warn!(reason = ?error, "nombre de dispositivo rechazado");
+                return message_response(StatusCode::BAD_REQUEST, locale, error.notice());
             }
         },
     };
@@ -1197,11 +1203,8 @@ async fn update_settings(
     let mut state = lock(&shared);
     let pending = {
         let Some(session) = state.sessions.get_mut(player_id) else {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(json!({ "error": "Cliente no encontrado" })),
-            )
-                .into_response();
+            drop(state);
+            return message_response(StatusCode::NOT_FOUND, locale, Message::ClientNotFound);
         };
         apply_settings(session, patch, &name)
     };
@@ -1226,7 +1229,7 @@ async fn update_settings(
         );
     }
 
-    Json(settings_response(&name, &saved)).into_response()
+    Json(settings_response(&name, &saved, locale)).into_response()
 }
 
 /// The four values the settings modal shows.
@@ -1262,34 +1265,33 @@ async fn update_global_settings(
     State(shared): State<Shared>,
     body: Result<Json<GlobalSettingsPatch>, JsonRejection>,
 ) -> Response {
+    let (locale, directory) = {
+        let state = lock(&shared);
+        (state.locale(), state.layouts_directory.clone())
+    };
     let Ok(Json(patch)) = body else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "Body inválido" })),
-        )
-            .into_response();
+        return layout_refused(locale, Message::InvalidBody);
     };
 
     if let Some(language) = patch.language.as_deref() {
         if !supports_language(language) {
             warn!(%language, "idioma desconocido en los ajustes globales");
-            return (
+            return message_response(
                 StatusCode::BAD_REQUEST,
-                Json(json!({ "error": format!("El idioma {language} no está disponible") })),
-            )
-                .into_response();
+                locale,
+                Message::LanguageNotAvailable(language.to_owned()),
+            );
         }
     }
 
     if let Some(layout) = patch.default_layout.as_deref() {
-        let directory = lock(&shared).layouts_directory.clone();
         if !layouts::exists(directory.as_deref(), layout) {
             warn!(%layout, "layout por defecto desconocido en los ajustes globales");
-            return (
+            return message_response(
                 StatusCode::BAD_REQUEST,
-                Json(json!({ "error": format!("El layout {layout} no existe") })),
-            )
-                .into_response();
+                locale,
+                Message::LayoutUnknown(layout.to_owned()),
+            );
         }
     }
 
@@ -1303,11 +1305,12 @@ async fn update_global_settings(
     let mut state = lock(&shared);
     if let Err(error) = state.config.update_defaults(change.clone()) {
         warn!(%error, "no se pudieron guardar los ajustes globales");
-        return (
+        drop(state);
+        return message_response(
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": SETTINGS_NOT_SAVED })),
-        )
-            .into_response();
+            locale,
+            Message::SettingsNotSurvivingRestart,
+        );
     }
     // Only what the patch really changed moves: a value the modal did not touch
     // keeps whatever this server was started with.
@@ -1383,30 +1386,33 @@ async fn handle_socket(socket: WebSocket, shared: Shared, remote_address: String
     let hello = {
         let state = lock(&shared);
         let number = state.sessions.number_of(player_id);
+        let locale = state.locale();
         // The greeting names the pad by the number it has right now. It is sent
         // once; a pad that later moves up keeps this sentence, and the phone has
-        // nothing else to update because it never displays its number again.
+        // nothing else to update because it never displays its number again. It
+        // speaks the language the server stored, which is the one the phone app
+        // reads from `/api/settings` for its own words.
         state
             .sessions
             .get(player_id)
             .zip(number)
-            .map(|(session, number)| session.hello(number))
+            .map(|(session, number)| session.hello(number, locale))
     };
     if let Some(hello) = hello {
-        let _ = sender.send(Message::Text(hello.to_json().into())).await;
+        let _ = sender.send(WsMessage::Text(hello.to_json().into())).await;
     }
     info!(player_id, %remote_address, "cliente conectado");
 
     loop {
         tokio::select! {
             incoming = receiver.next() => match incoming {
-                Some(Ok(Message::Text(text))) => handle_client_text(&shared, player_id, text.as_str()),
-                Some(Ok(Message::Close(_)) | Err(_)) | None => break,
+                Some(Ok(WsMessage::Text(text))) => handle_client_text(&shared, player_id, text.as_str()),
+                Some(Ok(WsMessage::Close(_)) | Err(_)) | None => break,
                 Some(Ok(_)) => {}
             },
             outgoing = messages.recv() => {
                 if let Some(message) = outgoing {
-                    if sender.send(Message::Text(message.to_json().into())).await.is_err() {
+                    if sender.send(WsMessage::Text(message.to_json().into())).await.is_err() {
                         break;
                     }
                 }

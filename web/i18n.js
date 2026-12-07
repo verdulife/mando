@@ -1,16 +1,22 @@
-// The admin panel's one dictionary.
+// The product's one dictionary.
 //
 // Two locales: `es-ES` is the product's voice and the words the user wrote, and
 // `en` is a faithful translation of the same sentences — never a rewrite. Every
-// user-facing string of `admin.html`, `layout-builder.js` and the preview component
-// goes through this module, either as a `data-i18n*` attribute the markup carries
-// or as a `t('key')` call the script makes. A key that is missing in one column
-// falls back to `es-ES`, so a half-written locale shows Spanish instead of a bare
-// identifier.
+// user-facing string of `admin.html`, `layout-builder.js`, the preview component
+// and the touch app goes through this module, either as a `data-i18n*` attribute
+// the markup carries or as a `t('key')` call the script makes. A key that is
+// missing in one column falls back to `es-ES`, so a half-written locale shows
+// Spanish instead of a bare identifier.
 //
-// The phone app speaks Spanish for now: `index.html`, `mando-gamepad.js` and the
-// rest of the touch frontend are outside this module on purpose. Translating them
-// half-way would be worse than leaving them whole.
+// The phone app (`index.html`, `mando-gamepad.js` and the rest of the touch
+// frontend) carries the `phone.*` keys and nothing else: the words it shows are
+// its connection state. It does not own a second dictionary and it does not
+// translate anything the server says — the sentences the *server* produces, a
+// route's `error` or a card's `notice`, are written in Rust
+// (`mando-server::messages`) and painted here exactly as they arrive.
+//
+// Both pages read the language from the same place: the `language` the server
+// stores, served by `/api/settings`. The panel writes it; the phone only reads it.
 //
 // The shape is deliberately plain — one key per line, four spaces in — so the file
 // can be reviewed by a person and read by the suite, which asserts that both
@@ -33,7 +39,6 @@ const DICTIONARY = {
     'status.connecting': 'Conectando...',
     'status.online': 'En línea',
     'status.offline': 'Sin conexión',
-    'status.version': 'Versión',
     'status.devices': 'Dispositivos',
     'common.address': 'Dirección',
     'common.close': 'Cerrar',
@@ -138,7 +143,12 @@ const DICTIONARY = {
     'control.start': 'START',
     'control.stickLeft': 'Joystick Izquierdo',
     'control.stickRight': 'Joystick Derecho',
-    'preview.loadFailed': 'No se pudo cargar la vista previa.'
+    'preview.loadFailed': 'No se pudo cargar la vista previa.',
+    // The touch app. Four sentences, and the only text it ever puts on screen.
+    'phone.connecting': 'Conectando...',
+    'phone.connected': 'Conectado',
+    'phone.disconnected': 'Desconectado. Reconectando...',
+    'phone.error': 'Error de conexión'
   },
   'en': {
     'header.add': 'Add',
@@ -150,7 +160,6 @@ const DICTIONARY = {
     'status.connecting': 'Connecting...',
     'status.online': 'Online',
     'status.offline': 'Offline',
-    'status.version': 'Version',
     'status.devices': 'Devices',
     'common.address': 'Address',
     'common.close': 'Close',
@@ -255,7 +264,11 @@ const DICTIONARY = {
     'control.start': 'START',
     'control.stickLeft': 'Left stick',
     'control.stickRight': 'Right stick',
-    'preview.loadFailed': 'The preview could not be loaded.'
+    'preview.loadFailed': 'The preview could not be loaded.',
+    'phone.connecting': 'Connecting...',
+    'phone.connected': 'Connected',
+    'phone.disconnected': 'Disconnected. Reconnecting...',
+    'phone.error': 'Connection error'
   }
 }
 
@@ -267,7 +280,7 @@ export function getLocale() {
 }
 
 /**
- * Sets the language of the panel.
+ * Sets the language of the page.
  *
  * A value outside `LOCALES` falls back to `es-ES` instead of leaving the page
  * without strings: the server refuses an unknown language, and a stale tab that
@@ -280,6 +293,28 @@ export function setLocale(locale) {
     document.documentElement.lang = currentLocale
   }
   return currentLocale
+}
+
+/**
+ * Puts the page in the language the server stores, and answers with it.
+ *
+ * The touch app asks the same route the panel writes: the language is a setting of
+ * the server, so a phone that opens the pad speaks what the panel chose — and the
+ * greeting the server sends on the socket, written by `mando-server::messages`, is
+ * in that same language instead of the browser's.
+ *
+ * A failed read leaves the page in `es-ES` instead of leaving it without words: the
+ * pad is usable with no settings at all, and the default is not a guess.
+ */
+export async function loadStoredLocale() {
+  try {
+    const response = await fetch('/api/settings')
+    if (!response.ok) return currentLocale
+    const settings = await response.json()
+    return setLocale(settings.language)
+  } catch {
+    return currentLocale
+  }
 }
 
 /**

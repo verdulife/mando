@@ -6,28 +6,13 @@
 
 use crate::admin::{AxesView, PadView};
 use crate::config::Defaults;
+use crate::messages::{Locale, Message};
 use mando_core::{ClientMessage, PadInput, ServerMessage, axis_input, button_input, dpad_edges};
 use mando_input::{NullFactory, NullPad, PadFactory, RumbleSink, VirtualPad};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use tokio::sync::mpsc::UnboundedSender;
-
-/// What the server answers when a name has nowhere stable to live.
-///
-/// A client that has not sent `device_info` has no fingerprint, so the name cannot
-/// be written to the config file. It is still applied to the live session — the
-/// panel updates — and this sentence tells the owner that the next reload will
-/// lose it.
-pub const NAME_WITHOUT_DEVICE: &str =
-    "El nombre se aplica solo a esta sesión: el dispositivo aún no se ha identificado";
-
-/// What the server answers when writing the name to the config file failed.
-///
-/// The name is applied to the live session — the panel shows it — but the file kept
-/// its previous contents, so a restart loses it. Saying so is the difference between
-/// a request that worked and a persistence that did not.
-pub const NAME_NOT_SAVED: &str = "No se pudo guardar el nombre: no sobrevivirá a un reinicio";
 
 /// Longest custom device name accepted from the panel, in characters.
 ///
@@ -37,9 +22,8 @@ pub const MAX_NAME_LEN: usize = 24;
 
 /// Why a name typed in the panel was refused.
 ///
-/// Both arms have a Spanish message because the panel shows it verbatim: a name
-/// this server will not store is answered with a `400` and the reason, never
-/// silently truncated.
+/// Both arms have a message because the panel shows it verbatim: a name this server
+/// will not store is answered with a `400` and the reason, never silently truncated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NameError {
     /// Longer than [`MAX_NAME_LEN`] characters once trimmed.
@@ -51,14 +35,20 @@ pub enum NameError {
 }
 
 impl NameError {
-    /// The message the panel shows.
+    /// The sentence this refusal is answered with.
     #[must_use]
-    pub const fn message(self) -> &'static str {
+    pub fn notice(self) -> Message {
         match self {
-            Self::TooLong => "El nombre no puede tener más de 24 caracteres",
-            Self::ControlCharacters => "El nombre contiene caracteres no válidos",
-            Self::Invisible => "El nombre no puede quedar vacío",
+            Self::TooLong => Message::NameTooLong,
+            Self::ControlCharacters => Message::NameWithControlCharacters,
+            Self::Invisible => Message::NameInvisible,
         }
+    }
+
+    /// The message the panel shows, in `locale`.
+    #[must_use]
+    pub fn message(self, locale: Locale) -> String {
+        self.notice().text(locale)
     }
 }
 
@@ -313,14 +303,18 @@ impl Session {
     /// later moves up because another one disconnected keeps this sentence as it
     /// was: the phone shows nothing else about its number, so re-announcing it
     /// would need a message type for a change the phone does not act on.
+    ///
+    /// `locale` is the language the server stored, read at the moment the socket
+    /// opens: the phone app reads that same setting, so the greeting and the words
+    /// around it speak the same language.
     #[must_use]
-    pub fn hello(&self, number: u8) -> ServerMessage {
+    pub fn hello(&self, number: u8, locale: Locale) -> ServerMessage {
         ServerMessage::Hello {
             player_id: self.player_id,
             sound_enabled: self.sound_enabled,
             vibration_enabled: self.vibration_enabled,
             layout: self.layout.clone(),
-            message: format!("Conectado como Mando {number}"),
+            message: Message::Greeting(number).text(locale),
         }
     }
 
@@ -999,7 +993,7 @@ mod tests {
     #[test]
     fn hello_announces_the_player_and_its_settings() {
         let manager = manager_with_one_client();
-        let hello = manager.get(1).unwrap().hello(1);
+        let hello = manager.get(1).unwrap().hello(1, Locale::Spanish);
         assert_eq!(
             hello,
             ServerMessage::Hello {
@@ -1008,6 +1002,24 @@ mod tests {
                 vibration_enabled: true,
                 layout: "default".to_owned(),
                 message: "Conectado como Mando 1".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn hello_speaks_the_language_it_is_given() {
+        // Red environment: format the greeting where the session is built and an
+        // English panel greets its pad in a language nobody chose.
+        let manager = manager_with_one_client();
+        let hello = manager.get(1).unwrap().hello(1, Locale::English);
+        assert_eq!(
+            hello,
+            ServerMessage::Hello {
+                player_id: 1,
+                sound_enabled: true,
+                vibration_enabled: true,
+                layout: "default".to_owned(),
+                message: "Connected as Mando 1".to_owned(),
             }
         );
     }
@@ -1253,16 +1265,20 @@ mod tests {
             assert_eq!(clean_name(control), Err(NameError::ControlCharacters));
         }
         assert_eq!(
-            NameError::TooLong.message(),
+            NameError::TooLong.message(Locale::Spanish),
             "El nombre no puede tener más de 24 caracteres"
         );
         assert_eq!(
-            NameError::ControlCharacters.message(),
+            NameError::ControlCharacters.message(Locale::Spanish),
             "El nombre contiene caracteres no válidos"
         );
         assert_eq!(
-            NameError::Invisible.message(),
+            NameError::Invisible.message(Locale::Spanish),
             "El nombre no puede quedar vacío"
+        );
+        assert_eq!(
+            NameError::TooLong.message(Locale::English),
+            "The name cannot be longer than 24 characters"
         );
     }
 

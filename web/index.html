@@ -30,6 +30,16 @@
 <body>
   <mando-gamepad></mando-gamepad>
 
+  <!-- The language comes first, and the page carries both columns of it: the touch
+       app reads the `language` the server stores — the same setting the panel
+       writes — and paints itself in it before any component defines its words.
+       These module scripts run in order, so the pad below starts in the right
+       language instead of correcting itself on the first frame. -->
+  <script type="module">
+    import { loadStoredLocale } from '/i18n.js'
+    await loadStoredLocale()
+  </script>
+
   <script type="module" src="/components/mando-button.js"></script>
   <script type="module" src="/components/mando-joystick.js"></script>
   <script type="module" src="/components/mando-pad.js"></script>

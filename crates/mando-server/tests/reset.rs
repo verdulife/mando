@@ -387,8 +387,8 @@ async fn a_config_written_by_a_newer_mando_cannot_be_reset() {
         let (status, body) = request(&server, "POST", uri).await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{uri}: {body}");
         assert_eq!(
-            body["error"], "No se pudo guardar el cambio: no se ha olvidado nada",
-            "the panel shows the sentence as it arrives: {body}"
+            body["error"], "The change could not be saved: nothing was forgotten",
+            "the panel shows the sentence as it arrives, in the language the file stores: {body}"
         );
         assert_eq!(
             server.directories.contents(),
