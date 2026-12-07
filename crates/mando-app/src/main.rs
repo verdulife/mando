@@ -1,6 +1,7 @@
 //! Mando command line entry point.
 
 mod doctor;
+mod firewall;
 mod udev;
 
 use anyhow::Result;
@@ -34,7 +35,12 @@ enum Command {
         /// Install the udev rule and the module file that make /dev/uinput usable.
         #[arg(long = "fix-udev")]
         fix_udev: bool,
-        /// Print what --fix-udev would do, without writing or escalating anything.
+        /// Allow the port Mando serves on through the firewall that is active, if
+        /// there is one. Never installs, disables or rewrites anybody else's rule.
+        #[arg(long = "fix-firewall")]
+        fix_firewall: bool,
+        /// Print what --fix-udev/--fix-firewall would do, without writing or
+        /// escalating anything.
         #[arg(long)]
         dry_run: bool,
         /// Create a real pad, write one button and one axis, destroy it and fail
@@ -42,6 +48,9 @@ enum Command {
         /// (ADR 0004) and it touches nothing on disk.
         #[arg(long = "probe-pad")]
         probe_pad: bool,
+        /// Port to report on: the one `mando serve` listens on.
+        #[arg(long, env = "MANDO_PORT", default_value_t = DEFAULT_PORT)]
+        port: u16,
     },
 }
 
@@ -51,9 +60,21 @@ fn main() -> Result<()> {
         Command::Serve { port } => serve(port),
         Command::Doctor {
             fix_udev,
+            fix_firewall,
             dry_run,
             probe_pad,
-        } => doctor::run(fix_udev, dry_run, probe_pad),
+            port,
+        } => doctor::run(doctor::Request {
+            fix: match (fix_udev, fix_firewall) {
+                (true, true) => doctor::Fix::Both,
+                (true, false) => doctor::Fix::Udev,
+                (false, true) => doctor::Fix::Firewall,
+                (false, false) => doctor::Fix::None,
+            },
+            dry_run,
+            probe_pad,
+            port,
+        }),
     }
 }
 

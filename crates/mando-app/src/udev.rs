@@ -45,7 +45,8 @@ pub enum Escalation {
 }
 
 impl Escalation {
-    const fn program(self) -> &'static str {
+    /// The program that asks for the password.
+    pub const fn program(self) -> &'static str {
         match self {
             Self::Pkexec => "pkexec",
             Self::Sudo => "sudo",
@@ -310,6 +311,14 @@ pub fn apply<E: Executor>(plan: &Plan, dry_run: bool, executor: &E) -> Result<()
     if dry_run {
         return Ok(());
     }
+    apply_steps(steps, executor)
+}
+
+/// Runs the steps of any plan, in order.
+///
+/// Shared with the firewall fix ([`crate::firewall`]): one escalation wrapper, one
+/// executor and one failure shape for every privileged step this binary runs.
+pub fn apply_steps<E: Executor>(steps: &[Step], executor: &E) -> Result<(), FixError> {
     for step in steps {
         for command in &step.commands {
             executor.run(command).map_err(|source| FixError::Step {

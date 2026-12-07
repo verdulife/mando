@@ -2046,6 +2046,99 @@ async fn the_settings_modal_carries_the_mark_and_the_version_at_its_foot() {
     );
 }
 
+/// The settings modal reports the port and the firewall state, and offers the
+/// command only as something to copy.
+///
+/// Red in the tree this test was written against, where the modal said nothing about
+/// the firewall: the panel could show a server "online" while every phone was
+/// dropped at the socket. Green only when the section exists between the layout
+/// control and the foot, is painted from `/api/firewall`, and carries no privileged
+/// execution of its own — the page never escalates, the user runs the command.
+#[tokio::test]
+async fn the_settings_modal_reports_the_firewall_and_never_escalates() {
+    let page = get("/admin").await;
+    assert_eq!(page.status, StatusCode::OK);
+    let body = page.text();
+    let dialog = settings_dialog(&body);
+
+    must_carry(
+        dialog,
+        "the modal must carry the firewall section",
+        &[
+            "id=\"settings-firewall\"",
+            "id=\"settings-firewall-state\"",
+            "id=\"settings-firewall-hint\"",
+            "id=\"settings-firewall-rule\"",
+            "id=\"settings-firewall-command\"",
+            "id=\"settings-firewall-copy\"",
+        ],
+    );
+
+    // It sits below the controls and above the foot that closes the modal.
+    let layout_at = dialog
+        .find("id=\"settings-layout\"")
+        .expect("the layout control");
+    let firewall_at = dialog
+        .find("id=\"settings-firewall\"")
+        .expect("the firewall section");
+    let mark_at = dialog
+        .find("id=\"settings-mark\"")
+        .expect("the foot must carry the mark");
+    assert!(
+        layout_at < firewall_at && firewall_at < mark_at,
+        "the firewall section belongs between the controls and the foot"
+    );
+
+    // The state comes from the server and nowhere else, and every word of it goes
+    // through the dictionary.
+    must_carry(
+        &body,
+        "the section must read the firewall route and translate what it says",
+        &[
+            "fetch('/api/firewall')",
+            "FIREWALL_WORDS",
+            "FIREWALL_HINTS",
+            "_firewall.port",
+            "_firewall.command",
+        ],
+    );
+    let dictionary = get("/i18n.js").await;
+    assert_eq!(dictionary.status, StatusCode::OK);
+    let dictionary = dictionary.text();
+    for key in [
+        "settings.firewall",
+        "settings.firewallAllowed",
+        "settings.firewallBlocked",
+        "settings.firewallNone",
+        "settings.firewallUnknown",
+        "settings.firewallAllowedHint",
+        "settings.firewallBlockedHint",
+        "settings.firewallNoneHint",
+        "settings.firewallUnknownHint",
+        "settings.firewallFix",
+        "settings.firewallCopy",
+        "settings.firewallPanelNote",
+    ] {
+        assert!(
+            dictionary.contains(&format!("'{key}'")),
+            "the firewall section needs {key} in the dictionary"
+        );
+    }
+
+    // The one action is a clipboard write. Nothing in the panel path can run a
+    // privileged command: the command is shown as text for the person to run.
+    assert!(
+        body.contains("navigator.clipboard.writeText(command)"),
+        "copying is the whole action the panel offers"
+    );
+    for forbidden in ["pkexec", "sudo", "child_process", "execSync", "eval("] {
+        assert!(
+            !body.contains(forbidden),
+            "the panel must never run «{forbidden}»: it reports, it does not escalate"
+        );
+    }
+}
+
 /// The settings dialog as served: its opening tag to its own `</dialog>`.
 fn settings_dialog(body: &str) -> &str {
     let start = body

@@ -124,6 +124,27 @@
           <select id="settings-layout" class="min-w-36 rounded-lg bg-panel-hover border border-panel-border px-2.5 py-1.5 text-sm text-text"></select>
         </label>
       </div>
+      <!-- El cortafuegos: el estado lo sirve el servidor, que pregunta a `ufw` o a
+           `firewall-cmd` sin privilegios (`GET /api/firewall`). Esta sección no
+           ejecuta nada: cuando el puerto está cerrado ofrece el comando para
+           copiarlo y lo ejecuta la persona. El panel no escala privilegios nunca;
+           una página capaz de correr una orden de root es justo lo que este
+           producto no puede tener. -->
+      <div class="flex flex-col gap-2 pt-3 border-t border-panel-border" id="settings-firewall">
+        <div class="flex items-center justify-between gap-3">
+          <span class="text-sm" data-i18n="settings.firewall"></span>
+          <span id="settings-firewall-state" class="text-sm font-semibold"></span>
+        </div>
+        <p id="settings-firewall-hint" class="text-muted text-xs"></p>
+        <div id="settings-firewall-rule" class="hidden flex-col gap-2">
+          <p class="text-muted text-xs" data-i18n="settings.firewallFix"></p>
+          <div class="flex items-center gap-2">
+            <code id="settings-firewall-command" class="min-w-0 flex-1 truncate rounded-lg bg-panel-hover border border-panel-border px-2.5 py-1.5 text-xs"></code>
+            <button id="settings-firewall-copy" type="button" class="shrink-0 px-3 py-1.5 bg-panel-hover border border-panel-border rounded-md text-sm whitespace-nowrap hover:border-accent hover:text-text transition-colors cursor-pointer"></button>
+          </div>
+          <p class="text-muted text-xs" data-i18n="settings.firewallPanelNote"></p>
+        </div>
+      </div>
       <!-- The foot: the mark and the version, the pair the header used to hold. -->
       <div class="flex items-center justify-center gap-2 pt-3 border-t border-panel-border text-muted">
         <img id="settings-mark" src="/logo.svg" alt="" aria-hidden="true" class="h-5 w-auto shrink-0">
@@ -698,6 +719,88 @@
     // is painted next is what the next device receives. A connected pad is never
     // touched: a default is what comes next, not what is on screen.
 
+    // The last answer of `/api/firewall`: the port the server serves on and what
+    // the active firewall does with it. Read-only by design. Nothing in this file
+    // runs a privileged command — not even when the port is closed — because a page
+    // that can escalate is the one thing this product must not have. The user copies
+    // the command and runs it, or runs `mando doctor --fix-firewall`.
+    let _firewall = null;
+
+    // The word and the sentence of each state the route can answer.
+    const FIREWALL_WORDS = {
+      allowed: 'settings.firewallAllowed',
+      blocked: 'settings.firewallBlocked',
+      none: 'settings.firewallNone',
+      unknown: 'settings.firewallUnknown'
+    };
+    const FIREWALL_HINTS = {
+      allowed: 'settings.firewallAllowedHint',
+      blocked: 'settings.firewallBlockedHint',
+      none: 'settings.firewallNoneHint',
+      unknown: 'settings.firewallUnknownHint'
+    };
+    const FIREWALL_COLOURS = {
+      allowed: 'text-success',
+      blocked: 'text-danger',
+      none: 'text-muted',
+      unknown: 'text-muted'
+    };
+
+    // Asked every time the modal opens, and never on the pad's input path: the
+    // server answers it by running two local programs, so it is read when someone
+    // is looking at it and at no other moment.
+    async function loadFirewall() {
+      try {
+        const res = await fetch('/api/firewall');
+        _firewall = res.ok ? await res.json() : null;
+      } catch {
+        _firewall = null;
+      }
+      return _firewall;
+    }
+
+    // Paints the section from the last answer. Every word comes from the dictionary,
+    // so a language change repaints it without a request.
+    function paintFirewall() {
+      const state = document.getElementById('settings-firewall-state');
+      const hint = document.getElementById('settings-firewall-hint');
+      const rule = document.getElementById('settings-firewall-rule');
+      const command = document.getElementById('settings-firewall-command');
+      if (!state || !hint || !rule || !command) return;
+
+      state.className = 'text-sm font-semibold text-muted';
+      rule.classList.add('hidden');
+      rule.classList.remove('flex');
+      if (!_firewall) {
+        state.textContent = t('settings.firewallFailed');
+        hint.textContent = '';
+        return;
+      }
+
+      // The colour is part of the same class list and not a class added afterwards:
+      // two utilities of the same property resolve by the sheet's order, so
+      // `text-muted` would win and a blocked port would read as grey.
+      state.className = `text-sm font-semibold ${FIREWALL_COLOURS[_firewall.state] || 'text-muted'}`;
+      state.textContent = t(FIREWALL_WORDS[_firewall.state] || 'settings.firewallUnknown');
+      // An answer with no firewall named is the probe that did not finish, not a
+      // firewall whose rules could not be read: it has no name to print.
+      hint.textContent = (_firewall.state === 'unknown' && !_firewall.firewall)
+        ? t('settings.firewallFailed')
+        : t(FIREWALL_HINTS[_firewall.state] || 'settings.firewallFailed', {
+          port: _firewall.port,
+          firewall: _firewall.firewall || ''
+        });
+
+      // The command is a text node, never markup: it arrives from the server and it
+      // is shown for a person to copy, not for the page to run.
+      command.textContent = _firewall.command || '';
+      if (_firewall.command) {
+        rule.classList.remove('hidden');
+        rule.classList.add('flex');
+      }
+      document.getElementById('settings-firewall-copy').textContent = t('settings.firewallCopy');
+    }
+
     // The modal's state, painted from the last answer of the route.
     function paintSettings() {
       if (!_settings) return;
@@ -791,6 +894,7 @@
       }
       document.getElementById('clients-empty-text').textContent = t(_emptyKey);
       if (_adminSocket) setServerState(_adminSocket.readyState === WebSocket.OPEN);
+      paintFirewall();
       const soundToggle = document.getElementById('settings-sound');
       soundToggle.setAttribute('aria-label', t('card.sound'));
       soundToggle.title = t('card.soundHint');
@@ -836,6 +940,23 @@
       dialog.addEventListener('click', (event) => {
         if (event.target === dialog) dialog.close();
       });
+
+      // Copying is the whole action: the command is placed on the clipboard for the
+      // person to run in their own terminal. Nothing here executes it.
+      document.getElementById('settings-firewall-copy').addEventListener('click', async (event) => {
+        const command = _firewall && _firewall.command;
+        if (!command) return;
+        const button = event.currentTarget;
+        try {
+          await navigator.clipboard.writeText(command);
+          button.textContent = t('settings.firewallCopied');
+          setTimeout(() => { button.textContent = t('settings.firewallCopy'); }, 2000);
+        } catch {
+          // A browser that refuses the clipboard (no permission, no secure context)
+          // leaves the label where it was: the command is on screen to be selected.
+          button.textContent = t('settings.firewallCopy');
+        }
+      });
     }
 
     // The modal is read again every time it opens: another tab, or a hand-edited
@@ -845,6 +966,8 @@
       await loadSettings();
       fillLayoutOptions();
       paintSettings();
+      await loadFirewall();
+      paintFirewall();
       if (!dialog.open) dialog.showModal();
       document.getElementById('settings-close').focus();
     }

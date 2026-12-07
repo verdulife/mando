@@ -69,6 +69,7 @@ compartidas, que es lo que hace válida esta afirmación.
 | T24 | Editor de layouts en cinco bandas y tres zonas: los layouts guardados a la izquierda, la rejilla en el centro, la paleta a la derecha con la vista del control encima, y un pie que da el layout al mando; el selector de miniaturas desaparece y el botón de la tarjeta abre el editor | S1 | inline | ✔ L51, L52, L53, L54 |
 | T25 | Ajustes globales y del panel: un diccionario de dos idiomas (es-ES por defecto y en) que traduce entero el panel, sonido, vibración y layout como valores por defecto globales en `config.toml` servidos por una sola ruta `/api/settings`, y el modal de ajustes con la marca y la versión en su pie —la cabecera deja de llevarla— | S1 | inline | ✔ L55 |
 | T26 | Guardar un layout abierto del catálogo reescribe su entrada en vez de crear otra con un nombre derivado: la identidad viaja en la ruta (`PUT /api/layouts/{id}`), el nombre es dato y renombrar no mueve la identidad | S1 | inline | ✔ L56 |
+| T27 | El cortafuegos deja de ser la razón silenciosa por la que un móvil no conecta: el instalador abre el puerto que sirve Mando cuando hay uno activo (ufw o firewalld, de forma idempotente), `mando doctor` lo comprueba y `--fix-firewall` lo abre, y el modal de ajustes enseña el puerto y el estado —solo lectura, sin escalar privilegios— con el comando para copiar | S1 | inline | ✔ L57 |
 
 ## Log
 
@@ -4115,3 +4116,182 @@ guardado del editor deja de inventarse la identidad del layout a partir del nomb
   duplicarla sería una segunda fuente de verdad; lo que se rechaza es el nombre
   vacío, el id imposible y el cuerpo que falta, y todo rechazo deja el catálogo byte
   a byte igual.
+
+**L57 (T27: el cortafuegos deja de mentir en silencio, 2026-12-07):** el panel
+decía «En línea», el móvil cargaba la página y no abría el socket, y la causa era
+`ufw` tirando 7355 sin ninguna regla. ADR 0004 ya prometía abrir el puerto; esto lo
+cumple en los tres sitios donde el usuario puede tropezarse, y por eso lleva tres
+piezas y no una.
+
+- **La prueba de que el defecto era real, en este equipo.** `ufw` está activo, y su
+  `/etc/ufw/user.rules` lleva hoy la regla que alguien puso a mano después de vivir
+  el problema: `### tuple ### allow tcp 7355 0.0.0.0/0 any 0.0.0.0/0 in
+  comment=6d616e646f` (`mando`, en hexadecimal). Un `mando serve` de la sesión del
+  usuario escucha en 7355. El árbol anterior no decía nada de esto: su `doctor`
+  imprimía cinco comprobaciones y ninguna era el cortafuegos (observado con el
+  binario del árbol base, que no imprime ninguna línea `cortafuegos`).
+- **Los tres resultados, y cómo se detecta cada uno.** El sondeo vive en
+  `mando-server::firewall` y lo comparten el `doctor` y la ruta; no hay una segunda
+  implementación en el panel. Nunca usa una `shell` ni escala privilegios.
+  - `ufw`: si `ufw status` funciona (root), se lee ahí; `Status: inactive` es *sin
+    cortafuegos*, y una fila `7355/tcp … ALLOW` (o `LIMIT`, o un rango que lo
+    cubra) es *permitido*. Sin root `ufw status` contesta `ERROR: You need to be
+    root to run this script`, así que se leen los dos ficheros que lo dicen:
+    `/etc/ufw/ufw.conf` (`ENABLED=yes` o es *sin cortafuegos*) y
+    `/etc/ufw/user.rules` (las líneas `### tuple ###`). Una regla `udp`, otro
+    puerto, o `ALLOW FWD` no permiten el puerto.
+  - `firewalld`: `firewall-cmd --state` tiene que decir `running` (si no, no hay
+    cortafuegos activo) y `--query-port=7355/tcp` contesta `yes` / `no`. Una
+    respuesta vacía —polkit negando la lectura— no es un «no».
+  - Sin ninguno de los dos instalados: *sin cortafuegos*, y la comprobación no
+    falla.
+  - El cuarto estado, `unknown`, existe porque un `ufw` activo con
+    `/etc/ufw/user.rules` a 0640 no se puede leer sin privilegios y **ninguna** de
+    las dos respuestas sería verdad: decir «permitido» promete un puerto que nadie
+    miró, y decir «bloqueado» empuja un comando que quizá no hace falta. Se dice
+    «no se pudo comprobar» y se ofrece el comando igual, porque `ufw allow` de una
+    regla que ya está es una no-op.
+  - El comando que se ofrece es el que el usuario teclea: `sudo ufw allow
+    7355/tcp`, y `sudo firewall-cmd --permanent --add-port=7355/tcp && sudo
+    firewall-cmd --reload` (las dos mitades en una línea, porque una sin la otra no
+    sirve).
+- **El instalador.** `open_firewall` añade un bloque al **mismo** `sh -c` con
+  privilegios que ya pedía la contraseña una sola vez: la decisión («¿hay uno
+  activo?») solo la puede tomar root, que es quien puede leer la configuración de
+  ufw. Si no hay `ufw` ni `firewall-cmd` instalados lo dice en una línea y **no
+  pide contraseña**. Nunca instala un cortafuegos, nunca desactiva uno y nunca toca
+  una regla que no sea suya: la única escritura es `ufw allow <puerto>/tcp` o
+  `firewall-cmd --permanent --add-port=<puerto>/tcp` + `--reload`, y solo después
+  de comprobar que la regla no está. Reejecutar el instalador no añade una segunda
+  regla. Un fallo del cortafuegos no tumba la instalación —el servidor y el panel
+  siguen funcionando en localhost—: se informa con su comando y se sigue. El
+  resumen final enseña lo que el bloque escribió —no lo que se planeó— y
+  nombra el puerto; el resultado viaja por un fichero del directorio temporal
+  porque lo escribe root en otro proceso. El puerto es `SERVE_PORT`, que es 7355 y
+  lo compara un test con `DEFAULT_PORT` de `mando-server`. El script **no tiene**
+  modo `--uninstall`, así que no hay nada que revertir; si algún día lo tiene, la
+  regla a quitar es exactamente esa y solo esa.
+- **`mando doctor`.** Sexta comprobación, `cortafuegos`, con la forma y la voz de
+  siempre: `[OK  ]` para «permitido» y para «sin cortafuegos activo», `[FAIL]` para
+  «no permitido» (el móvil no puede conectar: es el defecto que esta tarea cierra),
+  `[WARN]` para «no se pudo comprobar». El detalle nombra el puerto y el comando
+  exacto. `--fix-firewall` abre el puerto reutilizando el camino elevado que ya
+  existía: `udev::Escalation`, `Invocation`, `Step`, `apply_steps` (extraído de
+  `apply`), `SystemExecutor` y `find_wrapper`, con `pkexec` antes que `sudo`.
+  `--dry-run` imprime el plan y no toca nada; `--fix-udev` y `--fix-firewall`
+  conviven en una sola pasada y se informa el primer fallo. `doctor` acepta
+  `--port` (y `MANDO_PORT`) para informar del puerto que sirve de verdad.
+- **La ruta, y por qué una ruta pequeña y no un campo más.** `GET /api/firewall`
+  contesta `{port, state, firewall, command}` con `state` en `none` / `allowed` /
+  `blocked` / `unknown`. Va aparte de `/api/settings` por tres razones: ese
+  documento son los cuatro valores que el modal lee **y escribe**, y esto es estado
+  de la máquina por el que no se escribe nada; contestar esta ruta ejecuta dos
+  programas locales, y ese coste no tiene por qué estar en la lectura de ajustes; y
+  el modal solo la pide al abrirse, así que ve la verdad de ese momento y no una
+  copia cacheada de cuando arrancó el servidor. El sondeo corre en
+  `spawn_blocking` con un plazo de tres segundos: si no contesta, la respuesta es
+  `unknown` y no una invención.
+- **El panel.** El modal de ajustes gana una sección entre la disposición por
+  defecto y el pie: la palabra del estado (`Permitido` en verde, `Bloqueado` en
+  rojo, `Sin cortafuegos`, `Sin comprobar`), una frase que nombra el puerto, y
+  —solo cuando hay algo que ejecutar— el comando en una caja con su botón
+  `Copiar`. **El panel no escala privilegios y no puede**: no hay `pkexec`, ni
+  `sudo`, ni ejecución de nada; el botón escribe el comando en el portapapeles y el
+  usuario lo pega en su terminal, o corre `mando doctor --fix-firewall`. Está dicho
+  en un comentario del propio módulo, porque una página capaz de correr una orden de
+  root es justo lo que este producto no puede tener. Todas las cadenas van por
+  `web/i18n.js` en los dos idiomas (14 claves nuevas por columna).
+- **Visto en el navegador.** Chromium headless por el protocolo DevTools a
+  1440×900, contra un `serve --port 7399` con `XDG_DATA_HOME` y `XDG_CONFIG_HOME`
+  temporales:
+  - (A) máquina real, `ufw` activo sin regla para 7399: la ruta contesta
+    `{"port":7399,"state":"blocked","firewall":"ufw","command":"sudo ufw allow
+    7399/tcp"}` y el modal enseña «Cortafuegos — Bloqueado» en rojo
+    (`#dc2626`), «Los móviles no pueden llegar al puerto 7399 hasta que lo
+    permitas.», el comando y `Copiar`. Un clic de verdad (por `Input.dispatchMouseEvent`,
+    que es lo que da activación de usuario) deja el botón en «Copied».
+  - (B) `ufw` simulado activo con la regla puesta: «Allowed» en verde, la frase del
+    puerto y **sin** fila de comando —nada que copiar cuando no hay nada que hacer.
+  - (C) `ufw` simulado inactivo: «Sin cortafuegos», «Este equipo no tiene un
+    cortafuegos activo: el puerto 7399 no necesita permiso.», sin comando.
+  - (D) el mismo bloqueo en inglés (`language = "en"` en `config.toml`): «Firewall
+    — Blocked», «Phones cannot reach port 7399 until you allow it.», «Copy».
+  - En este equipo, con el puerto real: `mando doctor` dice `[OK  ] cortafuegos: ufw
+    permite el puerto 7355/tcp` (la regla que el usuario ya tenía) y, con
+    `--port 7399`, `[FAIL] cortafuegos: ufw no permite el puerto 7399/tcp … ejecuta
+    «sudo ufw allow 7399/tcp» o «mando doctor --fix-firewall»`, con salida 1.
+    `mando doctor --fix-firewall --dry-run --port 7399` imprime el plan
+    (`pkexec ufw allow 7399/tcp`) y no toca nada.
+- **Tests nuevos y qué los pone rojos.** El rojo se observó en el árbol de `HEAD`
+  (`git archive` a un directorio temporal) con estos mismos ficheros de test y el
+  código anterior.
+  - `a_machine_with_no_firewall_installed_is_never_asked_for_a_password`,
+    `the_dry_run_plan_names_the_port_and_the_commands_that_open_it`,
+    `the_firewall_rule_is_added_once_and_only_when_a_firewall_is_active` y
+    `the_installer_opens_the_port_the_server_serves_on` (instalador): rojos en el
+    árbol anterior, 4 de 15, con los otros 11 en verde. El segundo y el tercero
+    cargan `install.sh` con `source` (el `main` va guardado por `BASH_SOURCE`) y
+    ejecutan **solo** el bloque del cortafuegos con stubs de `ufw` en `PATH`: el
+    stub recuerda en un fichero si la regla está puesta, así que la segunda pasada
+    ve la de la primera y se puede contar que `allow` se llamó **una** vez.
+  - `a_rule_the_firewall_refuses_is_reported_and_does_not_fail_the_install`
+    (instalador): se escribió después, ya en verde; fija que un `ufw` que contesta
+    «no puedo» se cuenta en el resumen con su comando y no tumba la instalación ni
+    se disfraza de regla puesta.
+  - `the_settings_modal_reports_the_firewall_and_never_escalates` (estáticos): rojo
+    en el árbol anterior con `the modal must carry the firewall section:
+    id="settings-firewall" is missing`; rojo también si el panel pierde la lectura
+    de `/api/firewall`, si una de las claves falta en el diccionario, o si alguien
+    mete `pkexec`, `sudo`, `eval(` o una ejecución de proceso en la página.
+  - `the_route_carries_the_port_and_the_three_states_a_machine_can_be_in`,
+    `the_route_answers_the_state_the_probe_reports` y
+    `the_panel_path_only_ever_runs_a_read_only_query`
+    (`crates/mando-server/tests/firewall.rs`): en el árbol anterior el fichero no
+    compila (`unresolved import mando_server::firewall`). El tercero graba cada
+    programa y argumento que provoca la petición del panel y exige que sea
+    exactamente `ufw status`.
+  - `the_firewall_allow_command_is_the_one_the_user_copies` y los ocho del sondeo
+    (unitarios de `mando-server/src/firewall.rs`): rojos por construcción en el
+    árbol anterior, que no tenía sondeo; fijan el parseo de `ufw status`, del
+    fichero de reglas, el rango, el protocolo, `ALLOW FWD`, el `unknown` y que un
+    `ufw` desactivado **no** es un puerto abierto.
+  - `a_firewall_that_allows_the_port_is_reported_as_allowed`,
+    `a_firewall_that_blocks_the_port_is_reported_as_not_allowed_and_fails`,
+    `a_machine_with_no_firewall_is_ok_and_never_claims_the_port_is_open` y
+    `a_firewall_whose_rules_cannot_be_read_is_a_warning_not_a_verdict` (`doctor`,
+    con `Machine` simulado): los tres resultados y el cuarto, cada uno con su
+    comando stubbeado; rojos en el árbol anterior, donde `doctor` no tenía la
+    comprobación.
+  - Cinco del plan de `--fix-firewall` (`crates/mando-app/src/firewall.rs`): una
+    sola regla para ufw, las dos mitades para firewalld, nada que hacer cuando no
+    hay cortafuegos o ya está permitido, error sin envoltorio de privilegios, y que
+    el plan del `--dry-run` no diga que ha abierto nada.
+- **CSS y caché.** `./web/build-css.sh` deja la hoja en el mismo
+  `sha256=fae1b939f9a1325ee7c9ec9e720de526ed16c6c8987c81dabfda25097a552172`: las
+  utilidades de la sección nueva (`min-w-0`, `flex-1`, `truncate`, `text-success`,
+  `text-danger`) ya existían. `CACHE_NAME` sube a `mando-v34` porque cambian
+  `admin.html`, `i18n.js` y `sw.js`. `bash -n install.sh` limpio y `node --check`
+  limpio en `web/sw.js`, `web/i18n.js` y en el módulo en línea de `admin.html`
+  (extraído a un `.mjs` temporal).
+- **Verificación.** `cargo run -p xtask -- ci` en verde con **345 tests** (25
+  binarios de test): 34 unitarios de `mando-app`, 5 de AppImage, 16 del instalador,
+  1 de `probe_pad`, 24 de `mando-core`, 24 unitarios de `mando-input`, 9 de
+  `uinput`, 106 unitarios de `mando-server`, 12 de panel, 36 de estáticos, 8 de
+  descubrimiento, 3 de la ruta del cortafuegos, 3 de `health`, 15 de layouts, 3 de
+  logo, 2 de mandos, 3 de rumble, 9 de ajustes globales, 6 de estado, 1 de avisos y
+  25 de WebSocket; `fmt --all --check` y `clippy --workspace --all-targets -- -D
+  warnings` limpios, sin ningún `#[allow]` nuevo y sin `unsafe`. Los 27 nuevos son
+  los de arriba; los 318 anteriores siguen verdes. Servidor del navegador y
+  Chromium se matan por PID exacto. El cambio toca además `udev::apply` (ahora
+  delega en `apply_steps`), así que se comparó `mando doctor --fix-udev --dry-run`
+  entre el árbol base y este: el plan sale idéntico, línea a línea.
+- **Lo que no se ha podido verificar aquí.** (1) `firewalld` no está instalado en
+  este equipo: su rama está probada con `Machine` simulado (unitarios), con el stub
+  del instalador en el plan del `--dry-run`, y nada más — no se ha abierto un
+  puerto con `firewall-cmd` de verdad. (2) `--fix-firewall` de verdad (con
+  `pkexec`) no se ha ejecutado: habría cambiado el cortafuegos de esta máquina, así
+  que solo se ha observado su plan con `--dry-run`. (3) El caso `unknown` está
+  probado con dobles; en este equipo `/etc/ufw/user.rules` es legible (0644), así
+  que el camino real que lo produce (0640, el modo de serie de Ubuntu) no se ha
+  visto en vivo. (4) El instalador completo con `pkexec` tampoco: sus tests usan
+  stubs, y el bloque real se ejecuta como root en la máquina del usuario.

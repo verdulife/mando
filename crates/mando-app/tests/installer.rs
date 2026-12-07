@@ -333,6 +333,7 @@ fn the_dry_run_prints_every_step_and_executes_nothing() {
         "systemctl",
         "curl",
         "wget",
+        "ufw",
     ] {
         scratch.fake(name);
     }
@@ -769,4 +770,271 @@ fn the_downloads_are_bounded_in_time() {
     let wget_log = scratch.log();
     assert!(wget_log.contains("--timeout=30"), "{wget_log}");
     assert!(wget_log.contains("--tries=3"), "{wget_log}");
+}
+
+/// A `ufw` that filters, and remembers whether the port was allowed.
+///
+/// The state lives in a file so that two consecutive runs of the block see the rule
+/// the first one added: that is what makes "the rule is added once" observable
+/// without touching the machine's own firewall.
+const UFW_STUB: &str = "#!/bin/sh\n\
+printf '%s\\n' \"$*\" >> \"$MANDO_UFW_LOG\"\n\
+case \"$1\" in\n\
+  status)\n\
+    if [ -f \"$MANDO_UFW_STATE\" ]; then\n\
+      printf 'Status: active\\n\\nTo   Action   From\\n--   ------   ----\\n7355/tcp   ALLOW   Anywhere\\n'\n\
+    else\n\
+      printf 'Status: active\\n\\nTo   Action   From\\n--   ------   ----\\n22/tcp   ALLOW   Anywhere\\n'\n\
+    fi\n\
+    ;;\n\
+  allow)\n\
+    : > \"$MANDO_UFW_STATE\"\n\
+    printf 'Rules updated\\n'\n\
+    ;;\n\
+esac\n\
+exit 0\n";
+
+/// A `ufw` that is installed and switched off.
+const UFW_INACTIVE_STUB: &str = "#!/bin/sh\n\
+printf '%s\\n' \"$*\" >> \"$MANDO_UFW_LOG\"\n\
+[ \"$1\" = status ] && printf 'Status: inactive\\n'\n\
+exit 0\n";
+
+/// A `ufw` that filters, does not allow the port and refuses to add the rule.
+const UFW_REFUSING_STUB: &str = "#!/bin/sh\n\
+printf '%s\\n' \"$*\" >> \"$MANDO_UFW_LOG\"\n\
+case \"$1\" in\n\
+  status)\n\
+    printf 'Status: active\\n\\nTo   Action   From\\n--   ------   ----\\n22/tcp   ALLOW   Anywhere\\n'\n\
+    ;;\n\
+  allow)\n\
+    printf 'ERROR: problem running iptables\\n' >&2\n\
+    exit 1\n\
+    ;;\n\
+esac\n\
+exit 0\n";
+
+/// The script that loads `install.sh` and runs only its firewall block.
+///
+/// Loading it with `.` defines the functions and runs nothing (`main` is guarded),
+/// which is how this test reaches `open_firewall` without installing anything. The
+/// block itself is then run exactly as `apply_root` would run it — `sh -c` with
+/// `set -e` — and only that block: no `install`, no `udevadm`, no `/etc`.
+///
+/// What the step prints goes to `$MANDO_BLOCK_LOG` and what it reports back goes to
+/// standard output, so a test can read both without the plan's own echo in the way.
+const DRIVER: &str = r#"#!/usr/bin/env bash
+set -euo pipefail
+ROOT_SCRIPT=""
+. "$1"
+STAGED=0
+DRY_RUN=0
+ESCALATION=""
+open_firewall >"$MANDO_BLOCK_LOG"
+sh -c "set -e
+$ROOT_SCRIPT"
+printf 'resultado: %s\n' "$(tr '\n' '|' < "$FIREWALL_RESULT" 2>/dev/null || true)"
+"#;
+
+/// Runs the driver against one `PATH`, and returns what it printed.
+fn run_firewall_driver(scratch: &Scratch, path: &Path) -> Output {
+    let driver = scratch.join("firewall-driver.sh");
+    write_file(&driver, DRIVER, 0o755);
+    let mut command = Command::new(bash());
+    command
+        .arg(&driver)
+        .arg(installer())
+        .env_clear()
+        .env("PATH", path)
+        .env("HOME", scratch.join("home"))
+        .env("XDG_CONFIG_HOME", scratch.join("config"))
+        .env("TMPDIR", scratch.join("tmp"))
+        .env("LC_ALL", "C.UTF-8")
+        .env("MANDO_UFW_LOG", scratch.join("ufw.log"))
+        .env("MANDO_UFW_STATE", scratch.join("ufw-state"))
+        .env("MANDO_BLOCK_LOG", scratch.join("block.log"))
+        .current_dir(&scratch.root);
+    command.output().expect("the firewall block must run")
+}
+
+/// What the step itself printed, as one line per message.
+fn block_output(scratch: &Scratch) -> String {
+    fs::read_to_string(scratch.join("block.log")).unwrap_or_default()
+}
+
+/// How many times the stub was asked for its `allow` subcommand.
+fn allow_calls(scratch: &Scratch) -> usize {
+    fs::read_to_string(scratch.join("ufw.log"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| *line == "allow 7355/tcp")
+        .count()
+}
+
+#[test]
+fn the_dry_run_plan_names_the_port_and_the_commands_that_open_it() {
+    // Red environment: drop the firewall step from `main`, or the port from the
+    // generated block, and the plan the user approves stops naming what would be
+    // changed. The dry run executes nothing, so a fake `ufw` on `PATH` is enough to
+    // make the plan exist on a machine with no firewall at all.
+    let scratch = Scratch::new("firewall-plan");
+    scratch.prepare();
+    for name in [
+        "pkexec",
+        "sudo",
+        "udevadm",
+        "modprobe",
+        "systemctl",
+        "curl",
+        "wget",
+        "ufw",
+        "firewall-cmd",
+    ] {
+        scratch.fake(name);
+    }
+
+    let output = run_installer(&scratch, &["--dry-run", "--version", "v9.9.9"]);
+    let report = stdout(&output);
+    assert!(output.status.success(), "{report}\n{}", stderr(&output));
+    for expected in [
+        "permitir el puerto 7355 en el cortafuegos",
+        "ufw allow 7355/tcp",
+        "firewall-cmd --permanent --add-port=7355/tcp",
+        "firewall-cmd --reload",
+        "sin cortafuegos activo: el puerto 7355 no necesita permiso",
+    ] {
+        assert!(report.contains(expected), "missing «{expected}»:\n{report}");
+    }
+    assert!(
+        !scratch.executable_log().exists(),
+        "the dry run executed something: {}",
+        scratch.log()
+    );
+}
+
+#[test]
+fn the_firewall_rule_is_added_once_and_only_when_a_firewall_is_active() {
+    // Red environment: add the rule without asking first and a second run appends a
+    // second one; add it unconditionally and a machine with no active firewall gets
+    // a rule nobody asked for; skip the active case and the phone never reaches the
+    // socket. The stub keeps its state between runs, so the second run sees the rule
+    // the first one added — idempotency is observed, not assumed.
+    let scratch = Scratch::new("firewall-rule");
+    scratch.prepare();
+    let stub = scratch.join("stub");
+    fs::create_dir_all(&stub).expect("the stub directory");
+    write_file(&stub.join("ufw"), UFW_STUB, 0o755);
+    let support = tools(&scratch, &["sh", "tr", "grep", "mktemp", "cat", "rm"]);
+    let path = format!("{}:{}", stub.display(), support.display());
+
+    let first = run_firewall_driver(&scratch, Path::new(&path));
+    let report = stdout(&first);
+    assert!(first.status.success(), "{report}\n{}", stderr(&first));
+    assert_eq!(allow_calls(&scratch), 1, "the rule is added exactly once");
+    assert!(
+        report.contains("ufw permite ahora el puerto 7355/tcp"),
+        "the summary must say what was opened and on which port:\n{report}"
+    );
+
+    let second = run_firewall_driver(&scratch, Path::new(&path));
+    let report = stdout(&second);
+    assert!(second.status.success(), "{report}\n{}", stderr(&second));
+    assert_eq!(
+        allow_calls(&scratch),
+        1,
+        "a second run must not add a second rule: {}",
+        scratch.log()
+    );
+    assert!(
+        report.contains("ufw ya permitía el puerto 7355/tcp"),
+        "the second run must say the rule was already there:\n{report}"
+    );
+
+    // An installed but switched-off firewall is not a firewall: nothing is allowed.
+    let off = Scratch::new("firewall-off");
+    off.prepare();
+    let stub = off.join("stub");
+    fs::create_dir_all(&stub).expect("the stub directory");
+    write_file(&stub.join("ufw"), UFW_INACTIVE_STUB, 0o755);
+    let support = tools(&off, &["sh", "tr", "grep", "mktemp", "cat", "rm"]);
+    let path = format!("{}:{}", stub.display(), support.display());
+    let inactive = run_firewall_driver(&off, Path::new(&path));
+    let report = stdout(&inactive);
+    assert!(inactive.status.success(), "{report}\n{}", stderr(&inactive));
+    assert!(
+        report.contains("sin cortafuegos activo: el puerto 7355 no necesita permiso"),
+        "{report}"
+    );
+    assert_eq!(
+        fs::read_to_string(off.join("ufw.log"))
+            .unwrap_or_default()
+            .trim(),
+        "status",
+        "a switched-off firewall must be asked once and never allowed anything"
+    );
+}
+
+#[test]
+fn a_rule_the_firewall_refuses_is_reported_and_does_not_fail_the_install() {
+    // Red environment: let `set -e` abort the elevated block and a firewall that
+    // cannot be written fails the whole installation, although the panel the user
+    // just installed works on localhost; swallow the failure instead and the summary
+    // claims a port that is still closed.
+    let scratch = Scratch::new("firewall-refused");
+    scratch.prepare();
+    let stub = scratch.join("stub");
+    fs::create_dir_all(&stub).expect("the stub directory");
+    write_file(&stub.join("ufw"), UFW_REFUSING_STUB, 0o755);
+    let support = tools(&scratch, &["sh", "tr", "grep", "mktemp", "cat", "rm"]);
+    let path = format!("{}:{}", stub.display(), support.display());
+
+    let output = run_firewall_driver(&scratch, Path::new(&path));
+    let report = stdout(&output);
+    assert!(output.status.success(), "{report}\n{}", stderr(&output));
+    assert_eq!(allow_calls(&scratch), 1);
+    assert!(
+        report.contains("no se pudo añadir la regla en ufw: ejecuta «sudo ufw allow 7355/tcp»"),
+        "the summary must say the rule could not be added and how to add it:\n{report}"
+    );
+    assert!(
+        !report.contains("ufw permite ahora"),
+        "a refused rule must never be reported as added:\n{report}"
+    );
+}
+
+#[test]
+fn a_machine_with_no_firewall_installed_is_never_asked_for_a_password() {
+    // Red environment: run the block anyway, or ask for privileges to find out —
+    // the installer would show a password prompt on a machine where there is
+    // nothing to open, which is the opposite of installing without configuration.
+    let scratch = Scratch::new("firewall-absent");
+    scratch.prepare();
+    let tools = tools(&scratch, &["sh", "tr", "grep", "mktemp", "cat", "rm"]);
+    let output = run_firewall_driver(&scratch, &tools);
+    let report = stdout(&output);
+    assert!(output.status.success(), "{report}\n{}", stderr(&output));
+    assert!(
+        block_output(&scratch)
+            .contains("no hay ufw ni firewalld instalados: el puerto 7355 no necesita permiso"),
+        "the step must say, in one line, that there is nothing to open: {}",
+        block_output(&scratch)
+    );
+    assert!(
+        !scratch.join("ufw.log").exists(),
+        "nothing may be executed when no firewall is installed"
+    );
+}
+
+#[test]
+fn the_installer_opens_the_port_the_server_serves_on() {
+    // Red environment: change `DEFAULT_PORT` in `mando-server` (or the constant in
+    // the script) and the installer allows a port nobody listens on while the app
+    // listens on one nobody allowed — the exact defect this task closes, with the
+    // numbers swapped.
+    let script = fs::read_to_string(installer()).expect("install.sh is readable");
+    let expected = format!("readonly SERVE_PORT=\"{}\"", mando_server::DEFAULT_PORT);
+    assert!(
+        script.contains(&expected),
+        "install.sh must open the port the server serves on; expected a line `{expected}`"
+    );
 }

@@ -10,12 +10,17 @@
 #   3. Instala el binario en /usr/local/bin/mando.
 #   4. Instala la regla udev y el fichero de modules-load.d, carga el módulo
 #      uinput y recarga udev. Todo con una sola solicitud de privilegios.
-#   5. Instala una unidad systemd --user, sin root.
-#   6. Ejecuta «mando doctor --probe-pad»: crea un mando real, lo usa y lo
+#   5. Si hay un cortafuegos activo (ufw o firewalld), permite el puerto 7355,
+#      que es el que sirve Mando, con una sola regla y dentro del mismo bloque
+#      con privilegios. Si no hay ninguno activo lo dice y sigue. Nunca instala
+#      un cortafuegos, nunca desactiva uno y nunca toca una regla que no sea
+#      suya. Reejecutarlo no añade una segunda regla.
+#   6. Instala una unidad systemd --user, sin root.
+#   7. Ejecuta «mando doctor --probe-pad»: crea un mando real, lo usa y lo
 #      destruye. Si la prueba no pasa, la instalación falla con el diagnóstico
 #      en español que imprime el propio binario y no se registra ningún
 #      autostart.
-#   7. Solo si la prueba pasa, instala la entrada XDG de autostart, para que el
+#   8. Solo si la prueba pasa, instala la entrada XDG de autostart, para que el
 #      servidor arranque al entrar en el escritorio sin root.
 #
 # No se puede ejecutar como root: la unidad de usuario y el autostart irían al
@@ -63,6 +68,11 @@ RELEASE_BASE="https://github.com/$RELEASE_REPOSITORY/releases/download"
 readonly RULES_NAME="60-mando-uinput.rules"
 readonly MODULE_NAME="mando-uinput.conf"
 readonly DEFAULT_PREFIX="/usr/local"
+# El puerto que sirve Mando, que es el que se abre en el cortafuegos. Coincide
+# con DEFAULT_PORT de mando-server, y el test
+# `the_installer_opens_the_port_the_server_serves_on` compara los dos: si algún
+# día dejan de coincidir, el instalador abriría un puerto que nadie escucha.
+readonly SERVE_PORT="7355"
 # El workflow de release sustituye este marcador por la etiqueta publicada.
 readonly BAKED_VERSION="@MANDO_VERSION@"
 
@@ -80,6 +90,8 @@ AUTOSTART_PATH=""
 STAGED=0
 ESCALATION=""
 ROOT_SCRIPT=""
+FIREWALL_RESULT=""
+FIREWALL_NOTE=""
 TMP_DIR=""
 STAGED_BINARY=""
 SUMS_FILE=""
@@ -91,6 +103,10 @@ Uso: bash mando-installer.sh [opciones]
 Instala Mando en Linux x86_64: binario estático, regla udev, módulo uinput,
 unidad systemd --user y, si la prueba funcional pasa, autostart. Termina con
 «mando doctor --probe-pad» y falla si la prueba no pasa.
+
+Si hay un ufw o un firewalld activo, permite el puerto 7355 (el que sirve Mando)
+con una sola regla. No instala ni desactiva ningún cortafuegos y no toca reglas
+que no sean suyas.
 
 El archivo descargado del release no lleva permiso de ejecución: invócalo con
 «bash mando-installer.sh». No lo ejecutes como root; pide la contraseña solo
@@ -510,6 +526,71 @@ load_and_reload() {
     run_root "udevadm trigger --name-match=uinput"
 }
 
+# El bloque del cortafuegos se ejecuta dentro del único `sh -c` con privilegios,
+# porque la decisión de si hay un cortafuegos activo solo la puede tomar root:
+# «ufw status» contesta «ERROR: You need to be root to run this script» a
+# cualquier otro usuario, y /etc/ufw/user.rules suele estar a 0640. El bloque no
+# instala nada: pregunta, y solo si la respuesta es «hay uno activo» añade una
+# regla para el puerto de Mando.
+#
+# Las dos preguntas son idempotentes: si la regla ya está, no se añade otra. Lo
+# que aun así se vuelve a escribir es el resultado, en $FIREWALL_RESULT, para que
+# el resumen final diga exactamente qué ha pasado y con qué puerto. Un fallo del
+# cortafuegos no tumba la instalación —el servidor y el panel siguen funcionando en
+# localhost—: se informa con su comando y se sigue.
+firewall_script() {
+    local result
+    result="$(quote "$FIREWALL_RESULT")"
+    cat <<MANDO_FIREWALL
+note_firewall() { printf '%s\n' "\$1" >> $result || true; }
+if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
+    if ufw status 2>/dev/null | grep -Eq '^($SERVE_PORT|$SERVE_PORT/tcp)[[:space:]]+(ALLOW|LIMIT)([[:space:]]|\$)'; then
+        note_firewall "ufw ya permitía el puerto $SERVE_PORT/tcp: no se ha añadido ninguna regla"
+    elif ufw allow $SERVE_PORT/tcp >/dev/null 2>&1; then
+        note_firewall "ufw permite ahora el puerto $SERVE_PORT/tcp (regla nueva)"
+    else
+        note_firewall "no se pudo añadir la regla en ufw: ejecuta «sudo ufw allow $SERVE_PORT/tcp» cuando puedas"
+    fi
+elif command -v firewall-cmd >/dev/null 2>&1 && [ "\$(firewall-cmd --state 2>/dev/null)" = "running" ]; then
+    if firewall-cmd --query-port=$SERVE_PORT/tcp >/dev/null 2>&1; then
+        note_firewall "firewalld ya permitía el puerto $SERVE_PORT/tcp: no se ha añadido ninguna regla"
+    elif firewall-cmd --permanent --add-port=$SERVE_PORT/tcp >/dev/null 2>&1 && firewall-cmd --reload >/dev/null 2>&1; then
+        note_firewall "firewalld permite ahora el puerto $SERVE_PORT/tcp, en la zona por defecto y de forma permanente"
+    else
+        note_firewall "no se pudo añadir la regla en firewalld: ejecuta «sudo firewall-cmd --permanent --add-port=$SERVE_PORT/tcp && sudo firewall-cmd --reload» cuando puedas"
+    fi
+else
+    note_firewall "sin cortafuegos activo: el puerto $SERVE_PORT no necesita permiso"
+fi
+MANDO_FIREWALL
+}
+
+open_firewall() {
+    step "permitir el puerto $SERVE_PORT en el cortafuegos, si hay uno activo"
+    if [ "$STAGED" -eq 1 ]; then
+        note "omitido: instalación escalonada, no se toca el sistema"
+        FIREWALL_NOTE="staged"
+        return
+    fi
+    if [ -n "${MANDO_PORT:-}" ] && [ "${MANDO_PORT}" != "$SERVE_PORT" ]; then
+        warn "«MANDO_PORT» dice $MANDO_PORT, pero el servidor que instala este script escucha en $SERVE_PORT: se abre $SERVE_PORT; si sirves en $MANDO_PORT, ábrelo tú"
+    fi
+    # Sin ninguno de los dos instalado no hay nada que preguntar y no se pide
+    # ninguna contraseña: el puerto no lo filtra nadie.
+    if ! command -v ufw >/dev/null 2>&1 && ! command -v firewall-cmd >/dev/null 2>&1; then
+        say "   no hay ufw ni firewalld instalados: el puerto $SERVE_PORT no necesita permiso"
+        FIREWALL_NOTE="none"
+        return
+    fi
+    if [ "$DRY_RUN" -eq 1 ]; then
+        FIREWALL_RESULT="$(simulated_tmp)/cortafuegos"
+    else
+        ensure_tmp
+        FIREWALL_RESULT="$TMP_DIR/cortafuegos"
+    fi
+    run_root "$(firewall_script)"
+}
+
 apply_root() {
     if [ "$STAGED" -eq 1 ] || [ "$DRY_RUN" -eq 1 ] || [ -z "$ROOT_SCRIPT" ]; then
         return
@@ -595,13 +676,36 @@ summary() {
         return
     fi
     say "Mando $VERSION está instalado en $BIN_PATH."
-    say "Abre http://localhost:7355/ en el PC y conecta el móvil con la IP o el QR del panel admin."
+    say "Abre http://localhost:$SERVE_PORT/ en el PC y conecta el móvil con la IP o el QR del panel admin."
     if [ "$STAGED" -eq 1 ]; then
         say "Modo escalonado: no se ha registrado ninguna entrada de autostart, así que el servidor no arrancará solo; nada se ha escrito fuera de $PREFIX."
     else
         say "El servidor arranca al entrar en el escritorio por la entrada de autostart, sin root."
     fi
     say "Tu configuración de ~/.config/mando no se ha tocado."
+    firewall_summary
+}
+
+# Lo que el resumen dice del cortafuegos es lo que el bloque con privilegios
+# escribió, no lo que se planeó: si la regla ya estaba, se lee que ya estaba.
+firewall_summary() {
+    case "$FIREWALL_NOTE" in
+        staged)
+            say "Cortafuegos: no se ha tocado (instalación escalonada)."
+            ;;
+        none)
+            say "Cortafuegos: este equipo no tiene ufw ni firewalld; el puerto $SERVE_PORT no necesita permiso."
+            ;;
+        *)
+            if [ -s "$FIREWALL_RESULT" ]; then
+                while IFS= read -r line; do
+                    say "Cortafuegos: $line"
+                done <"$FIREWALL_RESULT"
+            else
+                say "Cortafuegos: revisado, y el puerto $SERVE_PORT queda permitido si había uno activo (el detalle está arriba)."
+            fi
+            ;;
+    esac
 }
 
 main() {
@@ -619,6 +723,7 @@ main() {
     verify_binary
     install_system_files
     load_and_reload
+    open_firewall
     apply_root
     install_unit
     reload_user_services
@@ -627,4 +732,8 @@ main() {
     summary
 }
 
-main "$@"
+# `bash install.sh` instala; cargarlo con `source` solo define las funciones, que
+# es como el test del cortafuegos llama a `open_firewall` sin instalar nada.
+if [ "${BASH_SOURCE[0]:-$0}" = "$0" ]; then
+    main "$@"
+fi

@@ -4,6 +4,7 @@
 //! installer fails for exactly the reasons the user would see.
 
 use anyhow::{Result, bail};
+use mando_server::firewall::PortAccess;
 use std::net::TcpListener;
 use std::path::Path;
 use std::time::Duration;
@@ -45,33 +46,79 @@ pub struct Check {
 
 /// Runs every check, prints a report and fails if any is blocking.
 ///
-/// Without `--fix-udev` this is the whole command. With it, [`crate::udev::fix`]
-/// takes over: it installs what is missing, reloads udev and reports the
-/// resulting state of the device instead of the report below. With
+/// Without a fix flag this is the whole command. With `--fix-udev`,
+/// [`crate::udev::fix`] takes over: it installs what is missing, reloads udev and
+/// reports the resulting state of the device. With `--fix-firewall`,
+/// [`crate::firewall::fix`] allows `port` in whichever firewall is active. With
 /// `--probe-pad` only the functional probe runs: it is the installer's gate
 /// (ADR 0004) and writes nothing.
 ///
 /// # Errors
 ///
-/// Returns an error when at least one check reports [`Outcome::Fail`], when the
+/// Returns an error when at least one check reports [`Outcome::Fail`], when a
 /// fix fails, or when the functional probe does not pass.
-pub fn run(fix_udev: bool, dry_run: bool, probe_pad: bool) -> Result<()> {
-    if probe_pad {
-        if fix_udev || dry_run {
+pub fn run(request: Request) -> Result<()> {
+    if request.probe_pad {
+        if request.fix != Fix::None || request.dry_run {
             bail!(
-                "«--probe-pad» no se combina con «--fix-udev» ni con «--dry-run»: la prueba \
-                 funcional no instala nada y no simula nada"
+                "«--probe-pad» no se combina con «--fix-udev», «--fix-firewall» ni \
+                 «--dry-run»: la prueba funcional no instala nada y no simula nada"
             );
         }
         return run_probe();
     }
-    if dry_run && !fix_udev {
-        bail!("«--dry-run» solo tiene sentido junto a «--fix-udev»");
+    if request.dry_run && request.fix == Fix::None {
+        bail!("«--dry-run» solo tiene sentido junto a «--fix-udev» o «--fix-firewall»");
     }
-    if fix_udev {
-        return crate::udev::fix(dry_run);
+    match request.fix {
+        Fix::None => report(request.port),
+        // Both fixes run, and the first failure is the one reported: a machine that
+        // needs both must not stop at the first one to be satisfied.
+        fix => {
+            let udev = matches!(fix, Fix::Udev | Fix::Both);
+            let firewall = matches!(fix, Fix::Firewall | Fix::Both);
+            let mut failure: Option<anyhow::Error> = None;
+            if udev {
+                failure = crate::udev::fix(request.dry_run).err();
+            }
+            if firewall && let Err(error) = crate::firewall::fix(request.dry_run, request.port) {
+                failure = failure.or(Some(error));
+            }
+            match failure {
+                Some(error) => Err(error),
+                None => Ok(()),
+            }
+        }
     }
-    report()
+}
+
+/// What the command line asked `doctor` for.
+///
+/// A struct instead of five arguments: the flags read the same at a call site, and
+/// a test that passed them in the wrong order would still compile.
+#[derive(Debug, Clone, Copy)]
+pub struct Request {
+    /// Which fix was asked for, if any.
+    pub fix: Fix,
+    /// Print what the fix would do, without writing or escalating anything.
+    pub dry_run: bool,
+    /// Run only the functional probe.
+    pub probe_pad: bool,
+    /// Port the server serves on: the one the firewall check reports.
+    pub port: u16,
+}
+
+/// The fix `doctor` was asked to apply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fix {
+    /// The plain report.
+    None,
+    /// The udev rule and the module file.
+    Udev,
+    /// The firewall rule for the port Mando serves on.
+    Firewall,
+    /// Both, in that order.
+    Both,
 }
 
 /// The functional probe the installer runs last.
@@ -108,8 +155,8 @@ fn run_probe_with(
     Ok(())
 }
 
-fn report() -> Result<()> {
-    let checks = collect(mando_server::DEFAULT_PORT);
+fn report(port: u16) -> Result<()> {
+    let checks = collect(port);
     for check in &checks {
         println!(
             "[{}] {}: {}",
@@ -133,6 +180,7 @@ fn collect(port: u16) -> Vec<Check> {
         check_device_writable(),
         check_mdns(),
         check_port(port),
+        check_firewall(port),
     ]
 }
 
@@ -229,6 +277,58 @@ fn probe_discovery() -> Result<(), String> {
     })
 }
 
+/// Whether a firewall lets a phone reach `port`.
+///
+/// The probe is the same one `GET /api/firewall` serves, so the panel and this
+/// report can never disagree. It runs two read-only local programs and never
+/// escalates: opening the port is `--fix-firewall`'s job.
+fn check_firewall(port: u16) -> Check {
+    firewall_check(
+        port,
+        mando_server::firewall::probe(&mando_server::firewall::System, port),
+    )
+}
+
+/// The firewall check for one probe answer, which is what a test injects.
+///
+/// A blocked port is [`Outcome::Fail`] and not a warning: the panel can say the
+/// server is online, the phone can even load the page, and the socket will still
+/// never open. A machine with no firewall at all is [`Outcome::Ok`], because there
+/// the port needs no permission.
+fn firewall_check(port: u16, access: PortAccess) -> Check {
+    match access {
+        PortAccess::NoFirewall => Check {
+            name: "cortafuegos",
+            outcome: Outcome::Ok,
+            detail: format!("sin cortafuegos activo: el puerto {port} no necesita permiso"),
+        },
+        PortAccess::Allowed { firewall } => Check {
+            name: "cortafuegos",
+            outcome: Outcome::Ok,
+            detail: format!("{} permite el puerto {port}/tcp", firewall.name()),
+        },
+        PortAccess::Blocked { firewall } => Check {
+            name: "cortafuegos",
+            outcome: Outcome::Fail,
+            detail: format!(
+                "{} no permite el puerto {port}/tcp, así que el móvil no podrá conectar; ejecuta \
+                 «{}» o «mando doctor --fix-firewall»",
+                firewall.name(),
+                firewall.allow_command(port)
+            ),
+        },
+        PortAccess::Unknown { firewall, reason } => Check {
+            name: "cortafuegos",
+            outcome: Outcome::Warn,
+            detail: format!(
+                "no se pudo comprobar si {} permite el puerto {port}/tcp ({reason}); si el móvil \
+                 no conecta, ejecuta «mando doctor --fix-firewall»",
+                firewall.name()
+            ),
+        },
+    }
+}
+
 fn check_port(port: u16) -> Check {
     match TcpListener::bind(("0.0.0.0", port)) {
         Ok(_) => Check {
@@ -293,8 +393,16 @@ mod tests {
         // Red if `--dry-run` alone is silently ignored: a user who believes they
         // asked for a simulation would get the plain report, and a user who
         // typo'd the fix flag would never learn why nothing was installed.
-        let error = run(false, true, false).expect_err("--dry-run alone must be refused");
-        assert!(error.to_string().contains("--fix-udev"), "{error}");
+        let error = run(Request {
+            fix: Fix::None,
+            dry_run: true,
+            probe_pad: false,
+            port: mando_server::DEFAULT_PORT,
+        })
+        .expect_err("--dry-run alone must be refused");
+        let text = error.to_string();
+        assert!(text.contains("--fix-udev"), "{text}");
+        assert!(text.contains("--fix-firewall"), "{text}");
     }
 
     #[test]
@@ -302,9 +410,19 @@ mod tests {
         // Red if `--probe-pad --fix-udev` silently installs (or silently only
         // probes): the installer's gate would then run a command that can write
         // to `/etc`, which is exactly what the flag promises not to do.
-        for (fix_udev, dry_run) in [(true, false), (false, true), (true, true)] {
-            let error =
-                run(fix_udev, dry_run, true).expect_err("probe must not combine with fix/dry-run");
+        for (fix, dry_run) in [
+            (Fix::Udev, false),
+            (Fix::Firewall, false),
+            (Fix::None, true),
+            (Fix::Both, true),
+        ] {
+            let error = run(Request {
+                fix,
+                dry_run,
+                probe_pad: true,
+                port: mando_server::DEFAULT_PORT,
+            })
+            .expect_err("probe must not combine with fix/dry-run");
             assert!(error.to_string().contains("--probe-pad"), "{error}");
         }
     }
@@ -324,6 +442,131 @@ mod tests {
         let text = error.to_string();
         assert!(text.contains("mando de prueba"), "{text}");
         assert!(text.contains("/dev/uinput"), "{text}");
+    }
+
+    /// A machine whose firewall programs answer what a test wrote.
+    ///
+    /// The check is driven through the same trait the real probe uses, so no test
+    /// ever runs the `ufw` of the machine it happens to be on.
+    #[derive(Debug, Default)]
+    struct FakeMachine {
+        installed: Vec<&'static str>,
+        answers: std::collections::BTreeMap<&'static str, mando_server::firewall::Answer>,
+    }
+
+    impl FakeMachine {
+        fn with(mut self, call: &'static str, answer: mando_server::firewall::Answer) -> Self {
+            let program = call.split_whitespace().next().expect("a program name");
+            if !self.installed.contains(&program) {
+                self.installed.push(program);
+            }
+            self.answers.insert(call, answer);
+            self
+        }
+    }
+
+    impl mando_server::firewall::Machine for FakeMachine {
+        fn has(&self, program: &str) -> bool {
+            self.installed.contains(&program)
+        }
+
+        fn run(&self, program: &str, args: &[&str]) -> mando_server::firewall::Answer {
+            let call = format!("{program} {}", args.join(" "));
+            self.answers
+                .get(call.trim_end())
+                .cloned()
+                .unwrap_or_else(|| {
+                    mando_server::firewall::Answer::failed(format!("no se encontró «{call}»"))
+                })
+        }
+
+        fn read(&self, _path: &str) -> Option<String> {
+            None
+        }
+    }
+
+    #[test]
+    fn a_firewall_that_allows_the_port_is_reported_as_allowed() {
+        // Red if an allowing firewall is reported as anything else: the user would
+        // run a command that changes nothing, or believe the phone is blocked when
+        // it is not.
+        let machine = FakeMachine::default().with(
+            "ufw status",
+            mando_server::firewall::Answer::succeeded(
+                "Status: active\n\nTo   Action   From\n7355/tcp   ALLOW   Anywhere\n",
+            ),
+        );
+        let access = mando_server::firewall::probe(&machine, mando_server::DEFAULT_PORT);
+        let check = firewall_check(mando_server::DEFAULT_PORT, access);
+        assert_eq!(check.name, "cortafuegos");
+        assert_eq!(check.outcome, Outcome::Ok);
+        assert!(check.detail.contains("ufw"), "{}", check.detail);
+        assert!(check.detail.contains("7355/tcp"), "{}", check.detail);
+    }
+
+    #[test]
+    fn a_firewall_that_blocks_the_port_is_reported_as_not_allowed_and_fails() {
+        // Red if a blocked port is a warning instead of a failure: the phone cannot
+        // reach the socket, which is exactly the defect this check exists for, and
+        // `doctor` must not print "Todo listo." there.
+        let machine = FakeMachine::default().with(
+            "ufw status",
+            mando_server::firewall::Answer::succeeded(
+                "Status: active\n\nTo   Action   From\n22/tcp   ALLOW   Anywhere\n",
+            ),
+        );
+        let access = mando_server::firewall::probe(&machine, mando_server::DEFAULT_PORT);
+        let check = firewall_check(mando_server::DEFAULT_PORT, access);
+        assert_eq!(check.outcome, Outcome::Fail);
+        assert!(check.detail.contains("no permite"), "{}", check.detail);
+        assert!(
+            check.detail.contains("sudo ufw allow 7355/tcp"),
+            "the check must name the exact command: {}",
+            check.detail
+        );
+        assert!(
+            check.detail.contains("mando doctor --fix-firewall"),
+            "{}",
+            check.detail
+        );
+    }
+
+    #[test]
+    fn a_machine_with_no_firewall_is_ok_and_never_claims_the_port_is_open() {
+        // Red if the report of a machine that filters nothing says "puerto
+        // permitido": nothing is filtering it, and claiming a rule exists is the
+        // false reassurance this check is meant to end.
+        let access = mando_server::firewall::probe(&FakeMachine::default(), 7355);
+        let check = firewall_check(7355, access);
+        assert_eq!(check.outcome, Outcome::Ok);
+        assert!(
+            check.detail.contains("sin cortafuegos activo"),
+            "{}",
+            check.detail
+        );
+        assert!(
+            !check.detail.contains("permite el puerto"),
+            "{}",
+            check.detail
+        );
+    }
+
+    #[test]
+    fn a_firewall_whose_rules_cannot_be_read_is_a_warning_not_a_verdict() {
+        // Red if an unreadable configuration is reported as blocked or allowed: one
+        // invents a rule, the other promises a port nobody checked.
+        let access = PortAccess::Unknown {
+            firewall: mando_server::firewall::Firewall::Ufw,
+            reason: String::from("/etc/ufw/user.rules no es legible sin privilegios"),
+        };
+        let check = firewall_check(7355, access);
+        assert_eq!(check.outcome, Outcome::Warn);
+        assert!(
+            check.detail.contains("no se pudo comprobar"),
+            "{}",
+            check.detail
+        );
+        assert!(!check.detail.contains("no permite"), "{}", check.detail);
     }
 
     #[test]

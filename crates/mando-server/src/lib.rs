@@ -8,6 +8,7 @@ pub mod assets;
 pub mod clock;
 pub mod config;
 pub mod discovery;
+pub mod firewall;
 pub mod layouts;
 pub mod network;
 pub mod session;
@@ -84,6 +85,11 @@ pub struct AppState {
     /// server was built without a pad backend: clients still connect and
     /// `/api/status` reports no pads.
     pub pad_factory: Option<Arc<dyn PadFactory>>,
+    /// The machine `GET /api/firewall` asks, or [`None`] for the real one.
+    ///
+    /// Injected so no test ever spawns `ufw`, and so a test can state a machine
+    /// that has no firewall without configuring one.
+    pub firewall: Option<Arc<dyn firewall::Machine>>,
 }
 
 impl AppState {
@@ -103,6 +109,7 @@ impl AppState {
             local_ip: None,
             local_interface: None,
             pad_factory: None,
+            firewall: None,
         }
     }
 
@@ -153,6 +160,13 @@ impl AppState {
         self.pad_factory = pad_factory;
         self
     }
+
+    /// Answers `/api/firewall` from `machine` instead of asking this host.
+    #[must_use]
+    pub fn with_firewall_machine(mut self, machine: Arc<dyn firewall::Machine>) -> Self {
+        self.firewall = Some(machine);
+        self
+    }
 }
 
 /// Mutable state shared by every request.
@@ -185,6 +199,8 @@ pub struct SharedState {
     pub mdns: Option<String>,
     /// Every connected client.
     pub sessions: SessionManager,
+    /// The machine the firewall check asks: the injected one, or the real host.
+    pub firewall: Arc<dyn firewall::Machine>,
     /// Fan-out of pad changes to the admin panels watching `/ws/admin`.
     ///
     /// Publishing is one write into a fixed-size ring, so the phone's input path
@@ -362,6 +378,7 @@ fn build_shared(app: AppState) -> Shared {
         pad_backend_available,
         mdns: None,
         sessions: SessionManager::with_factory(pad_factory),
+        firewall: app.firewall.unwrap_or_else(|| Arc::new(firewall::System)),
         admin: AdminChannel::new(),
     }))
 }
@@ -393,6 +410,7 @@ fn build_router(shared: &Shared) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/api/status", get(status))
+        .route("/api/firewall", get(firewall_report))
         .route("/api/clients", get(list_clients))
         .route("/api/clients/{player_id}/settings", post(update_settings))
         .route(
@@ -487,6 +505,80 @@ async fn status(State(shared): State<Shared>) -> Json<Status> {
         },
         version: state.version,
         protocol: mando_core::PROTOCOL_VERSION,
+    })
+}
+
+/// How long the firewall probe may take before the answer is "no se pudo
+/// comprobar".
+///
+/// Both programs are local and answer in milliseconds; a deadline is here so a
+/// wedged `firewall-cmd` cannot hold a request (or a blocking-pool thread) open
+/// forever, not because waiting is expected.
+const FIREWALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Body of `/api/firewall`: the port Mando serves on and what a firewall does with
+/// it.
+///
+/// A route of its own rather than one more field of `/api/settings`: that document
+/// is the four global defaults the modal both reads and writes, and this is host
+/// state nothing can be written through. Keeping them apart leaves the settings
+/// contract untouched and lets the panel ask this one only while the modal is
+/// open, which matters because answering it runs two local programs.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FirewallReport {
+    /// Port the server is serving on.
+    pub port: u16,
+    /// One word: `none`, `allowed`, `blocked` or `unknown`.
+    pub state: &'static str,
+    /// The firewall that answered, or `null` when there is none.
+    pub firewall: Option<&'static str>,
+    /// The exact command that allows the port, or `null` when nothing needs
+    /// running.
+    pub command: Option<String>,
+}
+
+impl FirewallReport {
+    /// The report one probe answer becomes.
+    fn of(access: &firewall::PortAccess, port: u16) -> Self {
+        Self {
+            port,
+            state: access.state(),
+            firewall: access.firewall().map(firewall::Firewall::name),
+            command: access.command(port),
+        }
+    }
+
+    /// The report when the probe itself did not finish in time.
+    fn unchecked(port: u16) -> Self {
+        Self {
+            port,
+            state: "unknown",
+            firewall: None,
+            command: None,
+        }
+    }
+}
+
+/// What the local firewall does with the port this server serves on.
+///
+/// Read-only, and that is a product rule rather than a detail: the probe runs
+/// `ufw status` and `firewall-cmd --state`/`--query-port` and nothing else, it never
+/// escalates, and nothing here can change the machine. A panel that could run a
+/// root command would be the one thing this product must not have.
+async fn firewall_report(State(shared): State<Shared>) -> Json<FirewallReport> {
+    let (port, machine) = {
+        let state = lock(&shared);
+        (state.port, Arc::clone(&state.firewall))
+    };
+    let probed = tokio::time::timeout(
+        FIREWALL_TIMEOUT,
+        tokio::task::spawn_blocking(move || firewall::probe(machine.as_ref(), port)),
+    )
+    .await;
+    Json(match probed {
+        Ok(Ok(access)) => FirewallReport::of(&access, port),
+        _ => FirewallReport::unchecked(port),
     })
 }
 
