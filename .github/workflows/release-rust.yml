@@ -33,7 +33,9 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   TARGET: x86_64-unknown-linux-musl
-  # The panel smoke test in `cargo xtask ci` starts a real browser.
+  # The panel assertions in `cargo xtask ci` start a real browser: the DOM family
+  # always, the `DevTools` interactions only where they can finish (CI skips them
+  # with a printed reason).
   MANDO_CHROMIUM: /usr/bin/google-chrome-stable
   # `inputs.tag` is empty on a tag push, so the pushed tag wins there; a manual
   # run has no tag of its own and takes the one it was given.
@@ -75,11 +77,11 @@ jobs:
       - name: Check the shell artifacts parse
         run: bash -n install.sh scripts/*.sh scripts/appimage/AppRun
 
-      - name: Install Google Chrome for the panel smoke test
+      - name: Install Google Chrome for the panel assertions
         # `chromium-browser` on Ubuntu is a snap wrapper; snaps in CI containers
-        # are a known trap. Chrome's `.deb` is a real package and the smoke test
-        # passes `--no-sandbox`. The step proves the binary exists before the
-        # suite can turn a missing browser into a skipped test.
+        # are a known trap. Chrome's `.deb` is a real package and the assertions
+        # pass `--no-sandbox`. The step proves the binary exists before the
+        # suite can turn a missing browser into a skipped assertion.
         run: |
           set -euo pipefail
           curl --fail --silent --show-error --location --retry 3 \

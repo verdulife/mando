@@ -1,11 +1,20 @@
 # The gate every push and pull request runs: the same
 # `cargo run -p xtask -- ci` a developer runs — fmt, clippy with `-D warnings`
-# and every test, including the panel smoke test that drives a real Chromium.
+# and every test, including the panel assertions that need a real Chromium.
+#
+# Those assertions come in two families and this runner can only run one of them.
+# The DOM assertions (`--headless --dump-dom --virtual-time-budget`) load a page,
+# let it run and read the serialised DOM; there is no socket to the browser, so
+# they cannot hang the way the interactions did. The interactions — press, drag,
+# measure — need the `DevTools` protocol, and Google Chrome in this container parks
+# inside one call of it after `Page.navigate` on two separate runner rounds. They
+# skip here with one printed line naming that and how to restore them, and run in
+# full on a developer's machine.
 #
 # Ubuntu's `chromium-browser` package is a wrapper around a snap, and snaps
 # inside CI containers are a known trap. Google Chrome's `.deb` is a real
 # package, installs its own dependencies from the Ubuntu archive and runs
-# headless; the smoke test passes `--no-sandbox`, which a container needs. The
+# headless; the assertions pass `--no-sandbox`, which a container needs. The
 # install step ends by proving the binary exists and prints its version, so a
 # broken install fails here instead of turning into a skipped test.
 
@@ -21,13 +30,13 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  # The panel smoke test fails rather than skips when this is missing, and CI
-  # never sets `MANDO_SKIP_BROWSER_TESTS`.
+  # The panel assertions fail rather than skip when this is missing, and CI never
+  # sets `MANDO_SKIP_BROWSER_TESTS`.
   MANDO_CHROMIUM: /usr/bin/google-chrome-stable
 
 jobs:
   checks:
-    name: fmt, clippy, tests and the panel smoke test
+    name: fmt, clippy, tests and the panel assertions
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -86,10 +95,14 @@ jobs:
       - name: Test the server
         run: timeout --signal=KILL 900 cargo test -p mando-server -- --nocapture
 
-      # The browser test gets its own step, its own short limit and its own diagnostics.
-      # Twice it hung the whole job for hours with an empty log, which told nobody
+      # The panel file gets its own step, its own short limit and its own diagnostics.
+      # Twice the whole job hung for hours with an empty log, which told nobody
       # anything; now it can only cost four minutes and it leaves the browser's own log
-      # behind when it does.
+      # behind when it does. What runs here is `panel_browser.rs`: the DOM assertions
+      # (a real page, dumped with `--dump-dom` and read for what it renders) and, on a
+      # machine where they work, the `DevTools` interactions. Every process this file
+      # starts is killed by the test that started it; the sweeps below are for the one
+      # case where the timeout kills `cargo` before its children.
       - name: Test the panel in a browser
         env:
           MANDO_RELEASE_URL: http://127.0.0.1:9/mando-ci-closed-port
@@ -110,10 +123,14 @@ jobs:
           cat "$log"
           rm -f "$log"
           pkill -f 'chrome-linux64/chrome' 2>/dev/null || true
+          pkill -f 'google-chrome-stable' 2>/dev/null || true
           pkill -f 'mando serve' 2>/dev/null || true
           if [ "$status" -ne 0 ]; then
             echo "::group::diagnostics"
             ps -eo pid,etime,cmd | grep -Ei 'chrom|mando' | grep -v grep | head -20 || true
+            # The assertions print the browser's own log in their failure message, and
+            # every `--dump-dom` run leaves the same log in its scratch directory: this
+            # is the second way to read what Chrome said.
             find /tmp "${TMPDIR:-/tmp}" -maxdepth 3 -name 'chrome.log' -mmin -30 2>/dev/null |
               while read -r log; do echo "--- $log"; tail -40 "$log"; done || true
             echo "::endgroup::"

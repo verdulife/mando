@@ -3,16 +3,33 @@
 //! Every behaviour of `/admin` had only ever been checked against the *served
 //! text*: the markup, the dictionary, the strings a handler writes. That cannot
 //! see a card whose drawing collapses, a 16:9 frame that is not 16:9, a drag that
-//! no longer starts or a deletion that removes the wrong area. This test drives a
-//! real headless Chromium over the `DevTools` protocol and asserts on what the page
-//! actually becomes.
+//! no longer starts or a deletion that removes the wrong area. This file runs a
+//! real headless Chromium and asserts on what the page actually becomes, in two
+//! families that need the same browser and two different mechanisms.
 //!
-//! It is the only test in the tree that needs a browser. Discovery is:
+//! **`DevTools` (`Family::Cdp`), local runs.** A blocking client over the page's
+//! `DevTools` WebSocket: navigate, evaluate, wait for a condition. It is the only
+//! harness here that can press, drag and measure, so the interactions live in it.
+//! It does not run in CI: on the `ubuntu-24.04` runner Google Chrome parks inside a
+//! single blocking `DevTools` call after `Page.navigate` — no error, no read
+//! timeout, no further breadcrumb, so the step sat for three minutes and told
+//! nobody which line was stuck. Two runner rounds were spent on it. In CI these
+//! tests therefore skip with one printed line naming that and how to bring them
+//! back (`MANDO_CDP_BROWSER_TESTS=1`), never silently.
+//!
+//! **DOM (`Family::Dom`), CI and local runs.** `chrome --headless --dump-dom
+//! --virtual-time-budget=N <url>` loads the page, lets it run and prints the
+//! serialised DOM. There is no socket to the browser and no protocol: the process
+//! either prints a DOM and exits or the harness kills its process group at a
+//! deadline, which is why this mechanism cannot hang the way the `DevTools` one
+//! did. It cannot click, drag or measure, so those assertions stayed with `Cdp`.
+//!
+//! It is the only test file in the tree that needs a browser. Discovery is:
 //! `MANDO_CHROMIUM` if set, then a short list of known names on `PATH`, then the
 //! Playwright cache under `~/.cache/ms-playwright`. When none is found the test
 //! fails and says how to provide one; `MANDO_SKIP_BROWSER_TESTS=1` opts out
-//! locally, and setting it under `CI` is an error, because CI must never skip
-//! this test.
+//! locally, and setting it under `CI` is an error for the DOM family, because CI
+//! must never skip the assertions it runs.
 //!
 //! Every process is started in its own session: the server by a `Child` handle,
 //! Chromium in its own process group so its children die with it. Ports are
@@ -181,6 +198,24 @@ fn binary() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_mando"))
 }
 
+/// Stores `language` in the configuration the server reads at start.
+///
+/// Writing it before the server starts is what makes the language the *server's*
+/// choice: nothing here depends on `Accept-Language`, on a browser setting or on a
+/// hand-driven click in the modal.
+fn store_language(scratch: &Scratch, language: &str) {
+    let config = scratch.join("config/mando");
+    fs::create_dir_all(&config).expect("create the config directory");
+    fs::write(
+        config.join("config.toml"),
+        format!(
+            "version = 2\ndefault_layout = \"default\"\nlanguage = \"{language}\"\nsound_enabled = \
+             true\nvibration_enabled = true\n"
+        ),
+    )
+    .expect("write the config file");
+}
+
 /// A port nothing listens on right now.
 fn free_port() -> u16 {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a free port");
@@ -293,18 +328,14 @@ impl Drop for Server {
 /// next socket event. None of those is visible in the served text.
 #[test]
 fn the_phone_speaks_the_language_the_panel_chose() {
-    let Some(chrome) = chromium() else { return };
+    let Some(chrome) = browser(Family::Cdp) else {
+        return;
+    };
     let scratch = Scratch::new("phone-language");
     // The setting the panel writes, before the server starts: the language is the
     // server's, not the browser's, so nothing here depends on `Accept-Language` or on
     // a hand-driven click.
-    let config = scratch.join("config/mando");
-    fs::create_dir_all(&config).expect("create the config directory");
-    fs::write(
-        config.join("config.toml"),
-        "version = 2\ndefault_layout = \"default\"\nlanguage = \"en\"\nsound_enabled = true\nvibration_enabled = true\n",
-    )
-    .expect("write the config file");
+    store_language(&scratch, "en");
 
     let server = Server::start(&scratch, "phone-language");
     let browser = Browser::start(&chrome, &scratch);
@@ -346,14 +377,11 @@ fn the_phone_speaks_the_language_the_panel_chose() {
     );
 }
 
-/// `MANDO_CHROMIUM`, then the usual names on `PATH`, then the Playwright cache.
-///
-/// Returns `None` only when the local opt-out is set; every other way of not
-/// finding a browser panics with how to provide one.
 /// A smoke test that hangs is worse than one that fails: CI waits for its step limit,
 /// the log stays empty, and nobody learns which line was stuck. One watchdog for the
-/// whole binary, started by the first test, aborts it after the budget with a message
-/// naming the last milestone reached.
+/// `DevTools` family, started by the first test that uses it, aborts the binary after
+/// the budget with a message naming the last milestone reached. The DOM family needs
+/// none: it kills the browser it started at a deadline.
 const WATCHDOG: Duration = Duration::from_secs(180);
 
 fn breadcrumb(phase: &str) {
@@ -373,20 +401,63 @@ fn breadcrumb(phase: &str) {
     eprintln!("[panel] {phase}");
 }
 
-fn chromium() -> Option<PathBuf> {
+/// Which family of browser assertions a test belongs to.
+///
+/// Both need a browser and neither can be served by the other: `Cdp` can press,
+/// drag and measure, `Dom` can run in CI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Family {
+    /// Interaction, over the `DevTools` protocol. Local runs only.
+    Cdp,
+    /// What the page's DOM ends up containing, read out of a `--dump-dom` run.
+    Dom,
+}
+
+/// Why the `DevTools` family does not run on the GitHub runner, and what brings it
+/// back. Printed as one line whenever it is skipped: a silent skip reads as a
+/// passing test, which is the one thing it is not.
+const CDP_CI_SKIP: &str = "the CDP tests are skipped here: Google Chrome on the ubuntu-24.04 runner \
+parks inside one blocking DevTools call after Page.navigate (no error, no read timeout, no further \
+breadcrumb for three minutes), so the interaction assertions never finished on two runner rounds; \
+the DOM assertions in this file are what CI runs instead. Restore them with \
+MANDO_CDP_BROWSER_TESTS=1 on a runner whose Chrome completes Page.navigate, or run this file \
+locally, where CI is unset and they pass in about two seconds.";
+
+/// The browser this file runs, or `None` when this family skips here.
+///
+/// `Dom` skips only for the local opt-out — never for `CI`, where it is the whole
+/// point of the file. `Cdp` skips on `CI` unless `MANDO_CDP_BROWSER_TESTS` restores
+/// it, and every skip prints its reason.
+fn browser(family: Family) -> Option<PathBuf> {
     let ci = std::env::var_os("CI").is_some_and(|value| !value.is_empty() && value != "0");
     let opted_out = std::env::var_os("MANDO_SKIP_BROWSER_TESTS")
         .is_some_and(|value| !value.is_empty() && value != "0");
+    let restored = std::env::var_os("MANDO_CDP_BROWSER_TESTS")
+        .is_some_and(|value| !value.is_empty() && value != "0");
 
-    if opted_out {
-        assert!(
-            !ci,
-            "CI must run the panel smoke test, but MANDO_SKIP_BROWSER_TESTS is set"
-        );
-        eprintln!("panel smoke test skipped: MANDO_SKIP_BROWSER_TESTS is set");
+    if family == Family::Cdp && ci && !restored {
+        eprintln!("[panel] {CDP_CI_SKIP}");
         return None;
     }
 
+    if opted_out {
+        // The DOM assertions are the ones CI cannot skip. A CI run that restored
+        // the CDP tests may not then drop them with a variable either.
+        assert!(
+            !ci,
+            "CI must run the panel's browser assertions, but MANDO_SKIP_BROWSER_TESTS is set"
+        );
+        eprintln!("[panel] {family:?} assertions skipped: MANDO_SKIP_BROWSER_TESTS is set");
+        return None;
+    }
+
+    Some(discovery())
+}
+
+/// `MANDO_CHROMIUM`, then the usual names on `PATH`, then the Playwright cache.
+///
+/// Every way of not finding a browser panics with how to provide one.
+fn discovery() -> PathBuf {
     if let Some(path) = std::env::var_os("MANDO_CHROMIUM") {
         let path = PathBuf::from(path);
         assert!(
@@ -394,7 +465,7 @@ fn chromium() -> Option<PathBuf> {
             "MANDO_CHROMIUM points at {}, which is not a file",
             path.display()
         );
-        return Some(path);
+        return path;
     }
 
     for name in [
@@ -405,18 +476,18 @@ fn chromium() -> Option<PathBuf> {
         "chrome",
     ] {
         if let Some(path) = on_path(name) {
-            return Some(path);
+            return path;
         }
     }
 
     if let Some(path) = playwright_chromium() {
-        return Some(path);
+        return path;
     }
 
     panic!(
         "no Chromium found for the panel smoke test: set MANDO_CHROMIUM=/path/to/chrome, install \
          Chromium or Google Chrome, or set MANDO_SKIP_BROWSER_TESTS=1 to skip it locally. CI never \
-         skips this test."
+         skips the assertions it runs."
     );
 }
 
@@ -447,6 +518,171 @@ fn playwright_chromium() -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// The virtual time one `--dump-dom` run grants the page.
+///
+/// Enough for the panel's boot — three fetches and a socket — and short enough
+/// that one dump costs about a second. Zero is not a value: Chrome then never
+/// prints the DOM and only the deadline below ends the run.
+const DUMP_BUDGET_MS: u64 = 2_000;
+/// How long one `--dump-dom` run may take before the harness kills it, process
+/// group and all. Chrome either prints the DOM and exits or it dies here; there is
+/// no socket to read from, which is the whole reason this mechanism cannot hang the
+/// way the `DevTools` one did.
+const DUMP_TIMEOUT: Duration = Duration::from_secs(15);
+/// How many dumps one positive expectation may take. See [`dump_until`].
+const DUMP_ATTEMPTS: u32 = 5;
+
+/// The URL of one page of the server under test.
+fn page(server: &Server, path: &str) -> String {
+    format!("http://127.0.0.1:{}{path}", server.port)
+}
+
+/// Loads `url` in a headless Chromium and returns the DOM it ended up with.
+///
+/// `--headless=new --dump-dom --virtual-time-budget=N` needs no WebSocket and no
+/// protocol: the process prints `document.documentElement.outerHTML` on stdout and
+/// exits. Every way of not getting a DOM — a non-zero exit, an empty stdout, a
+/// browser still running at the deadline — panics with the browser's own log, which
+/// is also the file `ci.yml` tails when this step fails.
+fn dump_dom(chrome: &Path, scratch: &Scratch, url: &str) -> String {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    // A profile per run: Chromium refuses one another instance is using, and a
+    // reused profile would carry a cached page into the next attempt.
+    let root = scratch.join(&format!("dump-{id}"));
+    for directory in ["profile", "home", "config", "cache", "runtime"] {
+        fs::create_dir_all(root.join(directory)).expect("create the dump's scratch directory");
+    }
+    let output = File::create(scratch.join("chrome.out")).expect("create the dump's output file");
+    // The browser's own log. `ci.yml` prints every `chrome.log` it finds when this
+    // step fails, and each failure below carries its contents.
+    let log = File::create(scratch.join("chrome.log")).expect("create the browser log");
+    let stderr = log.try_clone().expect("clone the browser log");
+    let mut child = Command::new(chrome)
+        // A browser inherits `HOME` for its profile defaults and its crash
+        // database; pointing all of it inside the scratch directory keeps this test
+        // off the real user's configuration.
+        .env("HOME", root.join("home"))
+        .env("XDG_CONFIG_HOME", root.join("config"))
+        .env("XDG_CACHE_HOME", root.join("cache"))
+        .env("XDG_RUNTIME_DIR", root.join("runtime"))
+        .args([
+            "--headless=new",
+            "--no-sandbox",
+            "--disable-gpu",
+            "--disable-dev-shm-usage",
+            "--no-first-run",
+            "--no-default-browser-check",
+            // A fixed viewport, so the demo's canvas is sized from a size the test
+            // chose instead of from whatever the runner's default happens to be.
+            "--window-size=1440,900",
+        ])
+        .arg(format!(
+            "--user-data-dir={}",
+            root.join("profile").display()
+        ))
+        .arg(format!("--virtual-time-budget={DUMP_BUDGET_MS}"))
+        .arg("--dump-dom")
+        .arg(url)
+        .process_group(0)
+        .stdout(Stdio::from(output))
+        .stderr(Stdio::from(stderr))
+        .spawn()
+        .expect("Chromium must run");
+    let deadline = Instant::now() + DUMP_TIMEOUT;
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("ask after the browser") {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            kill_group(&mut child);
+            panic!(
+                "Chromium neither dumped {url} nor exited within {DUMP_TIMEOUT:?}; its own log says:\n{}",
+                browser_log(scratch)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let dom = fs::read_to_string(scratch.join("chrome.out")).unwrap_or_default();
+    assert!(
+        status.success(),
+        "Chromium exited with {status} while dumping {url}; its own log says:\n{}",
+        browser_log(scratch)
+    );
+    assert!(
+        !dom.trim().is_empty(),
+        "Chromium printed no DOM for {url}; its own log says:\n{}",
+        browser_log(scratch)
+    );
+    dom
+}
+
+/// What the browser said on the log the harness gave it, or a line saying it said
+/// nothing: a failure that reads `its own log says:` and then a blank line is a
+/// failure nobody can act on.
+fn browser_log(scratch: &Scratch) -> String {
+    let log = fs::read_to_string(scratch.join("chrome.log")).unwrap_or_default();
+    if log.trim().is_empty() {
+        return "(the browser printed nothing)".to_owned();
+    }
+    log
+}
+
+/// Dumps `url` until the DOM satisfies `holds`, and fails with the browser's log
+/// when it never does.
+///
+/// The retry is the harness re-sampling a moment the test does not control, not a
+/// second chance for the panel. Chrome prints the DOM when its virtual time budget
+/// expires, which can happen while the page's `/ws/admin` socket is still
+/// handshaking: nothing in the page or in the test orders those two events, and
+/// measured on this machine the snapshot loses that race in about one run in ten
+/// (4 of 38 dumps with a pad connected, one batch of eight losing two).
+/// A page that never reaches `holds` fails every attempt.
+fn dump_until(
+    chrome: &Path,
+    scratch: &Scratch,
+    url: &str,
+    description: &str,
+    holds: impl Fn(&str) -> bool,
+) -> String {
+    let mut last = String::new();
+    for _ in 0..DUMP_ATTEMPTS {
+        let dom = dump_dom(chrome, scratch, url);
+        if holds(&dom) {
+            return dom;
+        }
+        last = dom;
+    }
+    panic!(
+        "the DOM of {url} never showed {description} in {DUMP_ATTEMPTS} dumps; the last one, around \
+         the device list, was:\n{}\n--- the browser's own log ---\n{}",
+        excerpt(&last, "clients-list"),
+        browser_log(scratch)
+    );
+}
+
+/// The start tag of the first element whose opening markup is `prefix`.
+fn start_tag<'a>(dom: &'a str, prefix: &str) -> Option<&'a str> {
+    let start = dom.find(prefix)?;
+    let end = start + dom[start..].find('>')? + 1;
+    Some(&dom[start..end])
+}
+
+/// How many times `needle` appears in the DOM.
+fn occurrences(dom: &str, needle: &str) -> usize {
+    dom.matches(needle).count()
+}
+
+/// A window of the DOM around `anchor`, counted in characters so a Spanish accent
+/// in the middle of it cannot split.
+fn excerpt(dom: &str, anchor: &str) -> String {
+    const WINDOW: usize = 4_000;
+    let skip = dom.find(anchor).map_or(0, |position| {
+        dom[..position].chars().count().saturating_sub(200)
+    });
+    dom.chars().skip(skip).take(WINDOW).collect()
 }
 
 /// A headless Chromium on a port the browser chose, in its own process group so
@@ -550,16 +786,26 @@ impl Drop for Browser {
         // `--remote-debugging-port=0` and a fresh profile make Chromium a
         // process-group leader; killing the group takes the renderer, the GPU
         // process and the zygote with it instead of orphaning them.
-        let group = format!("-{}", self.child.id());
-        let killed = Command::new("kill")
-            .args(["-KILL", &group])
-            .status()
-            .is_ok_and(|status| status.success());
-        if !killed {
-            let _ = self.child.kill();
-        }
-        let _ = self.child.wait();
+        kill_group(&mut self.child);
     }
+}
+
+/// Kills `child` and everything in its process group, then reaps it.
+///
+/// Chromium started with `process_group(0)` leads its own group, so this is what
+/// takes the renderer, the GPU process and the zygote with it. It is also the whole
+/// of the DOM harness's stall protection: a browser that never prints its DOM is
+/// killed here instead of being waited on.
+fn kill_group(child: &mut Child) {
+    let group = format!("-{}", child.id());
+    let killed = Command::new("kill")
+        .args(["-KILL", &group])
+        .status()
+        .is_ok_and(|status| status.success());
+    if !killed {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
 }
 
 /// A blocking `DevTools` client: JSON-RPC over the page's WebSocket, nothing more.
@@ -787,7 +1033,9 @@ fn a_connected_pad_becomes_a_card_and_a_press_lights_its_drawing() {
     // or a preview that receives the state but never repaints. Any of those leaves
     // the panel looking connected while the drawing stays cold, which the text
     // assertions on the served page cannot see.
-    let Some(chrome) = chromium() else { return };
+    let Some(chrome) = browser(Family::Cdp) else {
+        return;
+    };
     let scratch = Scratch::new("card");
     let server = Server::start(&scratch, "card");
     let browser = Browser::start(&chrome, &scratch);
@@ -858,7 +1106,9 @@ fn the_editor_keeps_its_frame_and_deletes_only_the_selected_area() {
     // missing aspect ratio), a grid that draws a picture instead of components, a
     // sidebar whose «En uso» mark follows the choice instead of the device, or a
     // deletion that empties the wrong cells. None of those change the served HTML.
-    let Some(chrome) = chromium() else { return };
+    let Some(chrome) = browser(Family::Cdp) else {
+        return;
+    };
     let scratch = Scratch::new("editor");
     let server = Server::start(&scratch, "editor");
     let browser = Browser::start(&chrome, &scratch);
@@ -1108,7 +1358,9 @@ fn the_settings_dialog_diagnoses_the_machine_and_forgets_the_devices() {
     // fiction), a section that stays «comprobando» for ever, a reset that reports
     // success without the server having forgotten anything, or one that disconnects the
     // pad it is not supposed to touch. None of that changes the served HTML.
-    let Some(chrome) = chromium() else { return };
+    let Some(chrome) = browser(Family::Cdp) else {
+        return;
+    };
     let scratch = Scratch::new("settings");
     let server = Server::start(&scratch, "settings");
     let browser = Browser::start(&chrome, &scratch);
@@ -1274,7 +1526,9 @@ fn the_panel_opens_and_consumes_the_connect_parameter() {
     // more than «Abrir el panel») or one that leaves the parameter in the address
     // (a reload reopens a modal nobody asked for). Both were invisible to the
     // served-text test, which can only see that the handler exists.
-    let Some(chrome) = chromium() else { return };
+    let Some(chrome) = browser(Family::Cdp) else {
+        return;
+    };
     let scratch = Scratch::new("connect");
     let server = Server::start(&scratch, "connect");
     let browser = Browser::start(&chrome, &scratch);
@@ -1290,5 +1544,244 @@ fn the_panel_opens_and_consumes_the_connect_parameter() {
         address.as_str(),
         Some("/admin"),
         "the parameter must be consumed before the dialog opens: {address}"
+    );
+}
+
+// ---- The DOM family: what CI asserts -------------------------------------
+//
+// Everything below reads the serialised DOM of a page Chrome loaded and ran, which
+// is what makes it runnable on a runner the `DevTools` family cannot be. It sees
+// the markup the panel builds, the attributes it sets, the text the dictionary
+// paints and the custom properties the grid shape writes. It does not see a click,
+// a drag, a measured frame or the address bar: those stayed with `Cdp` above, and
+// this task's log names each one that is still only there.
+//
+// The needles are the panel's own user-facing strings, in the language the panel
+// paints: a test that asserted a different sentence would be asserting a second
+// copy of the truth.
+
+/// Every needle the DOM is expected to carry.
+fn has(dom: &str, needles: &[&str]) -> bool {
+    needles.iter().all(|needle| dom.contains(needle))
+}
+
+#[test]
+fn the_dom_of_a_booted_panel_carries_its_header_empty_state_and_dialogs() {
+    // Red environment: a panel whose boot throws before it paints the dictionary (the
+    // header and the empty state keep the empty strings the server sent), a
+    // dictionary that is not applied at all, or a `<dialog>` that left the markup.
+    // The served HTML carries all of it empty, so no assertion on the text the
+    // server writes can see the difference.
+    let Some(chrome) = browser(Family::Dom) else {
+        return;
+    };
+    let scratch = Scratch::new("dom-panel");
+    let server = Server::start(&scratch, "dom-panel");
+
+    let dom = dump_until(
+        &chrome,
+        &scratch,
+        &page(&server, "/admin"),
+        "the header, the empty state and the dialogs of a booted panel",
+        |dom| {
+            has(
+                dom,
+                &[
+                    r#"<html lang="es-ES">"#,
+                    // The empty state, painted from the dictionary.
+                    r#"data-i18n="empty.title">Ningún dispositivo conectado.</p>"#,
+                    // The header's add control and the connect modal's title.
+                    r#"data-i18n="header.add">Añadir</span>"#,
+                    r#"data-i18n="connect.title">Conectar un dispositivo</h2>"#,
+                    // The admin channel opened: only `setServerState(true)` writes
+                    // this word, so the panel is connected and not merely rendered.
+                    r#"data-i18n="status.connecting">En línea</span>"#,
+                ],
+            )
+        },
+    );
+
+    assert!(
+        start_tag(&dom, r#"<div id="clients-empty""#).is_some(),
+        "the empty state must be in the DOM of a panel with no pad"
+    );
+    assert!(
+        dom.contains(r#"id="connect-button""#) && dom.contains(r#"id="source-link""#),
+        "the header must carry the add control and the source pill"
+    );
+    let connect = start_tag(&dom, r#"<dialog id="connect-dialog""#)
+        .expect("the connect dialog must be in the DOM");
+    assert!(
+        !connect.contains("open"),
+        "a plain `/admin` must not open the connect dialog: {connect}"
+    );
+    assert!(
+        start_tag(&dom, r#"<dialog id="settings-dialog""#).is_some(),
+        "the settings modal must be in the DOM"
+    );
+}
+
+#[test]
+fn the_connect_parameter_opens_the_dialog_in_the_dom() {
+    // Red environment: a panel that ignores `?connect=1`, or one whose dialog never
+    // asks `/api/status` and so never paints the address and the QR the shop window
+    // is for. The served page carries the dialog closed and empty either way.
+    //
+    // What stayed in `Cdp`: the parameter being *consumed* (`history.replaceState`
+    // leaves `location` at `/admin`). A dump of the DOM has no address bar to read,
+    // so pretending to check it here would be a second, weaker assertion.
+    let Some(chrome) = browser(Family::Dom) else {
+        return;
+    };
+    let scratch = Scratch::new("dom-connect");
+    let server = Server::start(&scratch, "dom-connect");
+    let port = server.port;
+
+    let dom = dump_until(
+        &chrome,
+        &scratch,
+        &page(&server, "/admin?connect=1"),
+        "the connect dialog open with the address the server serves on",
+        |dom| {
+            start_tag(dom, r#"<dialog id="connect-dialog""#).is_some_and(|tag| tag.contains("open"))
+                && dom.contains(r#"<img src="/api/qr?url=http%3A%2F%2F"#)
+                && dom.contains(&format!("%3A{port}%2F"))
+        },
+    );
+
+    let urls = start_tag(&dom, r#"<div id="url-list""#).expect("the dialog's address list");
+    assert!(
+        dom.contains(&format!(":{port}/")),
+        "the dialog must name the address it opens: {urls}"
+    );
+}
+
+#[test]
+fn the_dom_of_the_demo_shows_the_running_game() {
+    // Red environment: `/demo` answering a page whose module never runs (the canvas
+    // keeps the size the markup declared and the body keeps the browser's
+    // background), or the route serving something other than the game. The served
+    // file is a canvas and a script; only a page that ran has the game's own palette
+    // on the body and a canvas sized by it.
+    let Some(chrome) = browser(Family::Dom) else {
+        return;
+    };
+    let scratch = Scratch::new("dom-demo");
+    let server = Server::start(&scratch, "dom-demo");
+
+    let dom = dump_until(
+        &chrome,
+        &scratch,
+        &page(&server, "/demo"),
+        "the game sizing its canvas and painting the page",
+        |dom| {
+            // `PALETTE.bg` written on the body by the game's own module, and the
+            // inline size `fit()` writes on the canvas instead of the markup's.
+            dom.contains(r#"<body style="background: rgb(11, 11, 13);">"#)
+                && start_tag(dom, r#"<canvas id="c""#)
+                    .is_some_and(|tag| tag.contains(r#"style="width: "#))
+        },
+    );
+
+    let canvas = start_tag(&dom, r#"<canvas id="c""#).expect("the game's canvas");
+    assert!(
+        canvas.contains(r#"width=""#) && canvas.contains(r#"height=""#),
+        "the game must set the canvas's pixel size: {canvas}"
+    );
+    assert!(
+        dom.contains("<title>PIXEL BRAWL</title>"),
+        "the demo is the game's page and says so in its title"
+    );
+    assert!(
+        dom.contains(r#"<html lang="es">"#),
+        "the game's page declares the language it speaks"
+    );
+}
+
+#[test]
+fn the_dom_of_the_panel_speaks_the_language_the_server_stored() {
+    // Red environment: a panel that paints its sentences before it has read the
+    // stored language (every word in Spanish under an English panel), one that takes
+    // `<html lang>` from the browser instead of from that setting, or a dictionary
+    // that is not the panel's. None of that changes the served HTML, which ships the
+    // sentences empty.
+    let Some(chrome) = browser(Family::Dom) else {
+        return;
+    };
+    let scratch = Scratch::new("dom-language");
+    store_language(&scratch, "en");
+    let server = Server::start(&scratch, "dom-language");
+
+    let dom = dump_until(
+        &chrome,
+        &scratch,
+        &page(&server, "/admin"),
+        "the panel painted in the language the server stored",
+        |dom| {
+            has(
+                dom,
+                &[
+                    r#"<html lang="en">"#,
+                    r#"data-i18n="empty.title">No device connected.</p>"#,
+                    r#"data-i18n="header.add">Add</span>"#,
+                    r#"data-i18n="connect.title">Connect a device</h2>"#,
+                ],
+            )
+        },
+    );
+
+    assert!(
+        !dom.contains("Ningún dispositivo conectado."),
+        "an English panel must not keep a sentence of the default language"
+    );
+}
+
+#[test]
+fn a_connected_pad_reaches_the_dom_as_a_card() {
+    // Red environment: an admin channel that stops sending its snapshot when a panel
+    // connects, a panel that builds a card only for a pad it has already seen change,
+    // or a grid shape that stops counting the pads on screen. The served page has no
+    // card in it at all: every card is built from `/ws/admin`, so nothing in the
+    // served text can see one disappear.
+    let Some(chrome) = browser(Family::Dom) else {
+        return;
+    };
+    let scratch = Scratch::new("dom-card");
+    let server = Server::start(&scratch, "dom-card");
+    let _phone = Phone::connect(server.port);
+
+    let one = dump_until(
+        &chrome,
+        &scratch,
+        &page(&server, "/admin"),
+        "one card for the connected pad",
+        |dom| {
+            start_tag(dom, r#"<div id="clients-empty""#).is_some_and(|tag| tag.contains("hidden"))
+                && dom.contains("--cols: 1")
+                && dom.contains(r#"aria-label="Mando 1""#)
+                && occurrences(dom, "<mando-preview ") == 1
+        },
+    );
+    assert!(
+        one.contains("--rows: 1"),
+        "one pad must own a single row of the grid"
+    );
+
+    let _second = Phone::connect(server.port);
+    let two = dump_until(
+        &chrome,
+        &scratch,
+        &page(&server, "/admin"),
+        "two cards, one row and two columns",
+        |dom| {
+            dom.contains("--cols: 2")
+                && dom.contains(r#"aria-label="Mando 1""#)
+                && dom.contains(r#"aria-label="Mando 2""#)
+                && occurrences(dom, "<mando-preview ") == 2
+        },
+    );
+    assert!(
+        two.contains("--rows: 1"),
+        "two pads must share one row instead of stacking"
     );
 }
