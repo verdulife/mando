@@ -86,10 +86,28 @@ jobs:
       - name: Test the server
         run: timeout --signal=KILL 900 cargo test -p mando-server -- --nocapture
 
-      - name: Test the app, the installer and the panel in a browser
-        # `MANDO_RELEASE_URL` keeps the version check off the network: the suite must
-        # pass with no network at all, and a runner that answers slowly there must not
-        # turn into a flaky gate.
+      # The browser test gets its own step, its own short limit and its own diagnostics.
+      # Twice it hung the whole job for hours with an empty log, which told nobody
+      # anything; now it can only cost four minutes and it leaves the browser's own log
+      # behind when it does.
+      - name: Test the panel in a browser
         env:
           MANDO_RELEASE_URL: http://127.0.0.1:9/mando-ci-closed-port
-        run: timeout --signal=KILL 900 cargo test -p mando-app -- --nocapture
+        run: |
+          set -uo pipefail
+          timeout --signal=KILL 240 cargo test -p mando-app --test panel_browser -- --nocapture --test-threads=1
+          status=$?
+          if [ "$status" -ne 0 ]; then
+            echo "::group::diagnostics"
+            ps -eo pid,etime,cmd | grep -Ei 'chrom|mando' | grep -v grep | head -20 || true
+            find /tmp "${TMPDIR:-/tmp}" -maxdepth 3 -name 'chrome.log' -mmin -30 2>/dev/null |
+              while read -r log; do echo "--- $log"; tail -40 "$log"; done || true
+            echo "::endgroup::"
+          fi
+          exit "$status"
+
+      - name: Test the app, the installer and the release scripts
+        run: |
+          timeout --signal=KILL 600 cargo test -p mando-app \
+            --test installer --test uninstall --test second_instance \
+            --test update_check --test probe_pad --test appimage --test release
