@@ -481,6 +481,9 @@ impl Browser {
             .args([
                 "--headless=new",
                 "--no-sandbox",
+                // Chrome 111+ refuses a DevTools websocket that carries an Origin
+                // unless the flag says otherwise; harmless when it does not.
+                "--remote-allow-origins=*",
                 "--disable-gpu",
                 "--disable-dev-shm-usage",
                 "--no-first-run",
@@ -567,8 +570,35 @@ struct Cdp {
 
 impl Cdp {
     fn connect(url: &str) -> Self {
-        let (socket, _) = tungstenite::connect(url).expect("connect to the DevTools socket");
-        set_timeouts(&socket);
+        // The handshake is done here and not by `tungstenite::connect`, because that
+        // helper reads and writes with no deadline and the deadline can only be set on
+        // a socket that already exists. On a runner that accepted the connection and
+        // then said nothing, it waited until the watchdog killed the suite.
+        let rest = url.strip_prefix("ws://").expect("a ws:// DevTools url");
+        let (authority, path) = rest
+            .split_once('/')
+            .map_or((rest, "/"), |(authority, path)| (authority, path));
+        let target = std::net::ToSocketAddrs::to_socket_addrs(&authority)
+            .expect("the DevTools authority resolves")
+            .next()
+            .expect("the DevTools authority has an address");
+        let stream = TcpStream::connect_timeout(&target, SOCKET_TIMEOUT)
+            .expect("connect to the DevTools port");
+        set_timeouts_raw(&stream);
+        // A hand-built request has to carry the handshake headers itself: passing a
+        // bare one to `client` fails with "invalid sec-websocket-key", which is how
+        // this was found. The key only has to be 16 bytes in base64.
+        let request = tungstenite::http::Request::builder()
+            .uri(format!("ws://{authority}/{path}"))
+            .header("host", authority)
+            .header("upgrade", "websocket")
+            .header("connection", "Upgrade")
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .header("sec-websocket-version", "13")
+            .body(())
+            .expect("a websocket handshake request");
+        let (socket, _) = tungstenite::client(request, MaybeTlsStream::Plain(stream))
+            .expect("complete the DevTools handshake");
         Self { socket, next_id: 1 }
     }
 
@@ -647,6 +677,13 @@ impl Cdp {
             std::thread::sleep(Duration::from_millis(50));
         }
     }
+}
+
+/// The timeouts, applied to the raw socket: the handshake happens before a
+/// `WebSocket` exists, and the handshake is exactly where a silent peer used to hang.
+fn set_timeouts_raw(stream: &TcpStream) {
+    let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(SOCKET_TIMEOUT));
 }
 
 fn set_timeouts(socket: &WebSocket<MaybeTlsStream<TcpStream>>) {
