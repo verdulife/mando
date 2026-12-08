@@ -350,6 +350,29 @@ fn the_phone_speaks_the_language_the_panel_chose() {
 ///
 /// Returns `None` only when the local opt-out is set; every other way of not
 /// finding a browser panics with how to provide one.
+/// A smoke test that hangs is worse than one that fails: CI waits for its step limit,
+/// the log stays empty, and nobody learns which line was stuck. One watchdog for the
+/// whole binary, started by the first test, aborts it after the budget with a message
+/// naming the last milestone reached.
+const WATCHDOG: Duration = Duration::from_secs(180);
+
+fn breadcrumb(phase: &str) {
+    static START: std::sync::Once = std::sync::Once::new();
+    START.call_once(|| {
+        std::thread::spawn(|| {
+            std::thread::sleep(WATCHDOG);
+            eprintln!(
+                "[panel] the smoke test has not finished in {} s: the browser or the page is blocked",
+                WATCHDOG.as_secs()
+            );
+            // Aborting fails the suite with a signal, which is the only way out of a
+            // thread stuck inside a blocking read.
+            std::process::abort();
+        });
+    });
+    eprintln!("[panel] {phase}");
+}
+
 fn chromium() -> Option<PathBuf> {
     let ci = std::env::var_os("CI").is_some_and(|value| !value.is_empty() && value != "0");
     let opted_out = std::env::var_os("MANDO_SKIP_BROWSER_TESTS")
@@ -496,6 +519,7 @@ impl Browser {
 
     /// The WebSocket of the first page target, once Chromium has one.
     fn page_web_socket(&self) -> String {
+        breadcrumb("chromium is listening; waiting for a page target");
         let deadline = Instant::now() + BROWSER_STARTUP;
         while Instant::now() < deadline {
             if let Some(body) = http_get(self.port, "/json/list")
@@ -686,6 +710,7 @@ fn wait_for_message(socket: &mut WebSocket<MaybeTlsStream<TcpStream>>, kind: &st
 
 /// Opens the panel on a fresh browser tab and waits for it to load.
 fn open_admin(server: &Server, browser: &Browser, path: &str) -> Cdp {
+    breadcrumb(&format!("navigating to {path}"));
     let mut page = Cdp::connect(&browser.page_web_socket());
     page.navigate(&format!("http://127.0.0.1:{}{path}", server.port));
     page
