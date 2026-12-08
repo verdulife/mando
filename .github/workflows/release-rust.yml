@@ -114,7 +114,7 @@ jobs:
       - name: Verify the binary has no shared libraries
         run: |
           file dist/mando-x86_64
-          file -b dist/mando-x86_64 | grep -q 'statically linked'
+          scripts/check-static.sh dist/mando-x86_64
 
       - name: Fetch appimagetool
         # The runner has no FUSE, so extract the tool and use its AppRun.

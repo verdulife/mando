@@ -114,12 +114,9 @@ done
 if [ "$ALLOW_DYNAMIC" -eq 0 ]; then
     command -v file >/dev/null 2>&1 ||
         die "file not found: it is needed to prove the binary is statically linked (install file)"
-    # Rust's musl target produces a *static-pie* executable: `file` then says
-    # "static-pie linked", which does not contain "statically linked". Matching only
-    # the older string rejected the very binary the release builds and shipped an
-    # AppImage step that could never pass. Both spellings, or an `ldd` that refuses
-    # the file, count as static.
-    if ! file -b "$BINARY" | grep -Eq 'statically linked|static-pie linked'; then
+    # One script owns this verdict, because writing it twice is what broke the release
+    # twice: both copies looked for "statically linked" and Rust emits "static-pie".
+    if ! "$ROOT_DIR/scripts/check-static.sh" "$BINARY"; then
         die "$BINARY is not statically linked: build it with --target x86_64-unknown-linux-musl (ADR 0004); --allow-dynamic is for local smoke tests only"
     fi
 else

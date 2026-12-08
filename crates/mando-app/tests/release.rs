@@ -494,10 +494,17 @@ fn the_release_never_allows_a_dynamic_binary() {
         "the release must never assemble an AppImage from a dynamic binary:\n{appimage}"
     );
 
+    // The proof itself lives in one script now, because writing this check twice is what
+    // broke the release twice: both copies looked for "statically linked" and Rust emits
+    // "static-pie". The step must ask that script, not carry its own grep.
     let check = step_body(&text, "Verify the binary has no shared libraries");
     assert!(
-        check.contains("statically linked"),
+        check.contains("scripts/check-static.sh"),
         "the release must prove the binary is static before it is published:\n{check}"
+    );
+    assert!(
+        !check.contains("grep"),
+        "and must not keep a second copy of the check:\n{check}"
     );
 }
 
@@ -516,4 +523,81 @@ fn the_installer_is_baked_through_the_script_that_is_tested() {
         !text.contains("@MANDO_VERSION@"),
         "the placeholder must live in install.sh only, never in the workflow"
     );
+}
+
+/// Red environment: writing the "is it static?" check twice is what broke the release
+/// twice. The first copy refused the `AppImage`, the second refused the upload, and both
+/// said "statically linked" while Rust emits "static-pie linked". One script owns the
+/// verdict now, and this test fails if a caller goes back to grepping on its own.
+#[test]
+fn the_static_binary_verdict_lives_in_one_script() {
+    let root = repository();
+    let workflow = fs::read_to_string(root.join(".github/workflows/release-rust.yml"))
+        .expect("the release workflow is in the tree");
+    assert!(
+        workflow.contains("scripts/check-static.sh"),
+        "the release must ask the shared script whether the binary is static"
+    );
+    assert!(
+        !workflow.contains("grep -q 'statically linked'"),
+        "the workflow must not carry its own copy of the check"
+    );
+
+    let appimage = fs::read_to_string(root.join("scripts/build-appimage.sh"))
+        .expect("the AppImage recipe is in the tree");
+    assert!(
+        appimage.contains("scripts/check-static.sh"),
+        "the AppImage recipe must ask the same script"
+    );
+    assert!(
+        !appimage.contains("grep -Eq 'statically linked|static-pie linked'"),
+        "and must not keep a second copy either"
+    );
+
+    // The verdict itself, against a stubbed `file`: `static-pie linked` is accepted
+    // (that is what the release builds) and a dynamic binary is refused.
+    let scratch = std::env::temp_dir().join(format!("mando-static-{}", std::process::id()));
+    let bin = scratch.join("bin");
+    fs::create_dir_all(&bin).expect("create the stub directory");
+    let stub = bin.join("file");
+    let binary = scratch.join("mando");
+    fs::write(&binary, b"not a real binary").expect("write the fake binary");
+    let script = root.join("scripts/check-static.sh");
+    let run_with = |description: &str| {
+        fs::write(
+            &stub,
+            format!("#!/bin/sh\nprintf '%s\\n' '{description}'\n"),
+        )
+        .expect("write the stub");
+        let mut permissions = fs::metadata(&stub).expect("stub metadata").permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&stub, permissions).expect("make the stub executable");
+        std::process::Command::new("bash")
+            .arg(&script)
+            .arg(&binary)
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    bin.display(),
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            )
+            .output()
+            .expect("the script runs")
+    };
+
+    let static_pie =
+        run_with("ELF 64-bit LSB pie executable, x86-64, static-pie linked, not stripped");
+    assert!(
+        static_pie.status.success(),
+        "static-pie is what the release builds: {}",
+        String::from_utf8_lossy(&static_pie.stderr)
+    );
+    let dynamic = run_with("ELF 64-bit LSB pie executable, x86-64, dynamically linked");
+    assert!(
+        !dynamic.status.success(),
+        "a dynamically linked binary must be refused"
+    );
+    let _ = fs::remove_dir_all(&scratch);
 }
