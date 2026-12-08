@@ -650,8 +650,13 @@ impl Cdp {
     }
 
     fn navigate(&mut self, url: &str) {
+        breadcrumb(&format!(
+            "DevTools connected; enabling the page domain for {url}"
+        ));
         self.call("Page.enable", &json!({}));
+        breadcrumb("page domain enabled; asking for the navigation");
         let result = self.call("Page.navigate", &json!({ "url": url }));
+        breadcrumb("navigation answered; waiting for the page to finish loading");
         if let Some(error) = result.get("errorText").and_then(Value::as_str) {
             panic!("the browser refused to open {url}: {error}");
         }
@@ -666,7 +671,15 @@ impl Cdp {
     /// after `timeout` instead of letting a hung page hang the suite.
     fn wait_for(&mut self, expression: &str, timeout: Duration, description: &str) -> Duration {
         let started = Instant::now();
+        let mut last_report = Instant::now();
         loop {
+            if last_report.elapsed() >= Duration::from_secs(15) {
+                last_report = Instant::now();
+                breadcrumb(&format!(
+                    "still waiting for {description} after {:?}",
+                    started.elapsed()
+                ));
+            }
             if self.evaluate(&format!("Boolean({expression})")) == Value::Bool(true) {
                 return started.elapsed();
             }
