@@ -102,8 +102,11 @@ jobs:
         run: |
           set -uo pipefail
           log=$(mktemp)
-          timeout --signal=KILL 240 cargo test -p mando-app --test panel_browser -- --nocapture --test-threads=1 >"$log" 2>&1
-          status=$?
+          # `|| status=$?` and not a bare call: the runner runs this script with
+          # `bash -e`, so a failing test aborted the step before the log was printed and
+          # the only thing that reached GitHub was the echo of the script itself.
+          status=0
+          timeout --signal=KILL 240 cargo test -p mando-app --test panel_browser -- --nocapture --test-threads=1 >"$log" 2>&1 || status=$?
           cat "$log"
           rm -f "$log"
           pkill -f 'chrome-linux64/chrome' 2>/dev/null || true
@@ -120,11 +123,11 @@ jobs:
       - name: Test the app, the installer and the release scripts
         run: |
           log=$(mktemp)
+          status=0
           timeout --signal=KILL 600 cargo test -p mando-app \
             --test installer --test uninstall --test second_instance \
             --test update_check --test probe_pad --test appimage --test release \
-            >"$log" 2>&1
-          status=$?
+            >"$log" 2>&1 || status=$?
           cat "$log"
           rm -f "$log"
           pkill -f 'mando serve' 2>/dev/null || true
