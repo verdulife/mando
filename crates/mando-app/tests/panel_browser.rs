@@ -269,6 +269,26 @@ fn complete_body(raw: &[u8]) -> Option<String> {
     String::from_utf8(body.to_vec()).ok()
 }
 
+/// Waits until the server itself reports `count` connected pads.
+///
+/// The DOM test used to connect a pad and dump the page straight away, which is a race
+/// with the snapshot: on a loaded runner the dump could arrive after the page computed
+/// the grid from two pads and before the cards were built, and the test failed on a
+/// page that was working. The server's own answer is the honest precondition.
+fn wait_for_pads(port: u16, count: usize) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        if let Some(body) = http_get(port, "/api/clients")
+            && let Ok(clients) = serde_json::from_str::<Value>(&body)
+            && clients.as_array().is_some_and(|list| list.len() >= count)
+        {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
+}
+
 fn wait_for_health(port: u16) -> bool {
     let deadline = Instant::now() + STARTUP;
     while Instant::now() < deadline {
@@ -1749,6 +1769,10 @@ fn a_connected_pad_reaches_the_dom_as_a_card() {
     let scratch = Scratch::new("dom-card");
     let server = Server::start(&scratch, "dom-card");
     let _phone = Phone::connect(server.port);
+    assert!(
+        wait_for_pads(server.port, 1),
+        "the server must report the pad before the page is asked for it"
+    );
 
     let one = dump_until(
         &chrome,
@@ -1768,6 +1792,10 @@ fn a_connected_pad_reaches_the_dom_as_a_card() {
     );
 
     let _second = Phone::connect(server.port);
+    assert!(
+        wait_for_pads(server.port, 2),
+        "the second pad must reach the server before the page is asked for it"
+    );
     let two = dump_until(
         &chrome,
         &scratch,
