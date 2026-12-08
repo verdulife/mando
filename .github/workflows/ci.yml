@@ -93,10 +93,21 @@ jobs:
       - name: Test the panel in a browser
         env:
           MANDO_RELEASE_URL: http://127.0.0.1:9/mando-ci-closed-port
+        # Output goes to a file and is printed afterwards, on purpose. `timeout` kills
+        # `cargo`, but the test's children — a headless Chrome and a Mando server — are
+        # orphaned by that kill and keep the step's stdout open. The runner then waits
+        # for a stream that never closes, and the job sits for hours after the timeout
+        # already fired. Writing to a file and printing it at the end removes that
+        # dependency on who is still alive.
         run: |
           set -uo pipefail
-          timeout --signal=KILL 240 cargo test -p mando-app --test panel_browser -- --nocapture --test-threads=1
+          log=$(mktemp)
+          timeout --signal=KILL 240 cargo test -p mando-app --test panel_browser -- --nocapture --test-threads=1 >"$log" 2>&1
           status=$?
+          cat "$log"
+          rm -f "$log"
+          pkill -f 'chrome-linux64/chrome' 2>/dev/null || true
+          pkill -f 'mando serve' 2>/dev/null || true
           if [ "$status" -ne 0 ]; then
             echo "::group::diagnostics"
             ps -eo pid,etime,cmd | grep -Ei 'chrom|mando' | grep -v grep | head -20 || true
@@ -108,6 +119,13 @@ jobs:
 
       - name: Test the app, the installer and the release scripts
         run: |
+          log=$(mktemp)
           timeout --signal=KILL 600 cargo test -p mando-app \
             --test installer --test uninstall --test second_instance \
-            --test update_check --test probe_pad --test appimage --test release
+            --test update_check --test probe_pad --test appimage --test release \
+            >"$log" 2>&1
+          status=$?
+          cat "$log"
+          rm -f "$log"
+          pkill -f 'mando serve' 2>/dev/null || true
+          exit "$status"
