@@ -58,6 +58,34 @@ async fn get(path: &str) -> Reply {
     }
 }
 
+/// Red environment: the game exists in the tree but nothing serves it, or the route
+/// answers the panel instead. The demo is what turns "the pads work" into something a
+/// person can see, so an address nobody can type would leave it unreachable.
+#[tokio::test]
+async fn the_demo_game_is_served_at_its_own_address() {
+    for path in ["/demo", "/pixel-brawl.html"] {
+        let reply = get(path).await;
+        assert_eq!(reply.status, StatusCode::OK, "{path}");
+        assert!(
+            reply.content_type_starts_with("text/html"),
+            "{path} must be a page, not an asset of another kind"
+        );
+        assert!(
+            reply.text().contains("PIXEL BRAWL"),
+            "{path} must serve the game itself"
+        );
+    }
+
+    // And the panel points at it, so it is reachable without knowing the file name.
+    let panel = get("/admin").await;
+    assert_eq!(panel.status, StatusCode::OK);
+    let body = panel.text();
+    assert!(
+        body.contains("href=\"/demo\""),
+        "the header must link to the demo"
+    );
+}
+
 #[tokio::test]
 async fn serves_assets_with_no_cache() {
     // Red environment: drop the `Cache-Control` header and a browser that cached

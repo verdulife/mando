@@ -30,6 +30,8 @@ export const LOCALES = ['es-ES', 'en']
 
 const DICTIONARY = {
   'es-ES': {
+    'header.demo': 'Demo',
+    'header.demoTitle': 'Abrir la demo del juego en una pestaña nueva',
     'header.add': 'Añadir',
     'header.addAria': 'Añadir un dispositivo',
     'header.settings': 'Ajustes de Mando',
@@ -151,6 +153,8 @@ const DICTIONARY = {
     'phone.error': 'Error de conexión'
   },
   'en': {
+    'header.demo': 'Demo',
+    'header.demoTitle': 'Open the demo game in a new tab',
     'header.add': 'Add',
     'header.addAria': 'Add a device',
     'header.settings': 'Mando settings',

@@ -474,6 +474,9 @@ fn build_router(shared: &Shared) -> Router {
             get(get_layout).put(update_layout).delete(delete_layout),
         )
         .route("/api/qr", get(qr_code))
+        // The demo game is an ordinary embedded page; `/demo` is the address a person
+        // types and the one the panel links to, so it does not have to know the file.
+        .route("/demo", get(demo))
         .route("/ws", get(websocket_upgrade))
         .route("/ws/admin", get(admin_websocket_upgrade))
         .route("/", get(index))
@@ -961,6 +964,12 @@ async fn index() -> Response {
 /// Administration panel, served at `/admin`.
 async fn admin() -> Response {
     asset_response("admin.html")
+}
+
+/// The demo game: an embedded page that reads the virtual pads through the browser's
+/// own Gamepad API, so nothing about the protocol is involved.
+async fn demo() -> Response {
+    asset_response("pixel-brawl.html")
 }
 
 /// Any other path is an embedded asset, or a `404`.

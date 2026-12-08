@@ -1,0 +1,485 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PIXEL BRAWL</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden}
+  body{display:flex;align-items:center;justify-content:center}
+  canvas{display:block;image-rendering:pixelated;image-rendering:crisp-edges}
+</style>
+</head>
+<body>
+<canvas id="c" width="320" height="180"></canvas>
+<script type="module">
+/* ============ CONFIGURACION (edita aqui) ============ */
+// Escenario: negro + blanco + 2 grises
+const PALETTE = { bg:'#0b0b0d', fg:'#ececec', g1:'#7a7a80', g2:'#33333a' };
+// Colores suaves de jugador. Se asignan en orden; si hay mas jugadores que colores, se repiten.
+const PLAYER_COLORS = [
+  '#ff9aa2', '#9be3b0', '#8fd8e8', '#f2e394',
+  '#c9a7f5', '#ffb97a', '#9db4ff', '#f5a3d9'
+];
+// Audio (0 a 1). Tecla M: silenciar. Todo el sonido se sintetiza, no hay ficheros.
+// sync: true alinea disparos e impactos al ritmo de la musica (anade hasta ~60 ms); false = al instante
+// musicOn: false = sin musica (la tecla N la activa o desactiva en directo)
+const AUDIO = { master:.5, music:.45, sfx:.8, sync:false, musicOn:false, keepAlive:true };
+/* ==================================================== */
+
+let W = 320, H = 180;
+const P = PALETTE;
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+document.body.style.background = P.bg;
+// El area de juego ocupa TODO el viewport (cualquier proporcion). El tamano del pixel
+// se elige para que el lado corto tenga ~180 pixeles logicos, siempre en pixeles de pantalla enteros.
+function fit(){
+  const d = window.devicePixelRatio || 1, m = Math.min(innerWidth, innerHeight);
+  const k = Math.max(1, Math.round(m * d / 180)) / d;
+  W = Math.max(60, Math.floor(innerWidth / k)); H = Math.max(60, Math.floor(innerHeight / k));
+  cv.width = W; cv.height = H; cv.style.width = W * k + 'px'; cv.style.height = H * k + 'px';
+}
+addEventListener('resize', () => { fit(); clampAll(); }); fit();
+
+/* ---------- fuente 3x5 ---------- */
+const FONT = {};
+("A010101111101101 B110101110101110 C011100100100011 D110101101101110 E111100110100111 F111100110100100 G011100101101011 H101101111101101 I111010010010111 J001001001101010 K101101110101101 L100100100100111 M101111111101101 N110101101101101 O010101101101010 P110101110100100 Q010101101111011 R110101110101101 S011100010001110 T111010010010010 U101101101101111 V101101101101010 W101101111111101 X101101010101101 Y101101010010010 Z111001010100111 " +
+ "0111101101101111 1010110010010111 2110001010100111 3110001010001110 4101101111001001 5111100110001110 6011100111101111 7111001010010010 8111101111101111 9111101111001110 " +
+ ":000010000010000 -000000111000000 !010010010000010 .000000000000010 <001010100010001 >100010001010100 /001001010100100")
+  .split(' ').forEach(t => FONT[t[0]] = t.slice(1));
+function text(s, x, y, col = P.fg, sc = 1, al = 'l'){
+  s = String(s).toUpperCase();
+  const w = s.length * 4 * sc - sc;
+  if (al === 'c') x = Math.round(x - w / 2); else if (al === 'r') x -= w;
+  ctx.fillStyle = col;
+  for (const ch of s){
+    const g = FONT[ch];
+    if (g) for (let i = 0; i < 15; i++) if (g[i] === '1') ctx.fillRect(x + (i % 3) * sc, y + ((i / 3) | 0) * sc, sc, sc);
+    x += 4 * sc;
+  }
+}
+
+/* ---------- sprites ---------- */
+const SPR_P = [".ppppp.","ppppppp","pwpppwp","ppppppp","ppppppp","pp.p.pp"];
+const SPR_E = ["f.fff.f",".fffff.","ffbfbff",".fffff.","f.f.f.f"];
+function spr(rows, cx, cy, map, sc = 1){
+  const ox = Math.round(cx - rows[0].length * sc / 2), oy = Math.round(cy - rows.length * sc / 2);
+  rows.forEach((r, j) => { for (let i = 0; i < r.length; i++){
+    const c = map[r[i]]; if (r[i] !== '.' && c){ ctx.fillStyle = c; ctx.fillRect(ox + i * sc, oy + j * sc, sc, sc); }
+  }});
+}
+const pmap = c => ({ p:c, w:P.fg });
+
+/* ---------- estado ---------- */
+const players = new Map();
+let enemies = [], bullets = [], fx = [];
+let zone = { l:4, t:14, r:W-4, b:H-4 };
+const G = { state:'menu', paused:null, mode:0, lock:0, t:0, round:0, rp:0, endT:0, winner:null, wave:0, queue:0, spawnT:0, inter:0, banner:0 };
+const keys = {};
+let pads = [];
+addEventListener('keydown', e => { keys[e.code] = true; if (e.code.startsWith('Arrow') || e.code === 'Space') e.preventDefault(); });
+addEventListener('keyup', e => keys[e.code] = false);
+
+function addPlayer(id, pad){
+  const used = new Set([...players.values()].map(p => p.color));
+  const color = PLAYER_COLORS.find(c => !used.has(c)) || PLAYER_COLORS[players.size % PLAYER_COLORS.length];
+  players.set(id, { id, pad, color, score:0, x:W/2, y:H/2, vx:0, vy:0, fx:1, fy:0, alive:false, hp:3, dashCd:0, dashT:0, stun:0, inv:0, fireT:0, prev:{}, fresh:true }); sfx('join');
+}
+function sync(){
+  const gs = navigator.getGamepads ? [...navigator.getGamepads()] : []; pads = gs;
+  gs.forEach(g => { if (g && g.connected && !players.has('g' + g.index)) addPlayer('g' + g.index, g.index); });
+  for (const p of players.values()) if (p.pad != null && !(gs[p.pad] && gs[p.pad].connected)) { players.delete(p.id); sfx('leave'); }
+  if (!players.has('kb') && keys.Space) addPlayer('kb', null);
+  if (keys.Backspace) players.delete('kb');
+}
+function readInput(p){
+  const o = { mx:0, my:0, ax:0, ay:0, hold:false, start:false, back:false };
+  if (p.id === 'kb'){
+    const k = keys;
+    o.mx = (k.ArrowRight || k.KeyD ? 1 : 0) - (k.ArrowLeft || k.KeyA ? 1 : 0);
+    o.my = (k.ArrowDown || k.KeyS ? 1 : 0) - (k.ArrowUp || k.KeyW ? 1 : 0);
+    o.hold = !!(k.Space || k.KeyJ); o.start = !!(k.Enter || k.KeyP); o.back = !!k.Escape;
+  } else {
+    const g = pads[p.pad]; if (!g) return o;
+    const dz = v => Math.abs(v) < .2 ? 0 : v, b = n => !!(g.buttons[n] && g.buttons[n].pressed);
+    o.mx = dz(g.axes[0] || 0); o.my = dz(g.axes[1] || 0);
+    if (b(14)) o.mx = -1; if (b(15)) o.mx = 1; if (b(12)) o.my = -1; if (b(13)) o.my = 1;
+    o.ax = dz(g.axes[2] || 0); o.ay = dz(g.axes[3] || 0);
+    o.hold = [0,1,2,3,5,7].some(b); o.start = b(9); o.back = b(8);
+  }
+  const m = Math.hypot(o.mx, o.my); if (m > 1){ o.mx /= m; o.my /= m; }
+  o.aimOn = Math.hypot(o.ax, o.ay) > .5;
+  const v = p.fresh ? { hold:o.hold, start:o.start, back:o.back, mx:o.mx } : p.prev; p.fresh = false;
+  o.act = o.hold && !v.hold; o.startE = o.start && !v.start; o.backE = o.back && !v.back;
+  o.lE = o.mx < -.5 && !(v.mx < -.5); o.rE = o.mx > .5 && !(v.mx > .5);
+  p.prev = { hold:o.hold, start:o.start, back:o.back, mx:o.mx };
+  return o;
+}
+
+function burst(x, y, c, n = 10){
+  for (let i = 0; i < n; i++){ const a = Math.random() * 6.28, s = 20 + Math.random() * 60;
+    fx.push({ x, y, vx:Math.cos(a) * s, vy:Math.sin(a) * s, l:.4 + Math.random() * .4, c }); }
+}
+const alivePs = () => [...players.values()].filter(p => p.alive);
+
+/* ---------- audio (todo sintetizado con WebAudio, sin ficheros) ---------- */
+let ac = null, mg, mus, sf, noiseBuf, muted = false, musicOn = AUDIO.musicOn, testT = -1e9, voices = 0, shootT = 0;
+const audioOn = () => !!ac && ac.state === 'running';
+function vol(){ if (ac) mg.gain.setTargetAtTime(muted ? 0 : AUDIO.master, ac.currentTime, .02); }
+function unlock(){
+  const AC = window.AudioContext || window.webkitAudioContext; if (!AC) return;
+  if (!ac){
+    ac = new AC({ latencyHint:'interactive' }); mg = ac.createGain(); mus = ac.createGain(); sf = ac.createGain();
+    mus.connect(mg); sf.connect(mg); mg.connect(ac.destination);
+    mus.gain.value = AUDIO.music; sf.gain.value = AUDIO.sfx;
+    noiseBuf = ac.createBuffer(1, ac.sampleRate * .5, ac.sampleRate);
+    const d = noiseBuf.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+    vol();
+    // ruido casi inaudible para que el dispositivo de salida no se "duerma" entre sonidos
+    if (AUDIO.keepAlive){ const s = ac.createBufferSource(), g = ac.createGain(); s.buffer = noiseBuf; s.loop = true; g.gain.value = .00015; s.connect(g); g.connect(mg); s.start(); }
+  }
+  if (ac.state !== 'running') ac.resume();
+}
+['keydown', 'pointerdown', 'touchstart'].forEach(e => addEventListener(e, unlock, { passive:true }));
+addEventListener('keydown', e => { if (e.code === 'KeyM'){ muted = !muted; vol(); } if (e.code === 'KeyN') musicOn = !musicOn; if (e.code === 'KeyT'){ testT = performance.now(); sfx('shoot'); } });
+
+const mtof = m => 440 * 2 ** ((m - 69) / 12);
+function tone(f, t, d, type, v, dest, f2){
+  if (!ac || voices > 32) return; voices++;
+  const o = ac.createOscillator(), g = ac.createGain();
+  o.type = type; o.frequency.setValueAtTime(f, t); if (f2) o.frequency.exponentialRampToValueAtTime(f2, t + d);
+  g.gain.setValueAtTime(v, t); g.gain.exponentialRampToValueAtTime(.001, t + d);
+  o.connect(g); g.connect(dest); o.start(t); o.stop(t + d + .02); o.onended = () => voices--;
+}
+function noise(t, d, v, dest, hp, lp){
+  if (!ac || voices > 32) return; voices++;
+  const s = ac.createBufferSource(), g = ac.createGain(), fl = ac.createBiquadFilter();
+  s.buffer = noiseBuf; fl.type = hp ? 'highpass' : 'lowpass'; fl.frequency.value = hp || lp || 1000;
+  g.gain.setValueAtTime(v, t); g.gain.exponentialRampToValueAtTime(.001, t + d);
+  s.connect(fl); fl.connect(g); g.connect(dest); s.start(t); s.stop(t + d + .02); s.onended = () => voices--;
+}
+function arp(notes, base, t, gap, d, type, v, o){ notes.forEach((s, i) => tone(mtof(base + s), t + i * gap, d, type, v, o)); }
+function sfx(n, a){
+  if (!audioOn()) return;
+  const t = ['shoot', 'kill', 'tick'].includes(n) ? qt(ac.currentTime) : ac.currentTime, o = sf;
+  switch (n){
+    case 'join': arp([0, 4, 7, 12], 72, t, .05, .1, 'square', .22, o); break;
+    case 'leave': arp([12, 7, 0], 60, t, .06, .1, 'square', .22, o); break;
+    case 'move': tone(880, t, .05, 'square', .18, o); break;
+    case 'start': arp([0, 7, 12, 19], 57, t, .06, .12, 'square', .22, o); tone(mtof(45), t, .35, 'triangle', .3, o); break;
+    case 'wave': arp([0, 0, 7], 57, t, .1, .12, 'square', .22, o); tone(mtof(45), t, .4, 'triangle', .3, o); break;
+    case 'dash': noise(t, .12, .3, o, 1500); tone(320, t, .12, 'square', .14, o, 120); break;
+    case 'hit': noise(t, .1, .5, o, 0, 900); tone(150, t, .12, 'square', .4, o, 50); break;
+    case 'die': tone(420, t, .35, 'sawtooth', .28, o, 50); noise(t, .25, .3, o, 0, 1200); break;
+    case 'shoot': if (t - shootT < .015) return; shootT = t; noise(t, .02, .1, o, 3000); { const f = pitch(12 + [0, 3, 7, 10][Math.random() * 4 | 0]); tone(f, t, .07, 'square', .1, o, f / 2); } break;
+    case 'tick': tone(pitch(-12), t, .04, 'square', .14, o); break;
+    case 'tick2': tone(1200, t, .03, 'square', .08, o); break;
+    case 'kill': noise(t, a ? .2 : .1, .3, o, 0, a ? 600 : 2500); { const f = pitch(a ? -24 : -12); tone(f, t, .12, 'triangle', .3, o, f / 2); } break;
+    case 'hurt': tone(200, t, .2, 'sawtooth', .32, o, 70); noise(t, .12, .3, o, 0, 900); break;
+    case 'clear': arp([0, 4, 7, 12, 16], 69, t, .08, .14, 'square', .2, o); break;
+    case 'win': arp([0, 4, 7, 12, 7, 12, 16], 65, t, .09, .14, 'square', .22, o); break;
+    case 'lose': arp([7, 4, 0], 60, t, .12, .2, 'triangle', .35, o); break;
+    case 'over': arp([0, -3, -5, -9, -12], 64, t, .22, .3, 'sawtooth', .22, o); break;
+    case 'pause': tone(660, t, .07, 'square', .2, o); tone(440, t + .07, .1, 'square', .2, o); break;
+    case 'resume': tone(440, t, .07, 'square', .2, o); tone(660, t + .07, .1, 'square', .2, o); break;
+  }
+}
+
+// Musica: secuenciador de 16 pasos, progresion de 4 compases (Am - Am - G - F)
+const TRK = {
+  menu:  { root:69, bpm:92,  bass:[45,0,0,0,0,0,0,0,43,0,0,0,0,0,0,0],   lead:[69,0,72,0,76,0,72,0,67,0,71,0,74,0,71,0], k:[],        s:[],     h:[2,6,10,14] },
+  arena: { root:81, bpm:138, bass:[45,0,45,0,45,0,48,0,43,0,43,0,43,0,46,0], lead:[0,0,81,0,0,0,76,0,0,0,79,0,0,76,74,0], k:[0,4,8,12], s:[4,12], h:[2,6,10,14] },
+  waves: { root:76, bpm:112, bass:[40,0,0,40,0,0,40,0,38,0,0,38,0,0,41,0],   lead:[0,0,0,0,64,0,0,67,0,0,0,0,71,0,69,0],  k:[0,6,10],   s:[12],   h:[0,2,4,6,8,10,12,14] }
+};
+let trk = null, step = 0, nextT = 0, curTr = 0, gridD = .1, musG = -1;
+function musicTick(){
+  if (!audioOn()) return;
+  const want = !musicOn ? null : G.state === 'menu' ? 'menu' : G.mode === 0 ? (G.state === 'play' ? 'arena' : null) : (G.state === 'play' || G.state === 'clear' ? 'waves' : null);
+  if (want !== trk){ trk = want; step = 0; nextT = ac.currentTime + .05; }
+  const mgT = AUDIO.music * (G.paused ? .25 : 1);
+  if (mgT !== musG){ musG = mgT; mus.gain.setTargetAtTime(mgT, ac.currentTime, .05); }
+  if (!trk) return;
+  const T = TRK[trk];
+  let bpm = T.bpm;
+  if (trk === 'arena') bpm += 30 * Math.min(1, Math.max(0, (G.t - 8) / 20)); else if (trk === 'waves') bpm += Math.min(30, G.wave * 3);
+  const d = 60 / bpm / 4; gridD = d;
+  while (nextT < ac.currentTime + .25){
+    const i = step % 16, tr = [0, 0, -2, -4][(step >> 4) & 3], t = nextT, o = mus; curTr = tr;
+    if (T.bass[i]) tone(mtof(T.bass[i] + tr), t, d * 1.8, trk === 'menu' ? 'triangle' : 'sawtooth', trk === 'menu' ? .35 : .16, o);
+    if (T.lead[i]) tone(mtof(T.lead[i] + tr), t, d * 1.5, 'square', .08, o);
+    if (T.k.includes(i)) tone(150, t, .12, 'sine', .5, o, 40);
+    if (T.s.includes(i)){ noise(t, .1, .22, o, 1500); tone(190, t, .06, 'triangle', .15, o, 100); }
+    if (T.h.includes(i)) noise(t, .03, .1, o, 6000);
+    nextT += d; step++;
+  }
+}
+// Disparos e impactos (muy frecuentes) se alinean a la rejilla de la musica (1/32) y usan la escala del tema
+function qt(t){ if (!AUDIO.sync || !trk) return t; const q = gridD / 2; return nextT + Math.ceil((t - nextT) / q - 1e-6) * q; }
+function pitch(off){ const T = TRK[trk]; return mtof((T ? T.root : 76) + off + (T ? curTr : 0)); }
+setInterval(musicTick, 40);
+
+/* ---------- flujo ---------- */
+function toMenu(){ G.paused = null; G.state = 'menu'; G.lock = .6; enemies = []; bullets = []; }
+function start(mode){
+  G.mode = mode; G.paused = null; players.forEach(p => { p.score = 0; p.alive = false; });
+  if (mode === 0){ G.round = 0; startRound(); } else { G.wave = 0; startWave(); }
+}
+
+/* ---------- ARENA ---------- */
+function startRound(){
+  G.state = 'play'; G.t = 0; G.round++; G.winner = null; sfx('start');
+  const B = bounds(), cx = (B.l + B.r) / 2, cy = (B.t + B.b) / 2, rx = (B.r - B.l) * .3, ry = (B.b - B.t) * .3;
+  const ps = [...players.values()]; G.rp = ps.length;
+  ps.forEach((p, i) => { const a = i / ps.length * 6.283;
+    Object.assign(p, { x:cx + Math.cos(a) * rx, y:cy + Math.sin(a) * ry, vx:0, vy:0, alive:true, dashCd:0, dashT:0, stun:0 }); });
+}
+function hit(a, b, nx, ny){
+  if (a.dashT > 0 && b.dashT <= 0){ b.vx = nx * 210; b.vy = ny * 210; b.stun = .3; a.vx *= .2; a.vy *= .2; a.dashT = 0; burst(b.x, b.y, P.fg, 4); sfx('hit'); }
+}
+function arena(dt, inp){
+  if (G.state === 'play') G.t += dt;
+  if (G.state === 'play' && G.t > 6 && G.t < 28){ const k = Math.floor(G.t * 3); if (k !== G.tk){ G.tk = k; sfx('tick2'); } }
+  const B = bounds(), f = Math.min(1, Math.max(0, (G.t - 8) / 20)), cx = (B.l + B.r) / 2, cy = (B.t + B.b) / 2;
+  const hx = Math.min(28, (B.r - B.l) / 2), hy = Math.min(16, (B.b - B.t) / 2);
+  zone = { l:B.l + f * (cx - hx - B.l), r:B.r - f * (B.r - cx - hx), t:B.t + f * (cy - hy - B.t), b:B.b - f * (B.b - cy - hy) };
+  const live = alivePs();
+  for (const p of live){
+    const i = inp.get(p);
+    if (p.stun <= 0){ p.vx += i.mx * 420 * dt; p.vy += i.my * 420 * dt; }
+    if (i.mx || i.my){ p.fx = i.mx; p.fy = i.my; }
+    p.dashCd -= dt; p.dashT -= dt; p.stun -= dt;
+    if (i.act && p.dashCd <= 0 && p.stun <= 0){
+      const m = Math.hypot(p.fx, p.fy) || 1; p.vx = p.fx / m * 230; p.vy = p.fy / m * 230; p.dashT = .18; p.dashCd = .8; sfx('dash');
+    }
+    const d = Math.exp(-6 * dt); p.vx *= d; p.vy *= d; p.x += p.vx * dt; p.y += p.vy * dt;
+  }
+  for (let a = 0; a < live.length; a++) for (let b = a + 1; b < live.length; b++){
+    const A = live[a], B = live[b], dx = B.x - A.x, dy = B.y - A.y, d = Math.hypot(dx, dy) || .01;
+    if (d < 7){
+      const nx = dx / d, ny = dy / d, o = (7 - d) / 2;
+      A.x -= nx * o; A.y -= ny * o; B.x += nx * o; B.y += ny * o;
+      A.vx -= nx * 15; A.vy -= ny * 15; B.vx += nx * 15; B.vy += ny * 15;
+      hit(A, B, nx, ny); hit(B, A, -nx, -ny);
+    }
+  }
+  if (G.state === 'play'){
+    for (const p of live) if (p.x < zone.l || p.x > zone.r || p.y < zone.t || p.y > zone.b){
+      p.alive = false; sfx('die'); burst(Math.min(Math.max(p.x, zone.l), zone.r), Math.min(Math.max(p.y, zone.t), zone.b), p.color, 14);
+    }
+    const al = alivePs();
+    if (al.length <= (G.rp > 1 ? 1 : 0)){
+      G.state = 'roundEnd'; G.endT = 2.5; G.winner = al[0] || null; sfx(al[0] && G.rp > 1 ? 'win' : 'lose');
+      if (G.winner && G.rp > 1) G.winner.score++;
+    }
+  } else { G.endT -= dt; if (G.endT <= 0) startRound(); }
+}
+
+/* ---------- OLEADAS ---------- */
+function startWave(){
+  G.wave++; G.state = 'play'; G.banner = 1.6; G.inter = 0; zone = bounds(); sfx('wave');
+  const ps = [...players.values()], n = ps.length;
+  ps.forEach((p, i) => {
+    if (!p.alive){ const a = i / n * 6.283; p.x = (zone.l + zone.r) / 2 + Math.cos(a) * 14; p.y = (zone.t + zone.b) / 2 + Math.sin(a) * 10; p.vx = p.vy = 0; p.hp = 2; p.alive = true; }
+    else p.hp = Math.min(3, p.hp + 1);
+    p.inv = 1; p.fireT = 0;
+  });
+  G.queue = Math.ceil((4 + G.wave * 2.5) * (.6 + .4 * n)); G.spawnT = 1; enemies = []; bullets = [];
+}
+function waves(dt, inp){
+  zone = bounds(); G.banner -= dt;
+  const al = alivePs();
+  for (const p of al){
+    const i = inp.get(p);
+    p.vx += i.mx * 380 * dt; p.vy += i.my * 380 * dt;
+    const d = Math.exp(-8 * dt); p.vx *= d; p.vy *= d;
+    p.x = Math.min(zone.r - 3, Math.max(zone.l + 3, p.x + p.vx * dt)); p.y = Math.min(zone.b - 3, Math.max(zone.t + 3, p.y + p.vy * dt));
+    if (i.aimOn){ const m = Math.hypot(i.ax, i.ay); p.fx = i.ax / m; p.fy = i.ay / m; }
+    else if (i.mx || i.my){ const m = Math.hypot(i.mx, i.my); p.fx = i.mx / m; p.fy = i.my / m; }
+    p.fireT -= dt; p.inv -= dt;
+    if ((i.hold || i.aimOn) && p.fireT <= 0){
+      const m = Math.hypot(p.fx, p.fy) || 1;
+      bullets.push({ x:p.x + p.fx / m * 5, y:p.y + p.fy / m * 5, vx:p.fx / m * 150, vy:p.fy / m * 150, l:1, c:p.color, o:p }); p.fireT = .2; sfx('shoot');
+    }
+  }
+  if (G.queue > 0 && G.state === 'play'){
+    G.spawnT -= dt;
+    if (G.spawnT <= 0){
+      G.spawnT = Math.max(.2, .9 - G.wave * .05) / (1 + (players.size - 1) * .3); G.queue--;
+      const s = Math.random() * 4 | 0, rx = zone.l + Math.random() * (zone.r - zone.l), ry = zone.t + Math.random() * (zone.b - zone.t);
+      const tank = G.wave >= 3 && Math.random() < .15 + G.wave * .02, sp = Math.min(45, 16 + G.wave * 1.5 + Math.random() * 8);
+      enemies.push({ x:s === 0 ? zone.l : s === 1 ? zone.r : rx, y:s === 2 ? zone.t : s === 3 ? zone.b : ry,
+        hp:tank ? 4 : 1, r:tank ? 6 : 3, s:tank ? sp * .6 : sp, fl:0, tank });
+    }
+  }
+  for (const e of enemies){
+    let t = null, bd = 1e9; e.fl -= dt;
+    for (const p of al){ const d = (p.x - e.x) ** 2 + (p.y - e.y) ** 2; if (d < bd){ bd = d; t = p; } }
+    if (!t) continue;
+    const d = Math.sqrt(bd) || 1;
+    e.x += (t.x - e.x) / d * e.s * dt; e.y += (t.y - e.y) / d * e.s * dt;
+    if (d < e.r + 3 && t.inv <= 0){
+      t.hp--; t.inv = 1.2; sfx('hurt'); t.vx = (t.x - e.x) / d * 140; t.vy = (t.y - e.y) / d * 140; burst(t.x, t.y, t.color, 5);
+      if (t.hp <= 0){ t.alive = false; sfx('die'); burst(t.x, t.y, t.color, 16); }
+    }
+  }
+  for (let a = 0; a < enemies.length; a++) for (let b = a + 1; b < enemies.length; b++){
+    const A = enemies[a], B = enemies[b], dx = B.x - A.x, dy = B.y - A.y, d = Math.hypot(dx, dy) || .01, m = (A.r + B.r) * .9;
+    if (d < m){ const o = (m - d) / 2 / d; A.x -= dx * o; A.y -= dy * o; B.x += dx * o; B.y += dy * o; }
+  }
+  bullets = bullets.filter(b => {
+    b.x += b.vx * dt; b.y += b.vy * dt; b.l -= dt;
+    if (b.l <= 0 || b.x < zone.l || b.x > zone.r || b.y < zone.t || b.y > zone.b) return false;
+    for (const e of enemies) if (e.hp > 0 && Math.hypot(e.x - b.x, e.y - b.y) < e.r + 1.5){
+      e.hp--; e.fl = .08; e.x += b.vx * .02; e.y += b.vy * .02;
+      if (e.hp <= 0){ burst(e.x, e.y, P.fg, e.tank ? 14 : 6); b.o.score++; sfx('kill', e.tank); } else sfx('tick');
+      return false;
+    }
+    return true;
+  });
+  enemies = enemies.filter(e => e.hp > 0);
+  if (G.state === 'play'){
+    if (!players.size) return toMenu();
+    if (!al.length){ G.state = 'over'; G.endT = 4; sfx('over'); }
+    else if (!G.queue && !enemies.length){ G.state = 'clear'; G.inter = 2.5; sfx('clear'); }
+  } else if (G.state === 'clear'){ G.inter -= dt; if (G.inter <= 0) startWave(); }
+  else if (G.state === 'over'){ G.endT -= dt; if (G.endT <= 0) toMenu(); }
+}
+
+/* ---------- update ---------- */
+function update(dt, inp){
+  if (G.state !== 'menu'){
+    // Pausa global: solo quien la activo con START puede quitarla
+    const pp = G.paused && players.get(G.paused);
+    if (pp){ const i = inp.get(pp); if (i.startE){ G.paused = null; sfx('resume'); } else if (i.backE){ G.paused = null; toMenu(); } return; }
+    G.paused = null;
+    for (const [p, i] of inp) if (i.startE){ G.paused = p.id; sfx('pause'); return; }
+  }
+  for (const f of fx){ f.x += f.vx * dt; f.y += f.vy * dt; f.l -= dt; }
+  fx = fx.filter(f => f.l > 0);
+  const any = f => [...inp.values()].some(f);
+  if (G.state === 'menu'){
+    G.lock -= dt;
+    if (any(i => i.lE || i.rE)){ G.mode = 1 - G.mode; sfx('move'); }
+    if (G.lock <= 0 && players.size && any(i => i.act || i.startE)) start(G.mode);
+    return;
+  }
+  if (any(i => i.backE)) return toMenu();
+  G.mode === 0 ? arena(dt, inp) : waves(dt, inp);
+}
+
+/* ---------- dibujo ---------- */
+function lines(s, sc, mw){
+  const out = []; let cur = '';
+  for (const w of String(s).split(' ')){
+    const t = cur ? cur + ' ' + w : w;
+    if (cur && t.length * 4 * sc - sc > mw){ out.push(cur); cur = w; } else cur = t;
+  }
+  out.push(cur); return out;
+}
+function ctext(s, y, col = P.fg, sc = 1){
+  const L = lines(s, sc, W - 8);
+  L.forEach((l, i) => text(l, W / 2, y + i * (5 * sc + 2), col, sc, 'c'));
+  return L.length * (5 * sc + 2);
+}
+function hudLayout(){
+  const narrow = W < 200, cols = Math.max(1, Math.floor((W - 8 - (narrow ? 0 : 64)) / 22));
+  const rows = Math.max(1, Math.ceil(players.size / cols)), top = narrow ? 8 : 0;
+  return { cols, top, h:top + rows * 13 + 1, narrow };
+}
+function bounds(){ return { l:4, t:hudLayout().h + 1, r:W - 4, b:H - 4 }; }
+function clampAll(){
+  const B = bounds();
+  for (const p of players.values()){ p.x = Math.min(B.r - 3, Math.max(B.l + 3, p.x)); p.y = Math.min(B.b - 3, Math.max(B.t + 3, p.y)); }
+  for (const e of enemies){ e.x = Math.min(B.r, Math.max(B.l, e.x)); e.y = Math.min(B.b, Math.max(B.t, e.y)); }
+}
+function box(w, h){
+  w = Math.min(w, W - 6); const x = Math.round(W / 2 - w / 2), y = Math.round(H / 2 - h / 2);
+  ctx.fillStyle = P.bg; ctx.fillRect(x, y, w, h);
+  ctx.fillStyle = P.g1; ctx.fillRect(x, y, w, 1); ctx.fillRect(x, y + h - 1, w, 1); ctx.fillRect(x, y, 1, h); ctx.fillRect(x + w - 1, y, 1, h);
+}
+function drawMenu(){
+  if (performance.now() - testT < 150){ ctx.fillStyle = P.fg; ctx.fillRect(4, 4, 12, 12); }
+  let y = Math.max(4, Math.floor((H - 150) / 2));
+  let ts = 4; while (ts > 1 && 44 * ts - ts > W - 8) ts--;
+  text('PIXEL BRAWL', W / 2, y, P.fg, ts, 'c'); y += 5 * ts + 16;
+  const sel = G.mode, ms = W >= 160 ? 2 : 1;
+  [['ARENA', .27], ['OLEADAS', .73]].forEach(([n, px], i) => {
+    const w = n.length * 4 * ms - ms, x = Math.round(W * px);
+    text(n, x, y, sel === i ? P.fg : P.g2, ms, 'c');
+    if (sel === i){ ctx.fillStyle = P.fg; ctx.fillRect(Math.round(x - w / 2), y + 5 * ms + 3, w, 1); }
+  });
+  y += 5 * ms + 12;
+  y += ctext(sel === 0 ? 'EMPUJA A LOS DEMAS FUERA. A: DASH' : 'SOBREVIVE EN EQUIPO. STICK DER O A: DISPARAR', y, P.g1) + 10;
+  const ps = [...players.values()], ps2 = ps.length * 16 <= W - 8 ? 2 : 1, sp = ps2 === 2 ? 16 : 10, cols = Math.max(1, Math.floor((W - 8) / sp));
+  if (!ps.length) y += ctext('PULSA UN BOTON DEL MANDO', y + 6, P.fg) + 12;
+  else {
+    for (let r = 0; r * cols < ps.length; r++){
+      const row = ps.slice(r * cols, (r + 1) * cols);
+      row.forEach((p, i) => spr(SPR_P, W / 2 + (i - (row.length - 1) / 2) * sp, y + 6 * ps2, pmap(p.color), ps2));
+      y += 8 * ps2 + 4;
+    }
+    y += 4; y += ctext(ps.length + (ps.length === 1 ? ' JUGADOR' : ' JUGADORES'), y, P.g1) + 8;
+    if (Math.floor(performance.now() / 500) % 2) ctext('PULSA A PARA EMPEZAR', y, P.fg);
+    y += 12;
+  }
+  const hh = ctext('< > MODO. START: PAUSA. SELECT: MENU. TECLADO: ESPACIO', y + 4, P.g2);
+  const lat = audioOn() ? Math.round(((ac.baseLatency || 0) + (ac.outputLatency || 0)) * 1000) : 0;
+  ctext(!audioOn() ? 'CLIC O TECLA PARA ACTIVAR EL SONIDO' : muted ? 'SONIDO: OFF. M: ACTIVAR' : 'M: SILENCIAR. T: TEST. N: MUSICA ' + (musicOn ? 'ON' : 'OFF') + '. LATENCIA AUDIO: ' + lat + ' MS', y + 8 + hh, P.g1);
+}
+function draw(){
+  ctx.fillStyle = P.bg; ctx.fillRect(0, 0, W, H);
+  if (G.state === 'menu') return drawMenu();
+  const z = zone, B = bounds(), cy = Math.round(H / 2);
+  ctx.fillStyle = P.g2;
+  for (let x = B.l; x < B.r; x += 16) for (let y = B.t; y < B.b; y += 16){
+    const dx = x + 8, dy = y + 8;
+    if (dx >= z.l && dx <= z.r && dy >= z.t && dy <= z.b) ctx.fillRect(dx, dy, 1, 1);
+  }
+  ctx.fillStyle = G.mode === 0 && G.t > 6 && Math.floor(G.t * 6) % 2 ? P.fg : P.g1;
+  const l = Math.round(z.l), t = Math.round(z.t), r = Math.round(z.r), b = Math.round(z.b);
+  ctx.fillRect(l, t, r - l, 1); ctx.fillRect(l, b, r - l + 1, 1); ctx.fillRect(l, t, 1, b - t); ctx.fillRect(r, t, 1, b - t + 1);
+  for (const e of enemies) spr(SPR_E, e.x, e.y, { f:e.fl > 0 ? P.bg : e.tank ? P.g1 : P.fg, b:P.bg }, e.tank ? 2 : 1);
+  for (const p of players.values()){
+    if (!p.alive) continue;
+    if (p.inv > 0 && Math.floor(p.inv * 15) % 2) continue;
+    ctx.fillStyle = P.g2; ctx.fillRect(Math.round(p.x) - 3, Math.round(p.y) + 4, 7, 1);
+    spr(SPR_P, p.x, p.y, p.dashT > 0 ? { p:P.fg, w:P.bg } : pmap(p.color));
+  }
+  for (const k of bullets){ ctx.fillStyle = k.c; ctx.fillRect(Math.round(k.x) - 1, Math.round(k.y) - 1, 2, 2); }
+  for (const f of fx){ ctx.fillStyle = f.c; ctx.fillRect(Math.round(f.x), Math.round(f.y), 1, 1); }
+  // HUD (se reparte en filas si hay muchos jugadores o poco ancho)
+  const L = hudLayout(), label = G.mode === 0 ? 'RONDA ' + G.round : 'OLEADA ' + G.wave;
+  [...players.values()].forEach((p, i) => {
+    const x = 4 + (i % L.cols) * 22, y = L.top + ((i / L.cols) | 0) * 13;
+    spr(SPR_P, x + 4, y + 5, { p:p.alive ? p.color : P.g2, w:P.fg }); text(p.score, x + 9, y + 2, p.alive ? P.fg : P.g1);
+    if (G.mode === 1) for (let h = 0; h < 3; h++){ ctx.fillStyle = h < p.hp && p.alive ? p.color : P.g2; ctx.fillRect(x + 1 + h * 3, y + 10, 2, 1); }
+  });
+  if (L.narrow) text(label, W / 2, 2, P.g1, 1, 'c'); else text(label, W - 4, 3, P.g1, 1, 'r');
+  // mensajes
+  if (G.mode === 0 && G.state === 'roundEnd'){
+    box(100, 50);
+    if (G.winner && G.rp > 1){ spr(SPR_P, W / 2, cy - 10, pmap(G.winner.color), 3); text('GANA!', W / 2, cy + 8, P.fg, 2, 'c'); }
+    else text(G.rp > 1 ? 'EMPATE' : 'CAISTE', W / 2, cy - 5, P.fg, 2, 'c');
+  }
+  if (G.mode === 1){
+    if (G.state === 'play' && G.banner > 0){ box(100, 24); text('OLEADA ' + G.wave, W / 2, cy - 5, P.fg, 2, 'c'); }
+    if (G.state === 'clear'){ box(120, 24); text('OLEADA SUPERADA', W / 2, cy - 2, P.fg, 1, 'c'); }
+    if (G.state === 'over'){ box(110, 36); text('GAME OVER', W / 2, cy - 12, P.fg, 2, 'c'); ctext('LLEGASTE A LA OLEADA ' + G.wave, cy + 4, P.g1); }
+  }
+  const pp = G.paused && players.get(G.paused);
+  if (pp){ box(100, 50); spr(SPR_P, W / 2, cy - 13, pmap(pp.color), 2); text('PAUSA', W / 2, cy - 3, P.fg, 2, 'c'); ctext('START: CONTINUAR', cy + 12, P.g1); }
+}
+
+let last = 0;
+function frame(ts){
+  const dt = Math.min(.05, (ts - last) / 1000 || 0); last = ts;
+  sync();
+  const inp = new Map(); for (const p of players.values()) inp.set(p, readInput(p));
+  if (!audioOn()) for (const i of inp.values()) if (i.hold || i.start || i.backE){ unlock(); break; }
+  update(dt, inp); draw();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
