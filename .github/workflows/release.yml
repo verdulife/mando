@@ -1,9 +1,11 @@
 name: Release
 
+# Manual only. A `v*` tag now belongs to the Rust line, and the Bun app is frozen at
+# 0.1.0: when both workflows answered the same tag, a release named "Mando 0.2.0" ended
+# up carrying a Windows executable that reports 0.1.0 and that nobody has touched.
+# Publishing the old line is still possible, by hand, when it is what someone wants.
 on:
-  push:
-    tags:
-      - 'v*'
+  workflow_dispatch:
 
 permissions:
   contents: write
