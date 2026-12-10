@@ -160,6 +160,41 @@ cargo run -p mando-app -- doctor --probe-pad
   `.github/workflows/ci.yml` installs Google Chrome's `.deb` and points
   `MANDO_CHROMIUM` at it.
 
+### The Omarchy panel (QML and Python, outside `xtask ci`)
+
+`packaging/omarchy-plugin/mando-panel/` is the shell's plugin: the helmet in
+Omarchy's bar and, behind a left click, the pads with their sound, vibration and
+layout. It is a client of a running Mando and holds no crate, so nothing in
+`cargo xtask ci` compiles or runs it.
+
+```bash
+cd packaging/omarchy-plugin/mando-panel
+python3 -m py_compile mando_status.py tools/stub_server.py tests/*.py  # the helper and its fixtures
+timeout 120 python3 tests/status_contract.py   # the helper against a stub server; needs Python only
+timeout 240 python3 tests/qml_logic.py         # the panel in an offscreen Quickshell; needs quickshell
+omarchy plugin validate .                      # the manifest checks the shell runs at load time
+omarchy agent look plugin .                    # the mark and its QML errors, on a strip of bar
+```
+
+`tests/qml_logic.py` finds Omarchy's shell modules at `OMARCHY_SHELL`
+(`/usr/share/omarchy/shell` by default) and fails, rather than skipping, when
+`quickshell` or that directory is missing. Install is a **manual symlink** —
+`ln -sfn "$PWD/packaging/omarchy-plugin/mando-panel" ~/.config/omarchy/plugins/mando-panel`
+— because `install.sh` writes four paths and `mando uninstall` removes exactly
+those; the plugin is not one of them yet, and the README says so instead of
+pretending otherwise.
+
+The plugin reads Mando over `GET /api/clients`, `GET /api/layouts`,
+`GET /api/settings` and `POST /api/clients/{playerId}/settings`, through
+`mando_status.py` (a process per snapshot, with a deadline on every read and a
+ceiling on every answer) rather than through QML's own HTTP client. Its words
+live in `i18n/en.json` and `i18n/es.json` and follow Omarchy's language, not the
+server's; the pad palette and the helmet paths are copies of
+`web/styles-input.css` and `crates/mando-app/assets/mando-symbolic.svg`, and
+`tests/status_contract.py` fails when either copy drifts. Every `Text` in
+`Panel.qml` sets `textFormat: Text.PlainText`, because a device name is data that
+can look like markup; the same test counts them.
+
 ### Bun (legacy, still what the release ships)
 
 ```bash
@@ -191,6 +226,7 @@ web/               frontend served by the Rust server (embedded)
   admin.html, index.html, layout-builder.js, sw.js, manifest.json, icons/
   build-css.sh, styles-input.css, styles.css
 packaging/         60-mando-uinput.rules, mando-uinput.conf (the only copies)
+  omarchy-plugin/mando-panel/  the Omarchy bar plugin: QML, a Python helper, its tests
 install.sh         single-file installer for Linux x86_64
 scripts/
   build-appimage.sh, appimage/AppRun

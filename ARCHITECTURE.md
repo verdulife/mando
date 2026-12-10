@@ -657,6 +657,56 @@ The quit path is a notification rather than a channel on purpose: dropping a
 channel's sender resolves its receiver, so a tray that could not start would stop
 the server it failed to decorate. `Notify` keeps the wait alive with no permit.
 
+**The Omarchy panel.** `packaging/omarchy-plugin/mando-panel/` is a Quickshell
+plugin for Omarchy's bar (id `mando.panel`, a `bar-widget` whose entry point is
+`Panel.qml`), and it is a client of the running server like the tray is: it holds
+no crate, reads the same HTTP routes and writes the same
+`POST /api/clients/{playerId}/settings`. A left click opens a panel with one block
+per pad — its number in the pad's own colour, its name, the layout it draws, a
+sound switch, a vibration switch and the layout selector — and then the two rows
+that open `/admin` and `/demo` in a browser; a right click goes straight to the
+web panel. `omarchy-shell mando.panel toggle` opens and closes it from a
+keybinding, run on every bar surface so the panel appears on the monitor in front
+of the person.
+
+The mark is drawn, not shipped: `Helmet.qml` carries the three paths of
+`crates/mando-app/assets/mando-symbolic.svg` and fills them with the bar's own
+`foreground`, which is the one thing a status item cannot do and the whole reason
+a widget exists beside it. `QtQuick.Shapes` rather than an SVG `Image` with an
+effect, for the reason Omarchy's own `TailscaleIcon.qml` and `DropboxIcon.qml`
+draw theirs that way: SVG decoding and effect layers misbehave in a bar slot's
+twenty pixels. The same drawing is dimmed when no pad is connected.
+
+The data path is one helper process per snapshot — `mando_status.py`, started as
+`python3 -I` — rather than QML fetching the API itself. The port is not stored
+anywhere a plugin could read it (`--port`, `MANDO_PORT` or the widget's own
+setting, and `config.toml` has no field for it), a `Process` carries a deadline
+QML cannot talk it out of, and the helper is testable with `python3` alone. It
+bounds every read at 1.5 s and every answer at 64 KiB, keeps each string under
+sixty characters and drops control characters, so a device name cannot become a
+novel or a markup sink. The panel asks once when it loads, so the mark's dim state
+is true before it has been opened, and then nothing until it opens: no timer and
+no process while it is closed, one read on opening, one after each change and one
+every three seconds while it stays open. A pad that arrives appears on the next
+snapshot; a pad that leaves closes the layout page that was about it.
+
+A change is drawn at once and held until an answer that started **after** the
+write lands, so a snapshot already on its way with the old value cannot throw a
+switch back — the same rule the tray's menu follows by redrawing from the answer.
+Every way the server can be missing is a sentence rather than an empty box: absent,
+no pad connected, an older server without the route (a `404` on `/api/clients`), an
+answer that is not the contract, and a `python3` that never ran.
+
+Nothing installs it. `install.sh` writes four paths and `mando uninstall` removes
+exactly those, so linking the plugin into `~/.config/omarchy/plugins/` is manual
+and documented in its README rather than half-done in the installer. Python and
+QML are outside `cargo xtask ci`, so the plugin carries its own two checks:
+`tests/status_contract.py` (the helper against a stub server, including a refusal,
+an old server, an unreadable answer and a hostile name) and `tests/qml_logic.py`
+(the real `Panel.qml` in an offscreen Quickshell, driving a toggle to a stub and
+back, a layout write, a pad leaving, a pad arriving and the promise that a closed
+panel asks for nothing).
+
 **One autostart mechanism.** `install.sh` writes the XDG entry
 `~/.config/autostart/mando.desktop` and nothing else. It used to write a
 `systemd --user` unit beside it, which the installer did not enable — so the

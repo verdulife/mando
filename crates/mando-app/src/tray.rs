@@ -58,7 +58,27 @@ const REFRESH: Duration = Duration::from_secs(2);
 /// The `-symbolic` suffix is not decoration: it is the freedesktop convention that
 /// tells a host the icon is a single-colour mask meant to be recoloured, and it is
 /// exactly what Omarchy's bar tests before tinting.
-const ICON_NAME: &str = "mando-symbolic";
+/// One name per ink: a single name whose file changed colour is exactly what an icon
+/// cache cannot see, and the bar kept drawing the white helmet after the file on disk
+/// had turned black. Two inks are two files with two names.
+const ICON_NAME_INK_BLACK: &str = "mando-ink-black-symbolic";
+const ICON_NAME_INK_WHITE: &str = "mando-ink-white-symbolic";
+
+/// The name that matches an ink: dark ink for a light bar, light ink for a dark one.
+const fn icon_name_for(luma: Luma) -> &'static str {
+    match luma {
+        Luma::Light => ICON_NAME_INK_BLACK,
+        Luma::Dark => ICON_NAME_INK_WHITE,
+    }
+}
+
+/// The drawing in the ink that luma needs.
+fn symbolic_for(luma: Luma) -> String {
+    match luma {
+        Luma::Light => SYMBOLIC.to_owned(),
+        Luma::Dark => SYMBOLIC.replace("#000000", "#ffffff"),
+    }
+}
 
 /// The monochrome drawing, published to the icon theme so the name resolves.
 const SYMBOLIC: &str = include_str!("../assets/mando-symbolic.svg");
@@ -333,7 +353,7 @@ pub async fn start(port: u16, version: &'static str, quit: Arc<Notify>) -> bool 
             // The drawing is published only now, and only while the item exists: a
             // session that never accepted the item must not leave a file in the
             // user's home for an icon nothing can draw.
-            if announce(true, xdg_data_home().as_deref()) {
+            if announce(true, xdg_data_home().as_deref(), lock(&board).luma) {
                 named.store(true, Ordering::Relaxed);
                 let _ = handle.update(|_| ()).await;
             }
@@ -466,7 +486,7 @@ impl ksni::Tray for Tray {
     /// worse than a pixel map that is always correct.
     fn icon_name(&self) -> String {
         if self.named.load(Ordering::Relaxed) {
-            ICON_NAME.to_owned()
+            icon_name_for(lock(&self.board).luma).to_owned()
         } else {
             String::new()
         }
@@ -633,11 +653,11 @@ fn pad_label(number: u8, name: Option<&str>) -> String {
 /// machine with no bus or a bus that refused it leaves nothing behind in the
 /// user's home, and the home has to take the file. Anything else turns the name
 /// off and leaves the pixel maps doing the work.
-fn announce(spawned: bool, data_home: Option<&Path>) -> bool {
+fn announce(spawned: bool, data_home: Option<&Path>, luma: Luma) -> bool {
     if !spawned {
         return false;
     }
-    data_home.is_some_and(publish_symbolic)
+    data_home.is_some_and(|home| publish_symbolic(home, luma))
 }
 
 /// Writes the monochrome drawing where an icon theme lookup finds it.
@@ -651,14 +671,15 @@ fn announce(spawned: bool, data_home: Option<&Path>) -> bool {
 /// Returns whether the name may be advertised. A home that cannot take the file
 /// turns the name off and leaves the pixel maps doing the work, because an
 /// unresolvable name is worse than no name: it hides the icon entirely.
-fn publish_symbolic(data_home: &Path) -> bool {
+fn publish_symbolic(data_home: &Path, luma: Luma) -> bool {
     let directory = data_home.join("icons/hicolor/scalable/apps");
-    let file = directory.join(format!("{ICON_NAME}.svg"));
-    if std::fs::read_to_string(&file).is_ok_and(|current| current == SYMBOLIC) {
+    let file = directory.join(format!("{}.svg", icon_name_for(luma)));
+    let drawing = symbolic_for(luma);
+    if std::fs::read_to_string(&file).is_ok_and(|current| current == drawing) {
         return true;
     }
     let written =
-        std::fs::create_dir_all(&directory).and_then(|()| std::fs::write(&file, SYMBOLIC));
+        std::fs::create_dir_all(&directory).and_then(|()| std::fs::write(&file, drawing.as_str()));
     match written {
         Ok(()) => {
             debug!(path = %file.display(), "icono simbólico instalado en el tema de iconos");
@@ -1175,8 +1196,11 @@ mod tests {
         // prefers `IconName` over the pixmap, so a missing file means a host that
         // logs «Could not load icon» and draws nothing at all.
         let home = scratch("publish");
-        assert!(publish_symbolic(&home), "a writable home takes the icon");
-        let file = home.join("icons/hicolor/scalable/apps/mando-symbolic.svg");
+        assert!(
+            publish_symbolic(&home, Luma::Light),
+            "a writable home takes the icon"
+        );
+        let file = home.join("icons/hicolor/scalable/apps/mando-ink-black-symbolic.svg");
         assert_eq!(
             std::fs::read_to_string(&file).expect("the published icon"),
             SYMBOLIC
@@ -1184,7 +1208,10 @@ mod tests {
         let written_at = std::fs::metadata(&file)
             .and_then(|meta| meta.modified())
             .expect("a timestamp");
-        assert!(publish_symbolic(&home), "a second run is harmless");
+        assert!(
+            publish_symbolic(&home, Luma::Light),
+            "a second run is harmless"
+        );
         assert_eq!(
             std::fs::metadata(&file)
                 .and_then(|meta| meta.modified())
@@ -1203,7 +1230,10 @@ mod tests {
         let home = scratch("unwritable");
         let blocker = home.join("blocked");
         std::fs::write(&blocker, b"not a directory").expect("a file where a directory was wanted");
-        assert!(!publish_symbolic(&blocker), "the name cannot be advertised");
+        assert!(
+            !publish_symbolic(&blocker, Luma::Light),
+            "the name cannot be advertised"
+        );
 
         let (tray, _commands) = item(board(vec![pad(1, 1)]), false);
         assert_eq!(tray.icon_name(), "", "no name means no name");
@@ -1220,7 +1250,7 @@ mod tests {
         // names it *and* keeps its pixmaps, so a host that ignores names still has
         // something to draw.
         let (named, _commands) = item(board(Vec::new()), true);
-        assert_eq!(named.icon_name(), ICON_NAME);
+        assert_eq!(named.icon_name(), ICON_NAME_INK_WHITE);
         assert!(
             named.icon_name().ends_with("-symbolic"),
             "the suffix is what tells a host to tint the icon with its own colour"
@@ -1763,17 +1793,26 @@ mod tests {
         // file in the user's home for an icon nothing can draw. Both gates are
         // checked: the item, and a home that can take the file.
         let home = scratch("no-item");
-        assert!(!announce(false, Some(&home)), "no item, no name");
+        assert!(
+            !announce(false, Some(&home), Luma::Light),
+            "no item, no name"
+        );
         assert!(
             !home
                 .join("icons/hicolor/scalable/apps/mando-symbolic.svg")
                 .exists(),
             "an item that never started writes nothing"
         );
-        assert!(!announce(true, None), "nowhere to write is no name either");
-        assert!(announce(true, Some(&home)), "a running item publishes it");
         assert!(
-            home.join("icons/hicolor/scalable/apps/mando-symbolic.svg")
+            !announce(true, None, Luma::Light),
+            "nowhere to write is no name either"
+        );
+        assert!(
+            announce(true, Some(&home), Luma::Light),
+            "a running item publishes it"
+        );
+        assert!(
+            home.join("icons/hicolor/scalable/apps/mando-ink-black-symbolic.svg")
                 .exists(),
             "and then the file is there"
         );

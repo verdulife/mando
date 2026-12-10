@@ -1,0 +1,46 @@
+{
+  "schemaVersion": 1,
+  "id": "mando.panel",
+  "name": "Mando",
+  "version": "0.1.0",
+  "author": "Mando",
+  "description": "The pads Mando has connected, with their sound, vibration and layout, in the Omarchy bar.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "Mando",
+    "description": "The helmet in the bar. Left click opens the pads and their controls; right click opens the web panel.",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "port": 7355,
+      "iconSize": 16
+    },
+    "schema": [
+      {
+        "key": "port",
+        "type": "integer",
+        "label": "Mando's port",
+        "min": 1,
+        "max": 65535,
+        "step": 1,
+        "defaultValue": 7355
+      },
+      {
+        "key": "iconSize",
+        "type": "integer",
+        "label": "Icon size",
+        "description": "Only where the bar sets no icon size of its own, as older Omarchy does not.",
+        "min": 8,
+        "max": 24,
+        "step": 1,
+        "defaultValue": 16
+      }
+    ]
+  }
+}
