@@ -1104,10 +1104,22 @@ mod tests {
         // Red if a newer release is reported as a failure — `doctor` would exit
         // non-zero and the installer's gate would refuse a machine that works — or as
         // being up to date, which hides the update this check exists for.
-        let check = check_update(&Ok("v0.2.0".to_owned()));
+        // Derived from the version this binary is, not written by hand: a literal here
+        // stopped being "newer" the moment the project reached it, and the test failed
+        // on a version bump that had nothing wrong with it.
+        let parts: Vec<u64> = crate::VERSION
+            .split('.')
+            .filter_map(|part| part.parse().ok())
+            .collect();
+        let newer = format!("v{}.{}.0", parts[0], parts[1] + 1);
+        let check = check_update(&Ok(newer.clone()));
         assert_eq!(check.name, UPDATE_CHECK);
         assert_eq!(check.outcome, Outcome::Warn, "{}", check.detail);
-        assert!(check.detail.contains("0.2.0"), "{}", check.detail);
+        assert!(
+            check.detail.contains(&newer[1..]),
+            "the check must name the published version {newer}: {}",
+            check.detail
+        );
         assert!(
             check.detail.contains("instalador"),
             "the check must say how to update: {}",

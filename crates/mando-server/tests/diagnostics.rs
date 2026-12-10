@@ -358,7 +358,14 @@ async fn the_panel_path_asks_read_only_questions_and_never_escalates() {
         "ufw status",
         Answer::succeeded("Status: active\n\nTo   Action   From\n22/tcp   ALLOW   Anywhere\n"),
     ));
-    let release = Arc::new(Reported::new(Ok("v0.2.0".to_owned())));
+    // A version that is newer than this binary, derived instead of written by hand:
+    // the literal here stopped being newer the moment the project reached it.
+    let parts: Vec<u64> = mando_server::VERSION
+        .split('.')
+        .filter_map(|part| part.parse().ok())
+        .collect();
+    let newer = format!("v{}.{}.0", parts[0], parts[1] + 1);
+    let release = Arc::new(Reported::new(Ok(newer)));
     let source: Arc<dyn Source> = Arc::new(diagnostics::Host::with_release(
         Arc::clone(&machine) as Arc<dyn Machine>,
         Arc::clone(&release) as Arc<dyn LatestRelease>,
