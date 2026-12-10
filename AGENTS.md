@@ -233,6 +233,14 @@ src/               frozen Bun server + its copy of the frontend in src/public/
 
 ## Real constraints
 
+- **`target/` no se acumula sin techo.** `.cargo/config.toml` desactiva la compilación
+  incremental: en este árbol no ahorra (cada `xtask ci` recompila todo) y sus cachés
+  dejaron 712 directorios y 9,5 GB. Además conviene compilar con **un solo toolchain**;
+  tener el de la distribución y el de `rustup` a la vez duplica cada artefacto porque
+  los fingerprints difieren. Si `target/` crece por encima de unos pocos gigas,
+  `cargo clean` y a seguir: es todo regenerable y no hay nada tuyo ahí dentro.
+
+
 - **`/dev/uinput` needs the udev rule.** `packaging/60-mando-uinput.rules` uses
   `TAG+="uaccess"` so logind grants the active session's user access by ACL:
   nobody joins the `input` group and daily use needs no root. Without the rule

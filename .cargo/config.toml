@@ -1,0 +1,12 @@
+# Compilación incremental desactivada en este árbol.
+#
+# Medido aquí: `target/` llegó a 44 GB, de los cuales 9,5 GB eran 712 directorios
+# `incremental/*`, uno por cada combinación de crate, perfil y fingerprint que fueron
+# quedando de cientos de `cargo build`, `cargo test` y `xtask ci`. La incremental poda
+# poco y aquí apenas ahorra: cada `xtask ci` recompila el árbol entero de todas formas,
+# y CI ya la desactiva con CARGO_INCREMENTAL=0.
+#
+# Con esto el árbol se queda en unos pocos gigas estables. Si algún día hace falta
+# incremental para un ciclo corto, se pasa CARGO_INCREMENTAL=1 en esa invocación.
+[build]
+incremental = false
