@@ -61,6 +61,16 @@ const REFRESH: Duration = Duration::from_secs(2);
 /// One name per ink: a single name whose file changed colour is exactly what an icon
 /// cache cannot see, and the bar kept drawing the white helmet after the file on disk
 /// had turned black. Two inks are two files with two names.
+/// Whether the item advertises a themed icon name at all.
+///
+/// Measured on the Omarchy bar this ships for: it resolves the name through the icon
+/// theme and, when the name is not in its index yet, draws **nothing** — it does not
+/// fall back to the pixmaps that are right there. A name that has to exist in someone
+/// else's cache before it can be seen is not an improvement over pixel maps we control,
+/// so the maps are the whole mechanism now. The name is kept behind this switch because
+/// a host that tints symbolic icons is a real case, just not this one.
+const ANNOUNCE_ICON_NAME: bool = false;
+
 const ICON_NAME_INK_BLACK: &str = "mando-ink-black-symbolic";
 const ICON_NAME_INK_WHITE: &str = "mando-ink-white-symbolic";
 
@@ -654,7 +664,7 @@ fn pad_label(number: u8, name: Option<&str>) -> String {
 /// user's home, and the home has to take the file. Anything else turns the name
 /// off and leaves the pixel maps doing the work.
 fn announce(spawned: bool, data_home: Option<&Path>, luma: Luma) -> bool {
-    if !spawned {
+    if !spawned || !ANNOUNCE_ICON_NAME {
         return false;
     }
     data_home.is_some_and(|home| publish_symbolic(home, luma))
@@ -1803,18 +1813,17 @@ mod tests {
                 .exists(),
             "an item that never started writes nothing"
         );
+        // The name mechanism is off in the shipped build. The bar this ships for
+        // resolves a name through its own icon index and draws *nothing* when the name
+        // is not there yet, so the pixel maps are the whole mechanism and the user's
+        // theme directory is left untouched.
         assert!(
-            !announce(true, None, Luma::Light),
-            "nowhere to write is no name either"
+            !announce(true, Some(&home), Luma::Light),
+            "with names off, even a running item writes nothing"
         );
         assert!(
-            announce(true, Some(&home), Luma::Light),
-            "a running item publishes it"
-        );
-        assert!(
-            home.join("icons/hicolor/scalable/apps/mando-ink-black-symbolic.svg")
-                .exists(),
-            "and then the file is there"
+            !home.join("icons/hicolor/scalable/apps").exists(),
+            "nothing may appear in the user's icon theme"
         );
         let _ = std::fs::remove_dir_all(&home);
     }
