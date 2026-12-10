@@ -540,23 +540,45 @@ load_and_reload() {
 firewall_script() {
     local result
     result="$(quote "$FIREWALL_RESULT")"
+    # Tres respuestas, no dos: un ufw o un firewalld que no contesta no es un
+    # cortafuegos ausente. Decir «sin cortafuegos activo» cuando el programa no
+    # llegó a ejecutarse (o murió antes de imprimir) promete un puerto que nadie
+    # miró, que es la mentira silenciosa que este paso existe para cerrar; el
+    # diagnóstico de `mando doctor` ya tiene ese tercer estado. Solo «Status:
+    # inactive» y «not running» son la ausencia observada. La pregunta se hace
+    # una vez y se lee de la respuesta guardada: no hay dos ejecuciones que
+    # puedan contestar cosas distintas.
     cat <<MANDO_FIREWALL
 note_firewall() { printf '%s\n' "\$1" >> $result || true; }
-if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
-    if ufw status 2>/dev/null | grep -Eq '^($SERVE_PORT|$SERVE_PORT/tcp)[[:space:]]+(ALLOW|LIMIT)([[:space:]]|\$)'; then
-        note_firewall "ufw ya permitía el puerto $SERVE_PORT/tcp: no se ha añadido ninguna regla"
-    elif ufw allow $SERVE_PORT/tcp >/dev/null 2>&1; then
-        note_firewall "ufw permite ahora el puerto $SERVE_PORT/tcp (regla nueva)"
+if command -v ufw >/dev/null 2>&1; then
+    ufw_answer="\$(ufw status 2>/dev/null || true)"
+    if printf '%s\n' "\$ufw_answer" | grep -q '^Status: active'; then
+        if printf '%s\n' "\$ufw_answer" | grep -Eq '^($SERVE_PORT|$SERVE_PORT/tcp)[[:space:]]+(ALLOW|LIMIT)([[:space:]]|\$)'; then
+            note_firewall "ufw ya permitía el puerto $SERVE_PORT/tcp: no se ha añadido ninguna regla"
+        elif ufw allow $SERVE_PORT/tcp >/dev/null 2>&1; then
+            note_firewall "ufw permite ahora el puerto $SERVE_PORT/tcp (regla nueva)"
+        else
+            note_firewall "no se pudo añadir la regla en ufw: ejecuta «sudo ufw allow $SERVE_PORT/tcp» cuando puedas"
+        fi
+    elif printf '%s\n' "\$ufw_answer" | grep -q '^Status: inactive'; then
+        note_firewall "sin cortafuegos activo: el puerto $SERVE_PORT no necesita permiso"
     else
-        note_firewall "no se pudo añadir la regla en ufw: ejecuta «sudo ufw allow $SERVE_PORT/tcp» cuando puedas"
+        note_firewall "no se pudo comprobar si ufw tiene un cortafuegos activo: no ha contestado; si el móvil no conecta, ejecuta «sudo ufw allow $SERVE_PORT/tcp»"
     fi
-elif command -v firewall-cmd >/dev/null 2>&1 && [ "\$(firewall-cmd --state 2>/dev/null)" = "running" ]; then
-    if firewall-cmd --query-port=$SERVE_PORT/tcp >/dev/null 2>&1; then
-        note_firewall "firewalld ya permitía el puerto $SERVE_PORT/tcp: no se ha añadido ninguna regla"
-    elif firewall-cmd --permanent --add-port=$SERVE_PORT/tcp >/dev/null 2>&1 && firewall-cmd --reload >/dev/null 2>&1; then
-        note_firewall "firewalld permite ahora el puerto $SERVE_PORT/tcp, en la zona por defecto y de forma permanente"
+elif command -v firewall-cmd >/dev/null 2>&1; then
+    firewalld_state="\$(firewall-cmd --state 2>/dev/null || true)"
+    if [ "\$firewalld_state" = "running" ]; then
+        if firewall-cmd --query-port=$SERVE_PORT/tcp >/dev/null 2>&1; then
+            note_firewall "firewalld ya permitía el puerto $SERVE_PORT/tcp: no se ha añadido ninguna regla"
+        elif firewall-cmd --permanent --add-port=$SERVE_PORT/tcp >/dev/null 2>&1 && firewall-cmd --reload >/dev/null 2>&1; then
+            note_firewall "firewalld permite ahora el puerto $SERVE_PORT/tcp, en la zona por defecto y de forma permanente"
+        else
+            note_firewall "no se pudo añadir la regla en firewalld: ejecuta «sudo firewall-cmd --permanent --add-port=$SERVE_PORT/tcp && sudo firewall-cmd --reload» cuando puedas"
+        fi
+    elif [ "\$firewalld_state" = "not running" ]; then
+        note_firewall "sin cortafuegos activo: el puerto $SERVE_PORT no necesita permiso"
     else
-        note_firewall "no se pudo añadir la regla en firewalld: ejecuta «sudo firewall-cmd --permanent --add-port=$SERVE_PORT/tcp && sudo firewall-cmd --reload» cuando puedas"
+        note_firewall "no se pudo comprobar si firewalld tiene un cortafuegos activo: no ha contestado; si el móvil no conecta, ejecuta «sudo firewall-cmd --permanent --add-port=$SERVE_PORT/tcp && sudo firewall-cmd --reload»"
     fi
 else
     note_firewall "sin cortafuegos activo: el puerto $SERVE_PORT no necesita permiso"

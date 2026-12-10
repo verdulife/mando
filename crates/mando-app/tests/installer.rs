@@ -178,13 +178,26 @@ fn tools(scratch: &Scratch, names: &[&str]) -> PathBuf {
         let found = std::env::var_os("PATH").and_then(|path| {
             std::env::split_paths(&path)
                 .map(|entry| entry.join(name))
-                .find(|candidate| candidate.is_file())
+                .find(|candidate| is_executable(candidate))
         });
-        let found = found.unwrap_or_else(|| panic!("{name} must exist on this machine"));
+        let found =
+            found.unwrap_or_else(|| panic!("{name} must be an executable file on this machine"));
         std::os::unix::fs::symlink(&found, directory.join(name))
             .unwrap_or_else(|error| panic!("symlink {name}: {error}"));
     }
     directory
+}
+
+/// A regular file the kernel will agree to execute.
+///
+/// `is_file` alone is not enough: it accepts a file without the executable bit,
+/// and a test path that links one of those hands the script a command that
+/// `command -v` does not find. The sandbox then fails as if the script had taken
+/// another branch, which says nothing about the script. A machine whose `PATH`
+/// produces one of those fails here instead, naming the tool.
+fn is_executable(path: &Path) -> bool {
+    fs::metadata(path)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
 }
 
 fn stdout(output: &Output) -> String {
@@ -874,6 +887,20 @@ case \"$1\" in\n\
 esac\n\
 exit 0\n";
 
+/// A `ufw` that is installed and never answers.
+///
+/// This is what a firewall whose own program could not run looks like: nothing
+/// on standard output and a failure status. It is not the same thing as an
+/// inactive firewall, and the block must not report it as one.
+const UFW_SILENT_STUB: &str = "#!/bin/sh\n\
+printf '%s\\n' \"$*\" >> \"$MANDO_UFW_LOG\"\n\
+case \"$1\" in\n\
+status)\n\
+exit 1\n\
+;;\n\
+esac\n\
+exit 0\n";
+
 /// The script that loads `install.sh` and runs only its firewall block.
 ///
 /// Loading it with `.` defines the functions and runs nothing (`main` is guarded),
@@ -922,10 +949,17 @@ fn block_output(scratch: &Scratch) -> String {
     fs::read_to_string(scratch.join("block.log")).unwrap_or_default()
 }
 
+/// What the stub `ufw` was asked, one line per call, or why it wrote nothing.
+fn firewall_log(scratch: &Scratch) -> String {
+    match fs::read_to_string(scratch.join("ufw.log")) {
+        Ok(log) => log.trim().to_owned(),
+        Err(error) => format!("<the stub wrote nothing: {error}>"),
+    }
+}
+
 /// How many times the stub was asked for its `allow` subcommand.
 fn allow_calls(scratch: &Scratch) -> usize {
-    fs::read_to_string(scratch.join("ufw.log"))
-        .unwrap_or_default()
+    firewall_log(scratch)
         .lines()
         .filter(|line| *line == "allow 7355/tcp")
         .count()
@@ -1051,7 +1085,6 @@ fn a_rule_the_firewall_refuses_is_reported_and_does_not_fail_the_install() {
     let output = run_firewall_driver(&scratch, Path::new(&path));
     let report = stdout(&output);
     assert!(output.status.success(), "{report}\n{}", stderr(&output));
-    assert_eq!(allow_calls(&scratch), 1);
     assert!(
         report.contains("no se pudo añadir la regla en ufw: ejecuta «sudo ufw allow 7355/tcp»"),
         "the summary must say the rule could not be added and how to add it:\n{report}"
@@ -1059,6 +1092,56 @@ fn a_rule_the_firewall_refuses_is_reported_and_does_not_fail_the_install() {
     assert!(
         !report.contains("ufw permite ahora"),
         "a refused rule must never be reported as added:\n{report}"
+    );
+    // The exchange, not only the count: the refusal branch is reached by asking
+    // `ufw` for its status and then for the rule. Asserting the whole exchange
+    // says which of the three answers the sandbox produced when it goes wrong,
+    // instead of `left: 0, right: 1` — a stub that could not answer at all
+    // takes the «no se pudo comprobar» branch, and that is a different failure
+    // from a wrong report.
+    assert_eq!(
+        firewall_log(&scratch),
+        "status\nallow 7355/tcp",
+        "the block must ask ufw for its status once and for the rule once:\n{report}"
+    );
+}
+
+#[test]
+fn a_firewall_that_does_not_answer_is_not_reported_as_absent() {
+    // Red environment: treat a failed first question as «there is no active
+    // firewall», which is what the block did before — it ran `ufw status` with
+    // standard error silenced, so a `ufw` that could not run and a `ufw` that
+    // said «Status: inactive» were the same thing. The installer then promises a
+    // port nobody looked at: the phone cannot connect and nothing suggests a
+    // command. `mando doctor` already separates this state as «no se pudo
+    // comprobar».
+    let scratch = Scratch::new("firewall-silent");
+    scratch.prepare();
+    let stub = scratch.join("stub");
+    fs::create_dir_all(&stub).expect("the stub directory");
+    write_file(&stub.join("ufw"), UFW_SILENT_STUB, 0o755);
+    let support = tools(&scratch, &["sh", "tr", "grep", "mktemp", "cat", "rm"]);
+    let path = format!("{}:{}", stub.display(), support.display());
+
+    let output = run_firewall_driver(&scratch, Path::new(&path));
+    let report = stdout(&output);
+    assert!(output.status.success(), "{report}\n{}", stderr(&output));
+    assert!(
+        report.contains("no se pudo comprobar si ufw tiene un cortafuegos activo"),
+        "a firewall that does not answer is reported as unchecked, not as absent:\n{report}"
+    );
+    assert!(
+        !report.contains("sin cortafuegos activo"),
+        "nothing may claim there is no active firewall without having seen one:\n{report}"
+    );
+    assert!(
+        !report.contains("ufw permite ahora"),
+        "a rule may not be reported as added when the firewall never answered:\n{report}"
+    );
+    assert_eq!(
+        firewall_log(&scratch),
+        "status",
+        "a firewall that does not answer is asked once and allowed nothing",
     );
 }
 

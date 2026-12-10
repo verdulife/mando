@@ -79,6 +79,7 @@ compartidas, que es lo que hace válida esta afirmación.
 | T34 | Idioma del servidor y del móvil, y la versión fuera de la hoja de estado: las frases que produce el servidor —el `error` de una ruta, el `notice` de una tarjeta, el saludo que recibe un mando— pasan a `mando-server::messages`, una tabla con una columna por idioma y un `Message` por frase, y se escriben en el idioma guardado en `config.toml` —el mismo que escribe el panel y lee el móvil—, sin que ninguna petición declare uno propio y con `Locale::from_setting` como único sitio donde un valor ausente o desconocido cae en `es-ES`; la app táctil entra en el mismo diccionario (`web/i18n.js`) con las cuatro frases de su estado —lee el idioma guardado antes de definir sus componentes—, y la hoja de datos de la píldora de estado deja de llevar la versión, que solo vive en el pie de los ajustes | S1 | inline | ✔ L65 |
 | T35 | `mando doctor` cumple la última frase del ADR 0004 con una octava comprobación que compara la versión del binario con la última publicada: `https://api.github.com/repos/verdulife/mando/releases/latest`, leída con `curl`/`wget` desde `mando-server::update` (con un solo `Command::new` y argumentos de solo lectura), con dos segundos de plazo que matan al cliente y caché de seis horas en `$XDG_CACHE_HOME/mando/latest-release` que solo guarda el acierto; contesta «al día», «hay una versión más nueva (X)» o «no se pudo comprobar (motivo)», ninguna bloqueante, con el veredicto en `diagnostics::check_update` para que el terminal y el panel digan lo mismo | S1 | inline | ✔ L67 |
 | T36 | La prueba del panel deja de depender del protocolo DevTools para correr en un runner: las aserciones que un DOM serializado puede sostener —la cabecera, el estado vacío y los dos `<dialog>` de un `/admin` ya arrancado, el idioma guardado en `<html lang>` y en las frases, la tarjeta con su número y la forma de la rejilla para uno y dos mandos conectados por `/ws` mientras carga, `?connect=1` abriendo el diálogo con la dirección y el QR que pidió, y `/demo` dimensionando su lienzo con el módulo del juego— se leen de `chrome --headless=new --dump-dom --virtual-time-budget` (sin socket al navegador, con el grupo de procesos matado a plazo y el registro propio del navegador en cada fallo y en el barrido de `ci.yml`), y las que necesitan pulsar, arrastrar o medir —el repintado en menos de un segundo, el marco 16:9, las marcas de la barra lateral, el borrado exacto y el parámetro consumido— se quedan en el cliente `DevTools`, que en CI se omite con una línea impresa que dice por qué y qué lo restaura (`MANDO_CDP_BROWSER_TESTS=1`) | S1 | inline | ✔ L69 |
+| T37 | Un cortafuegos que no contesta deja de ser un cortafuegos ausente: el bloque con privilegios del instalador distingue las tres respuestas —activa (la regla ya estaba, se añade, o se rechaza), `Status: inactive`/`not running` (sin cortafuegos activo) y sin respuesta (no se pudo comprobar, con el comando)—, pregunta una sola vez por herramienta y lee la respuesta guardada, en vez de deducir «sin cortafuegos activo» de una pregunta que falló; el test del rechazo afirma el informe antes que el recuento y fija el intercambio completo, un test nuevo fija el tercer estado (rojo en el árbol anterior), y `tools()` exige herramientas ejecutables, no solo ficheros | S1 | inline | ✔ L70 |
 
 ## Log
 
@@ -5108,3 +5109,72 @@ sería peor que admitirlo.
 - **El workflow.** El paso «Test the panel in a browser» conserva el límite de cuatro minutos, la salida a un archivo temporal con `cat` al final y el barrido de huérfanos. El barrido gana `pkill -f google-chrome-stable`, porque en el runner el binario no se llama `chrome-linux64`; el grupo de diagnóstico sigue imprimiendo cada `chrome.log` reciente, que es donde el arnés deja el registro del navegador. `release-rust.yml` cambia solo sus dos comentarios: también ejecuta `xtask ci`, donde `Cdp` se omite y `Dom` corre con el Chrome que ese workflow ya instala. Los dos workflows cambian de nombre a «panel assertions» donde decían «panel smoke test», que ya no es lo que son.
 - **Verificación.** `cargo run -p xtask -- ci` en verde con **exit 0** y **483 tests en 36 líneas `test result`** (L67: 477 en 36; el árbol tiene uno más por el commit del `/demo`, posterior a esa acta, y cinco más aquí), 0 fallos. `panel_browser` pasa de 5 a **10 tests** (4,25 s en paralelo, 7,05 s con `--test-threads=1`). `fmt --all --check` y `clippy --workspace --all-targets -- -D warnings` limpios, sin `#[allow]` nuevo y sin `unsafe`. `web/` no se toca, así que no hay CSS que regenerar ni `CACHE_NAME` que subir.
 - **Lo que no se prueba aquí.** El mecanismo no se ha visto en el Chrome del runner (`google-chrome-stable` 158): lo observado es `chromium-1255` de la caché de Playwright en esta máquina, y la primera ejecución en GitHub será la primera vez que `--dump-dom --virtual-time-budget` corra allí. Tampoco se ha visto rojo por una regresión real del panel, porque `web/` está fuera de la superficie; el rojo observado es el de las mutaciones del arnés descritas arriba. La aguja del test de `/demo` es la paleta y el `<title>` del propio juego: si cambian, el test cambia con ellos, y eso sería una tarea sobre `web/`, no sobre esta. El temporal de esta tarea vive en `/tmp/gpRZWJwF/garO3UTd/mando-L69-probe.M1oYbq` y se deja en su sitio, como pedía el encargo; cada servidor, nodo y Chromium que arranqué se mató por PID exacto.
+
+**L70 (T37: el instalador deja de llamar «sin cortafuegos» a un cortafuegos que no contestó, 2026-12-10):**
+`a_rule_the_firewall_refuses_is_reported_and_does_not_fail_the_install` falló una vez
+en CI (`48521040586`, commit `923d3f9`) con `left: 0, right: 1` en el recuento de
+`ufw allow` y pasó en la otra ejecución del mismo commit (`48521044996`) y en el
+workflow de release (`48521098029`).
+
+- **Lo que se descartó, con la evidencia delante.** Las tres ejecuciones usan la
+  **misma imagen** de runner (`ubuntu-24.04`, release `20261129.29`), así que no hay
+  diferencia de máquina ni de herramientas que explique un veredicto distinto. El
+  orden de los tests impreso es idéntico en la ejecución que pasó y en la que falló,
+  así que no es una dependencia de orden. Ningún test comparte directorio: cada
+  `Scratch` es `mando-installer-<etiqueta>-<pid>-<contador>` sobre un `AtomicU32`
+  propio del proceso y las etiquetas son únicas (18 llamadas, 18 etiquetas), así que
+  no hay scratch compartido, ni `mktemp` en colisión (`$TMPDIR` es `<scratch>/tmp`),
+  ni dos escritores en `ufw.log`. Y en la ejecución que falló, el test hermano
+  `the_firewall_rule_is_added_once_and_only_when_a_firewall_is_active` **pasó**: su
+  `ufw allow` sí quedó escrito. Aquí, 95 ejecuciones de la suite (40 antes del
+  cambio, 30 con `--test-threads` 4 y 64, 25 después) y 400 vueltas del banco de
+  pruebas del cortafuegos, todas en verde; 3.000 iteraciones de las dos condiciones
+  del bloque, siempre «refused».
+- **Qué significa el dedo en la llaga.** `allow_calls == 0` con salida 0 solo lo
+  produce un camino: el bloque **no llegó a preguntar** `ufw allow`. Se reprodujo
+  inyectando el fallo, herramienta por herramienta: quitar o romper `sh`/`mktemp`
+  da 127; quitar `tr` deja el informe vacío; y quitar `grep` —o tener un `ufw` que
+  no contesta— da **exactamente** `rc=0`, `allow=0` y
+  `resultado: sin cortafuegos activo: el puerto 7355 no necesita permiso`.
+- **La causa, y está en `install.sh`.** El bloque metía tres respuestas en dos:
+  `ufw status 2>/dev/null | grep -q '^Status: active'` y un `else` que decía «sin
+  cortafuegos activo». Un `ufw` que no llega a ejecutarse (o que muere antes de
+  imprimir) cae en la **misma** rama que un cortafuegos apagado, así que el
+  instalador promete un puerto que nadie miró —la mentira silenciosa que T27 existe
+  para cerrar, y el estado que `mando doctor` ya separa como «no se pudo comprobar»—
+  y el test se queda con un recuento a cero y sin nada que leer.
+- **El arreglo.** El bloque guarda la respuesta **una** vez (`ufw status`,
+  `firewall-cmd --state`) y la lee de ahí: activa (regla ya puesta, añadida, o
+  rechazada), `Status: inactive`/`not running` (sin cortafuegos activo), y sin
+  respuesta → «no se pudo comprobar si ufw tiene un cortafuegos activo: no ha
+  contestado; si el móvil no conecta, ejecuta «sudo ufw allow 7355/tcp»». No se
+  toca el atajo de `open_firewall` para una máquina sin ninguno de los dos, ni la
+  idempotencia. De paso, el bloque pregunta una vez en vez de dos por rama.
+- **Tests.** Nuevo `a_firewall_that_does_not_answer_is_not_reported_as_absent`
+  (un `ufw` instalado que sale con error y no imprime): rojo **observado** con el
+  árbol anterior en una copia de `git archive HEAD`, con la frase
+  «a firewall that does not answer is reported as unchecked, not as absent:
+  resultado: sin cortafuegos activo: el puerto 7355 no necesita permiso»; verde
+  después. El test del rechazo afirma ahora el informe **antes** que el recuento y
+  fija el intercambio completo (`status` y `allow 7355/tcp`), así que un fallo dice
+  qué rama tomó el bloque en vez de `left: 0, right: 1`. `tools()` exige ficheros
+  **ejecutables** (`is_file` aceptaba un fichero sin bit de ejecución y el PATH del
+  banco quedaba con un comando que `command -v` no encuentra): una máquina así
+  falla nombrando la herramienta. El plan del `--dry-run` cambia solo en el texto
+  del bloque (mismos comandos y mismos mensajes, con el tercer estado).
+- **Verificación.** `cargo run -p xtask -- ci` en verde con **exit 0**: `fmt --all
+  --check` y `clippy --workspace --all-targets -- -D warnings` limpios, y **485
+  tests en 36 líneas `test result`**, 0 fallos (L69: 483; los dos nuevos son este
+  del tercer estado y el `+1` de `panel_browser` de la línea base local). El fichero
+  `installer` pasa de 18 a **19 tests** y se ejecutó **25 veces seguidas** con
+  `--test-threads` por defecto: 19/19 en las 25. Sin `#[allow]` nuevo, sin
+  `unsafe`, y `web/styles.css` sin mover (`git diff --stat` vacío).
+- **Lo que no queda probado, y no se disimula.** El disparador del runner no se ha
+  podido reproducir aquí: fue un hijo del bloque que no llegó a ejecutarse, y el
+  recuento mide un proceso hijo, así que ningún test de este bloque puede ser
+  inmune a una máquina que no puede arrancar procesos. No se ha debilitado la
+  aserción para taparlo: el recuento sigue y ahora nombra la rama. La rama de
+  `firewalld` no tiene test de comportamiento (tampoco lo tenía antes, y aquí no
+  está instalado); su tercer estado se apoya en el mismo código. Los temporales de
+  esta tarea viven en `/tmp/gp6WR21o/gaHr8Q4c/` y se dejan en su sitio; no quedan
+  procesos arrancados por mí.
