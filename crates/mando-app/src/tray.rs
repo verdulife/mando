@@ -141,7 +141,10 @@ impl Hint for Desktop {
     fn luma(&self) -> Luma {
         xdg_state_home()
             .as_deref()
-            .and_then(omarchy_luma)
+            .and_then(|state| {
+                let config = xdg_config_home();
+                omarchy_luma(state, config.as_deref())
+            })
             .unwrap_or_default()
     }
 }
@@ -445,7 +448,7 @@ impl ksni::Tray for Tray {
     /// `Activate` from the interface, which is what hosts that ignore the property
     /// look for before deciding to wait out a double click. A right click opens the
     /// same menu, which is what it did before this constant existed.
-    const MENU_ON_ACTIVATE: bool = true;
+    const MENU_ON_ACTIVATE: bool = false;
 
     fn id(&self) -> String {
         "mando".to_owned()
@@ -677,18 +680,24 @@ fn publish_symbolic(data_home: &Path) -> bool {
 /// `colors.toml` is what `Commons/Color.qml` reads for `foreground`, so `mode` and
 /// that token are the same decision the bar itself makes. `None` when the file is
 /// not there or says neither, and the caller falls back to a dark bar.
-fn omarchy_luma(state_home: &Path) -> Option<Luma> {
+fn omarchy_luma(state_home: &Path, config_home: Option<&Path>) -> Option<Luma> {
     let theme = state_home.join("omarchy/current/theme/colors.toml");
-    luma_from_theme(&std::fs::read_to_string(theme).ok()?)
+    let text = std::fs::read_to_string(theme).ok()?;
+    let transparent = config_home.is_some_and(bar_is_transparent);
+    luma_from_theme(&text, transparent)
 }
 
 /// The bar's tint from the text of an Omarchy `colors.toml`.
 ///
-/// `mode` decides; a theme without one falls back to the brightness of its
-/// `foreground`, which is the colour the bar actually draws icons in.
-fn luma_from_theme(text: &str) -> Option<Luma> {
+/// A bar with a surface of its own draws its icons in the theme's `foreground`. A
+/// **transparent** bar (`bar.background = "none"` in `shell.json`) draws them in the
+/// theme's `background` instead, because the surface behind them is the wallpaper:
+/// reading `foreground` there gave the inverse answer and a white icon on a bar whose
+/// every other icon is black.
+fn luma_from_theme(text: &str, transparent_bar: bool) -> Option<Luma> {
     let mut mode = None;
     let mut foreground = None;
+    let mut background = None;
     for line in text.lines() {
         let Some((key, value)) = line.split_once('=') else {
             continue;
@@ -703,10 +712,30 @@ fn luma_from_theme(text: &str) -> Option<Luma> {
                 };
             }
             "foreground" => foreground = luma_of_foreground(value),
+            "background" => background = luma_of_foreground(value),
             _ => {}
         }
     }
+    if transparent_bar {
+        return background.or(foreground);
+    }
     mode.or(foreground)
+}
+
+/// Whether the bar has no surface of its own, which is what `shell.json` says when
+/// `bar.background` is `"none"`.
+fn bar_is_transparent(config_home: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(config_home.join("omarchy/shell.json")) else {
+        return false;
+    };
+    let Ok(document) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return false;
+    };
+    document
+        .get("bar")
+        .and_then(|bar| bar.get("background"))
+        .and_then(|value| value.as_str())
+        .is_some_and(|value| value == "none")
 }
 
 /// Whether a bar whose foreground is this `#RRGGBB` is a dark or a light bar.
@@ -738,6 +767,13 @@ fn xdg_data_home() -> Option<PathBuf> {
 }
 
 /// `$XDG_STATE_HOME`, or the `~/.local/state` the spec falls back to.
+fn xdg_config_home() -> Option<PathBuf> {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty())
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+}
+
 fn xdg_state_home() -> Option<PathBuf> {
     std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
@@ -1228,37 +1264,89 @@ mod tests {
     }
 
     #[test]
+    fn a_transparent_bar_takes_its_ink_from_the_background() {
+        // The real case this was written for: a transparent Omarchy bar over a light
+        // wallpaper paints every icon black, and reading the theme's `foreground`
+        // (near white) gave the tray a white helmet among black icons.
+        let theme = "background = \"#060603\"\nforeground = \"#EEF5F7\"\n";
+        assert_eq!(
+            luma_from_theme(theme, true),
+            Some(Luma::Light),
+            "a transparent bar draws its icons in the theme's background, which is dark here"
+        );
+        assert_eq!(
+            luma_from_theme(theme, false),
+            Some(Luma::Dark),
+            "the same theme with an opaque bar draws them in its foreground"
+        );
+        assert_eq!(
+            luma_from_theme("mode = \"dark\"\nforeground = \"#EEF5F7\"\n", true),
+            Some(Luma::Dark),
+            "a transparent theme with no background falls back to its foreground"
+        );
+    }
+
+    #[test]
+    fn the_bar_says_when_it_has_no_surface() {
+        let scratch = std::env::temp_dir().join(format!("mando-bar-{}", std::process::id()));
+        let omarchy = scratch.join("omarchy");
+        std::fs::create_dir_all(&omarchy).expect("the scratch directory");
+        let shell = omarchy.join("shell.json");
+        std::fs::write(&shell, "{\"bar\": {\"background\": \"none\"}}").expect("the config");
+        assert!(bar_is_transparent(&scratch));
+        std::fs::write(&shell, "{\"bar\": {\"background\": \"#101010\"}}").expect("the config");
+        assert!(!bar_is_transparent(&scratch));
+        std::fs::write(&shell, "not json").expect("the config");
+        assert!(
+            !bar_is_transparent(&scratch),
+            "an unreadable config must not claim a transparent bar"
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
     fn omarchy_state_says_which_tint_the_bar_uses() {
         // Red if the tray guesses instead of reading the bar's own decision: on a
         // light Omarchy theme a pixel-map host would get a white helmet on a white
         // bar. The fixtures are the two shapes the generated `colors.toml` takes.
         assert_eq!(
-            luma_from_theme("# Generated by Aether\nmode = \"dark\"\n\nforeground = \"#EEF5F7\"\n"),
+            luma_from_theme(
+                "# Generated by Aether\nmode = \"dark\"\n\nforeground = \"#EEF5F7\"\n",
+                false
+            ),
             Some(Luma::Dark)
         );
         assert_eq!(
-            luma_from_theme("mode = \"light\"\nforeground = \"#060603\"\n"),
+            luma_from_theme("mode = \"light\"\nforeground = \"#060603\"\n", false),
             Some(Luma::Light)
         );
         assert_eq!(
-            luma_from_theme("foreground = \"#060603\"\n"),
+            luma_from_theme("foreground = \"#060603\"\n", false),
             Some(Luma::Light),
             "a dark foreground is a light bar"
         );
         assert_eq!(
-            luma_from_theme("foreground = \"#EEF5F7\"\n"),
+            luma_from_theme("foreground = \"#EEF5F7\"\n", false),
             Some(Luma::Dark),
             "a bright foreground is a dark bar"
         );
-        assert_eq!(luma_from_theme("mode = \"dim\"\n"), None, "unknown mode");
-        assert_eq!(luma_from_theme(""), None, "an empty theme says nothing");
+        assert_eq!(
+            luma_from_theme("mode = \"dim\"\n", false),
+            None,
+            "unknown mode"
+        );
+        assert_eq!(
+            luma_from_theme("", false),
+            None,
+            "an empty theme says nothing"
+        );
 
         let home = scratch("theme");
         let theme = home.join("omarchy/current/theme");
         std::fs::create_dir_all(&theme).expect("the theme directory");
         std::fs::write(theme.join("colors.toml"), "mode = \"light\"\n").expect("a theme");
-        assert_eq!(omarchy_luma(&home), Some(Luma::Light));
-        assert_eq!(omarchy_luma(&home.join("nowhere")), None);
+        assert_eq!(omarchy_luma(&home, None), Some(Luma::Light));
+        assert_eq!(omarchy_luma(&home.join("nowhere"), None), None);
         let _ = std::fs::remove_dir_all(&home);
     }
 
@@ -1611,14 +1699,16 @@ mod tests {
     }
 
     #[test]
-    fn a_left_click_opens_the_menu_that_lists_the_pads() {
-        // Red if the constant flips back: a host then calls `Activate`, which this
-        // item does not implement, and the pads in the menu become reachable only
-        // with a right click.
+    fn the_menu_belongs_to_the_right_click() {
+        // `ItemIsMenu = true` tells the bar that the item *is* a menu, so a left click
+        // opens it. That is not what this product wants: the left click is reserved for
+        // Omarchy's own bar panel, which the shell draws, and the menu is the context
+        // menu of a right click. Red if the constant flips back, which silently takes
+        // the left click away from the panel.
         let opens_on_left_click = <Tray as ksni::Tray>::MENU_ON_ACTIVATE;
         assert!(
-            opens_on_left_click,
-            "ItemIsMenu is what sends a left click to the menu"
+            !opens_on_left_click,
+            "the menu must not answer the left click"
         );
     }
 
