@@ -24,6 +24,15 @@
 //! deadline, which is why this mechanism cannot hang the way the `DevTools` one
 //! did. It cannot click, drag or measure, so those assertions stayed with `Cdp`.
 //!
+//! The admin channel is the one thing a virtual-time dump cannot wait for: a
+//! WebSocket handshake and its first frame are not resource fetches, so Chrome's
+//! virtual clock runs out while the panel is still connecting. The two assertions
+//! that depend on that channel are therefore dumped through [`gate::Gate`] — a
+//! reverse proxy that holds Chrome's clock open until the server's first admin frame
+//! has crossed it, so the snapshot exists before the dump can be taken. Everything
+//! else in the `Dom` family needs no gate: a `fetch` does pause the virtual clock, so
+//! a page painted from `/api` is deterministic already.
+//!
 //! It is the only test file in the tree that needs a browser. Discovery is:
 //! `MANDO_CHROMIUM` if set, then a short list of known names on `PATH`, then the
 //! Playwright cache under `~/.cache/ms-playwright`. When none is found the test
@@ -37,6 +46,12 @@
 
 #![cfg(target_os = "linux")]
 
+// The gate lives in its own file under `panel_browser/`, which is where a `mod`
+// reaches without making it a test target of its own.
+#[path = "panel_browser/gate.rs"]
+mod gate;
+
+use gate::Gate;
 use serde_json::{Value, json};
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -660,6 +675,9 @@ fn browser_log(scratch: &Scratch) -> String {
 /// measured on this machine the snapshot loses that race in about one run in ten
 /// (4 of 38 dumps with a pad connected, one batch of eight losing two).
 /// A page that never reaches `holds` fails every attempt.
+///
+/// The two assertions that depend on the admin channel do **not** come through here:
+/// no number of attempts can wait for a socket, so they use [`dump_gated`] instead.
 fn dump_until(
     chrome: &Path,
     scratch: &Scratch,
@@ -681,6 +699,40 @@ fn dump_until(
         excerpt(&last, "clients-list"),
         browser_log(scratch)
     );
+}
+
+/// Loads `path` through `gate` and fails unless the DOM it ends up with satisfies
+/// `holds`.
+///
+/// One dump, not a retry: the gate holds Chrome's virtual clock open until the panel's
+/// admin channel has delivered its first frame, so the dump is taken of a page whose
+/// channel is connected — see [`gate`]. A failure therefore says what the panel
+/// actually rendered, and whether that channel ever answered, instead of sampling the
+/// same moment again and again.
+fn dump_gated(
+    gate: &Gate,
+    chrome: &Path,
+    scratch: &Scratch,
+    path: &str,
+    description: &str,
+    holds: impl Fn(&str) -> bool,
+) -> String {
+    let frames = gate.frames();
+    let documents = gate.documents();
+    let url = gate.url(path);
+    let dom = dump_dom(chrome, scratch, &url);
+    if holds(&dom) {
+        return dom;
+    }
+    panic!(
+        "the DOM of {url} did not show {description}. {} of the {} documents loaded saw the \
+         admin channel deliver a frame; the dump, around the device list, was:\n{}\n--- the \
+         browser's own log ---\n{}",
+        gate.frames() - frames,
+        gate.documents() - documents,
+        excerpt(&dom, "clients-list"),
+        browser_log(scratch)
+    )
 }
 
 /// The start tag of the first element whose opening markup is `prefix`.
@@ -1591,17 +1643,22 @@ fn the_dom_of_a_booted_panel_carries_its_header_empty_state_and_dialogs() {
     // header and the empty state keep the empty strings the server sent), a
     // dictionary that is not applied at all, or a `<dialog>` that left the markup.
     // The served HTML carries all of it empty, so no assertion on the text the
-    // server writes can see the difference.
+    // server writes can see the difference. The `En línea` needle is the admin
+    // channel's, so this dump goes through `gate`: a panel that never opens that
+    // channel never produces the frame the gate waits for, and fails here with the
+    // DOM it did render.
     let Some(chrome) = browser(Family::Dom) else {
         return;
     };
     let scratch = Scratch::new("dom-panel");
     let server = Server::start(&scratch, "dom-panel");
+    let gate = Gate::start(server.port);
 
-    let dom = dump_until(
+    let dom = dump_gated(
+        &gate,
         &chrome,
         &scratch,
-        &page(&server, "/admin"),
+        "/admin",
         "the header, the empty state and the dialogs of a booted panel",
         |dom| {
             has(
@@ -1762,22 +1819,26 @@ fn a_connected_pad_reaches_the_dom_as_a_card() {
     // connects, a panel that builds a card only for a pad it has already seen change,
     // or a grid shape that stops counting the pads on screen. The served page has no
     // card in it at all: every card is built from `/ws/admin`, so nothing in the
-    // served text can see one disappear.
+    // served text can see one disappear. Both dumps go through `gate`, which waits for
+    // the admin channel's first frame: a panel that never sends a card dumps with an
+    // empty list and fails on the assertions below.
     let Some(chrome) = browser(Family::Dom) else {
         return;
     };
     let scratch = Scratch::new("dom-card");
     let server = Server::start(&scratch, "dom-card");
+    let gate = Gate::start(server.port);
     let _phone = Phone::connect(server.port);
     assert!(
         wait_for_pads(server.port, 1),
         "the server must report the pad before the page is asked for it"
     );
 
-    let one = dump_until(
+    let one = dump_gated(
+        &gate,
         &chrome,
         &scratch,
-        &page(&server, "/admin"),
+        "/admin",
         "one card for the connected pad",
         |dom| {
             start_tag(dom, r#"<div id="clients-empty""#).is_some_and(|tag| tag.contains("hidden"))
@@ -1796,10 +1857,11 @@ fn a_connected_pad_reaches_the_dom_as_a_card() {
         wait_for_pads(server.port, 2),
         "the second pad must reach the server before the page is asked for it"
     );
-    let two = dump_until(
+    let two = dump_gated(
+        &gate,
         &chrome,
         &scratch,
-        &page(&server, "/admin"),
+        "/admin",
         "two cards, one row and two columns",
         |dom| {
             dom.contains("--cols: 2")

@@ -7,7 +7,7 @@ node_modules/
 
 # Build output
 dist/
-tools/
+/tools/
 assets/*.bin
 assets/*.exe
 
@@ -29,3 +29,6 @@ Thumbs.db
 
 # Rust build output
 /target/
+
+# Bytecode de las pruebas del plugin: se genera al ejecutarlas.
+__pycache__/

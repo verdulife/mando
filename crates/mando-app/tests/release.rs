@@ -399,6 +399,7 @@ fn the_release_publishes_the_files_the_installer_downloads() {
     // `install.sh` here, not typed twice.
     let text = workflow();
     let asset = install_constant("ASSET");
+    let panel = install_constant("PANEL_ASSET");
 
     let published = block_entries(&text, "files: |");
     assert_eq!(
@@ -406,6 +407,7 @@ fn the_release_publishes_the_files_the_installer_downloads() {
         vec![
             "dist/SHA256SUMS".to_owned(),
             "dist/mando-installer.sh".to_owned(),
+            format!("dist/{panel}"),
             format!("dist/{asset}"),
             "dist/mando.AppImage".to_owned(),
         ],
@@ -423,6 +425,7 @@ fn the_release_publishes_the_files_the_installer_downloads() {
         "mando-installer.sh".to_owned(),
         "mando.AppImage".to_owned(),
         asset,
+        panel,
     ] {
         assert!(
             sums.contains(&name),
@@ -600,4 +603,164 @@ fn the_static_binary_verdict_lives_in_one_script() {
         "a dynamically linked binary must be refused"
     );
     let _ = fs::remove_dir_all(&scratch);
+}
+
+/// The value of a `readonly NAME="value"` line in any script of the tree.
+fn script_constant(script: &str, name: &str) -> String {
+    let text = fs::read_to_string(repository().join(script))
+        .unwrap_or_else(|error| panic!("{script} is readable: {error}"));
+    let prefix = format!("readonly {name}=\"");
+    text.lines()
+        .find_map(|line| {
+            line.strip_prefix(&prefix)
+                .and_then(|rest| rest.strip_suffix('"'))
+        })
+        .unwrap_or_else(|| panic!("{script} must declare `readonly {name}=\"…\"`"))
+        .to_owned()
+}
+
+#[test]
+fn the_panel_artifact_is_one_name_for_the_build_the_sums_and_the_installer() {
+    // Red environment: the release publishes `mando-panel.tar.gz` while the
+    // installer asks for `mando-panel.tgz`, or the build script writes the name
+    // the workflow does not upload. Every other check is green and the panel of a
+    // downloaded installer is a 404 — the one failure this whole task exists to
+    // remove, reintroduced by a rename.
+    let name = script_constant("install.sh", "PANEL_ASSET");
+    let built = script_constant("scripts/build-panel-package.sh", "PANEL_ASSET");
+    assert_eq!(
+        built, name,
+        "the installer must ask for what the packaging script writes"
+    );
+
+    let text = workflow();
+    let step = step_body(&text, "Package the bar panel");
+    assert!(
+        step.contains("scripts/build-panel-package.sh"),
+        "the artifact must be built by the script the suite runs:\n{step}"
+    );
+    assert!(
+        step.contains(&format!("dist/{name}")),
+        "the build must produce dist/{name}:\n{step}"
+    );
+    assert!(
+        !step.contains("tar "),
+        "the recipe lives in the script, not in the workflow:\n{step}"
+    );
+
+    // The sums the installer verifies it against, the attestation and the upload
+    // all name it, and the manual run leaves it behind for a hand test.
+    let asset = format!("dist/{name}");
+    let sums = step_body(&text, "Generate SHA256SUMS");
+    assert!(
+        sums.contains(&name),
+        "SHA256SUMS must cover the panel artifact the installer verifies:\n{sums}"
+    );
+    for header in ["subject-path: |", "files: |"] {
+        let entries = block_entries(&text, header);
+        assert!(
+            entries.contains(&asset),
+            "«{header}» must carry {asset}:\n{}",
+            entries.join("\n")
+        );
+    }
+    let manual = step_body(&text, "Keep the artifacts of a manual run");
+    assert!(
+        manual.contains(&asset),
+        "a manual run must leave the panel asset to be tested by hand:\n{manual}"
+    );
+}
+
+#[test]
+fn the_panel_artifact_carries_the_plugin_and_nothing_it_should_not() {
+    // Red environment: package the plugin's folder instead of its contents and the
+    // shell loads nothing; package the checkout's `__pycache__` and the release
+    // ships byte code from the machine that built it. The tarball is built from a
+    // copy with a `__pycache__` in it, so the exclusion is observed and not
+    // assumed.
+    let scratch = Scratch::new("panel-package");
+    fs::create_dir_all(scratch.join("tmp")).expect("create the temporary directory");
+    let source = scratch.join("build/mando-panel");
+    copy_tree(
+        &repository().join("packaging/omarchy-plugin/mando-panel"),
+        &source,
+    );
+    write_file(
+        &source.join("tests/__pycache__/status_contract.cpython-313.pyc"),
+        "not byte code, but a file that must not travel",
+        0o644,
+    );
+    let source_arg = source.display().to_string();
+    let output = scratch.join("dist/mando-panel.tar.gz");
+    let output_arg = output.display().to_string();
+    let result = run_script(
+        "build-panel-package.sh",
+        &["--source", &source_arg, "--output", &output_arg],
+        &scratch,
+    );
+    assert!(
+        result.status.success(),
+        "the panel must package: {}",
+        stderr(&result)
+    );
+
+    let listing = Command::new("tar")
+        .arg("-tzf")
+        .arg(&output)
+        .output()
+        .expect("tar must be installed to read the artifact");
+    assert!(
+        listing.status.success(),
+        "the artifact must be a readable tar.gz: {}",
+        stderr(&listing)
+    );
+    let entries: Vec<String> = String::from_utf8_lossy(&listing.stdout)
+        .lines()
+        .map(|line| line.trim_end_matches('/').to_owned())
+        .filter(|line| !line.is_empty())
+        .collect();
+    for required in [
+        "mando-panel/manifest.json",
+        "mando-panel/Panel.qml",
+        "mando-panel/Service.qml",
+        "mando-panel/mando_status.py",
+        "mando-panel/mando-symbolic.svg",
+        "mando-panel/i18n/es.json",
+        "mando-panel/tests/status_contract.py",
+    ] {
+        assert!(
+            entries.iter().any(|entry| entry == required),
+            "the artifact must carry {required}:\n{}",
+            entries.join("\n")
+        );
+    }
+    for entry in &entries {
+        assert!(
+            entry == "mando-panel" || entry.starts_with("mando-panel/"),
+            "the whole artifact must live under one folder the installer can point at: {entry}"
+        );
+        assert!(
+            !entry.contains("__pycache__")
+                && !Path::new(entry)
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("pyc")),
+            "byte code from the build machine must not be published: {entry}"
+        );
+    }
+}
+
+/// Copies a directory tree, so a test can add to the copy without touching the
+/// checkout it came from.
+fn copy_tree(source: &Path, destination: &Path) {
+    fs::create_dir_all(destination).expect("create the copy");
+    for entry in fs::read_dir(source).expect("read the source directory") {
+        let entry = entry.expect("a directory entry");
+        let path = entry.path();
+        let target = destination.join(entry.file_name());
+        if path.is_dir() {
+            copy_tree(&path, &target);
+        } else {
+            fs::copy(&path, &target).expect("copy the file");
+        }
+    }
 }

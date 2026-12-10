@@ -523,3 +523,380 @@ fn an_uninstall_asks_for_privileges_once_and_only_for_the_path_that_needs_it() {
     // The locked directory is restored so the scratch tree can be removed.
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).expect("unlock the directory");
 }
+
+/// The plugin the installer links into the bar, in the staged tree.
+fn panel_link(prefix: &Path) -> PathBuf {
+    prefix.join("etc/omarchy/plugins/mando-panel")
+}
+
+/// A fake `omarchy` that records its arguments and answers `disable` with `status`.
+fn shell(scratch: &Scratch, disable_status: i32) -> PathBuf {
+    let log = scratch.join("omarchy.log");
+    write_file(
+        &scratch.join("bin/omarchy"),
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log}\n\
+             case \"$*\" in\n  *disable*) exit {disable_status} ;;\nesac\nexit 0\n",
+            log = log.display()
+        ),
+        0o755,
+    );
+    log
+}
+
+#[test]
+fn the_panel_link_goes_and_the_shell_is_told_to_stop_drawing_it() {
+    // Red environment: leave the link behind and the bar keeps a plugin whose
+    // Mando is gone — the helmet is still there, and every click on it is a
+    // sentence about a server that will not come back. Disable it through the
+    // shell and then forget the link and the shell loads a path that does not
+    // exist at the next rescan. Delete the directory instead of the link and the
+    // checkout the link pointed at is gone with it.
+    let scratch = Scratch::new("panel");
+    let prefix = scratch.join("prefix");
+    staged_install(&scratch, &prefix);
+    let link = panel_link(&prefix);
+    fs::create_dir_all(link.parent().expect("the plugin directory"))
+        .expect("create the plugin directory");
+    std::os::unix::fs::symlink(
+        repository().join("packaging/omarchy-plugin/mando-panel"),
+        &link,
+    )
+    .expect("link the plugin, as the installer does");
+    let neighbour = link
+        .parent()
+        .expect("the plugin directory")
+        .join("otro-panel");
+    write_file(&neighbour, "no tocar\n", 0o644);
+    let log = shell(&scratch, 0);
+
+    let plan = scratch.run_uninstall(&["--prefix", &prefix.display().to_string(), "--dry-run"]);
+    let report = stdout(&plan);
+    assert!(plan.status.success(), "{report}\n{}", stderr(&plan));
+    assert!(
+        report.contains(&link.display().to_string()) && report.contains("omarchy plugin disable"),
+        "the plan must name the link and the command that takes it out of the bar:\n{report}"
+    );
+    assert!(link.exists(), "a dry run removes nothing");
+
+    let output = scratch.run_uninstall(&["--prefix", &prefix.display().to_string()]);
+    let report = stdout(&output);
+    assert!(output.status.success(), "{report}\n{}", stderr(&output));
+    assert!(
+        !link.exists(),
+        "the link must be gone after the uninstall:\n{report}"
+    );
+    assert!(
+        report.contains(&format!("borrado: {}", link.display())),
+        "the summary must list the link among what it removed:\n{report}"
+    );
+    assert_eq!(
+        fs::read_to_string(&log).expect("the shell must be asked"),
+        "plugin disable mando.panel\n",
+        "the shell's own command is the only honest way to take the plugin out of the bar"
+    );
+    assert_eq!(
+        fs::read_to_string(&neighbour).expect("a plugin next to it is none of our business"),
+        "no tocar\n",
+        "only Mando's own link may be removed"
+    );
+    for path in installed_paths(&prefix) {
+        assert!(!path.exists(), "{} must be gone", path.display());
+    }
+
+    let second = scratch.run_uninstall(&["--prefix", &prefix.display().to_string()]);
+    let report = stdout(&second);
+    assert!(second.status.success(), "{report}\n{}", stderr(&second));
+    assert!(
+        report.contains(&format!("no estaba: {}", link.display())),
+        "a second run says the link was already gone:\n{report}"
+    );
+}
+
+#[test]
+fn a_shell_that_refuses_the_disable_does_not_keep_the_uninstall_from_finishing() {
+    // Red environment: propagate the shell's failure and an uninstall that has
+    // already deleted the binary reports a failure because a shell would not
+    // update its own configuration; swallow it silently and the user is left
+    // looking for a helmet that is still in the bar, with no sentence about it.
+    let scratch = Scratch::new("panel-refused");
+    let prefix = scratch.join("prefix");
+    let link = panel_link(&prefix);
+    fs::create_dir_all(link.parent().expect("the plugin directory"))
+        .expect("create the plugin directory");
+    std::os::unix::fs::symlink(
+        repository().join("packaging/omarchy-plugin/mando-panel"),
+        &link,
+    )
+    .expect("link the plugin, as the installer does");
+    shell(&scratch, 1);
+
+    let output = scratch.run_uninstall(&["--prefix", &prefix.display().to_string()]);
+    let report = stdout(&output);
+    assert!(
+        output.status.success(),
+        "the link is gone, which is what this command promised:\n{report}\n{}",
+        stderr(&output)
+    );
+    assert!(!link.exists(), "{report}");
+    assert!(
+        report.contains("no ha aceptado"),
+        "the refusal must be said out loud, with what is left behind:\n{report}"
+    );
+}
+
+#[test]
+fn an_uninstall_without_omarchy_removes_the_link_and_asks_nothing() {
+    // Red environment: run the shell's command without asking whether it exists
+    // and an uninstall on a machine that never had Omarchy dies on «command not
+    // found» with the plugin still linked.
+    let scratch = Scratch::new("panel-no-shell");
+    let prefix = scratch.join("prefix");
+    let link = panel_link(&prefix);
+    fs::create_dir_all(link.parent().expect("the plugin directory"))
+        .expect("create the plugin directory");
+    std::os::unix::fs::symlink(
+        repository().join("packaging/omarchy-plugin/mando-panel"),
+        &link,
+    )
+    .expect("link the plugin, as the installer does");
+
+    // A `PATH` with no `omarchy` anywhere: the fake directory is empty and the
+    // machine's own PATH, which has one, is not used.
+    let output = scratch
+        .command()
+        .env("PATH", scratch.join("bin"))
+        .arg("uninstall")
+        .args(["--prefix", &prefix.display().to_string()])
+        .output()
+        .expect("the uninstall must run");
+    let report = stdout(&output);
+    assert!(output.status.success(), "{report}\n{}", stderr(&output));
+    assert!(
+        !link.exists(),
+        "the link is removed without a shell:\n{report}"
+    );
+    assert!(
+        report.contains("no hay «omarchy»"),
+        "the summary must say the shell was not there and what that means:\n{report}"
+    );
+}
+
+/// The plugin the installer unpacks when it comes from the release, in a staged
+/// tree. It is a directory, which is why it needs a rule of its own.
+fn panel_copy(prefix: &Path) -> PathBuf {
+    prefix.join("share/mando/mando-panel")
+}
+
+/// The copy as `install.sh` leaves it: a plugin folder with something inside a
+/// subdirectory, so "removed with its contents" is observable.
+fn unpack_panel_copy(prefix: &Path) {
+    let copy = panel_copy(prefix);
+    write_file(
+        &copy.join("manifest.json"),
+        "{\"schemaVersion\": 1, \"id\": \"mando.panel\"}\n",
+        0o644,
+    );
+    write_file(&copy.join("Panel.qml"), "import QtQuick\n", 0o644);
+    write_file(&copy.join("i18n/es.json"), "{}\n", 0o644);
+}
+
+#[test]
+fn the_unpacked_panel_copy_goes_with_its_contents_and_the_summary_names_it() {
+    // Red environment: leave it behind and a machine that installed from the
+    // release keeps a plugin folder nobody owns after the uninstall says it undid
+    // everything; remove it as a file and the directory survives with its
+    // contents; remove `share/mando` instead and the sibling of a foreign program
+    // goes with it. The copy is a tree, so it is the one target that has to be
+    // removed recursively — and the only one.
+    let scratch = Scratch::new("panel-copy");
+    let prefix = scratch.join("prefix");
+    staged_install(&scratch, &prefix);
+    unpack_panel_copy(&prefix);
+    let copy = panel_copy(&prefix);
+    let sibling = copy
+        .parent()
+        .expect("the directory the installer unpacks into")
+        .join("otra-cosa");
+    write_file(&sibling, "no tocar\n", 0o644);
+
+    let plan = scratch.run_uninstall(&["--prefix", &prefix.display().to_string(), "--dry-run"]);
+    let report = stdout(&plan);
+    assert!(plan.status.success(), "{report}\n{}", stderr(&plan));
+    assert!(
+        report.contains(&copy.display().to_string()),
+        "the plan must name the copy it would remove:\n{report}"
+    );
+    assert!(
+        report.contains("con todo su contenido"),
+        "the plan must say the copy goes with its contents:\n{report}"
+    );
+    assert!(
+        copy.join("manifest.json").is_file(),
+        "a dry run removes nothing:\n{report}"
+    );
+
+    let output = scratch.run_uninstall(&["--prefix", &prefix.display().to_string()]);
+    let report = stdout(&output);
+    assert!(output.status.success(), "{report}\n{}", stderr(&output));
+    assert!(
+        !copy.exists(),
+        "the copy must be gone, contents and all:\n{report}"
+    );
+    assert!(
+        report.contains(&format!("borrado: {}", copy.display())),
+        "the summary must list the copy among what it removed:\n{report}"
+    );
+    assert_eq!(
+        fs::read_to_string(&sibling).expect("a sibling is none of our business"),
+        "no tocar\n",
+        "only the copy may be removed, never the directory it lives in"
+    );
+
+    let second = scratch.run_uninstall(&["--prefix", &prefix.display().to_string()]);
+    let report = stdout(&second);
+    assert!(second.status.success(), "{report}\n{}", stderr(&second));
+    assert!(
+        report.contains(&format!("no estaba: {}", copy.display())),
+        "a second run says the copy was already gone:\n{report}"
+    );
+}
+
+#[test]
+fn the_layout_catalogue_next_to_the_copy_is_the_users_and_survives() {
+    // Red environment: remove `…/mando` instead of `…/mando/mando-panel` and every
+    // layout the user created goes with the plugin they never asked to lose. The
+    // two are siblings under the same directory, which is exactly why the fence
+    // is about a path, not about a tree that happens to contain something.
+    let scratch = Scratch::new("panel-copy-layouts");
+    // `--prefix` and `XDG_DATA_HOME` chosen so the copy and the catalogue land in
+    // the same `share/mando`, as they do on a real machine under
+    // `~/.local/share/mando`.
+    let prefix = scratch.join("raiz");
+    staged_install(&scratch, &prefix);
+    let data = prefix.join("share");
+    unpack_panel_copy(&prefix);
+    let copy = panel_copy(&prefix);
+    let layouts = data.join("mando/layouts");
+    write_file(&layouts.join("mio.json"), "{\"mio\": true}\n", 0o644);
+    // A layout the user shared, and the icon the tray published: neither is the
+    // installer's.
+    let icon = data.join("icons/hicolor/scalable/apps/mando-symbolic.svg");
+    write_file(&icon, "<svg/>\n", 0o644);
+
+    let output = scratch
+        .command()
+        .env("XDG_DATA_HOME", &data)
+        .arg("uninstall")
+        .args(["--prefix", &prefix.display().to_string()])
+        .output()
+        .expect("the uninstall must run");
+    let report = stdout(&output);
+    assert!(output.status.success(), "{report}\n{}", stderr(&output));
+    assert!(!copy.exists(), "the copy must be gone:\n{report}");
+    assert_eq!(
+        fs::read_to_string(layouts.join("mio.json")).expect("the layout survives"),
+        "{\"mio\": true}\n",
+        "the layouts the user created are theirs, not the installer's"
+    );
+    assert!(
+        data.join("mando").is_dir(),
+        "the directory the copy lived in may not be removed as a whole:\n{report}"
+    );
+    assert_eq!(
+        fs::read_to_string(&icon).expect("the tray's icon survives"),
+        "<svg/>\n",
+        "nothing of the user's data directory goes with the panel"
+    );
+    assert!(
+        report.contains(&format!("conservado: {}", layouts.display())),
+        "the summary must say the catalogue was kept:\n{report}"
+    );
+
+    let second = scratch
+        .command()
+        .env("XDG_DATA_HOME", &data)
+        .arg("uninstall")
+        .args(["--prefix", &prefix.display().to_string()])
+        .output()
+        .expect("the second uninstall must run");
+    assert!(second.status.success(), "{}", stdout(&second));
+
+    // And the system path is the one the docs name: with no `XDG_DATA_HOME` it is
+    // `~/.local/share/mando/mando-panel`, which the dry run has to print.
+    let system = scratch
+        .command()
+        .env_remove("XDG_DATA_HOME")
+        .arg("uninstall")
+        .arg("--dry-run")
+        .output()
+        .expect("the dry run must run");
+    let report = stdout(&system);
+    assert!(system.status.success(), "{report}\n{}", stderr(&system));
+    assert!(
+        report.contains(
+            &scratch
+                .join("home/.local/share/mando/mando-panel")
+                .display()
+                .to_string()
+        ),
+        "the system copy lives under the data home, and the plan must name it:\n{report}"
+    );
+    // With the variable set, that is the directory the copy is looked for in.
+    let data_home = scratch
+        .command()
+        .arg("uninstall")
+        .arg("--dry-run")
+        .output()
+        .expect("the dry run must run");
+    assert!(
+        stdout(&data_home).contains(&scratch.join("data/mando/mando-panel").display().to_string()),
+        "`XDG_DATA_HOME` decides where the copy is:\n{}",
+        stdout(&data_home)
+    );
+}
+
+#[test]
+fn a_symlink_where_the_copy_goes_is_refused_and_not_followed() {
+    // Red environment: follow the link and a recursive delete removes the tree it
+    // points at — the one thing a maintenance command must never do — and blaming
+    // the link on something else leaves the user with a plugin folder that comes
+    // back after every install. It is refused, said out loud, and the run is not
+    // complete while it is there.
+    let scratch = Scratch::new("panel-copy-link");
+    let prefix = scratch.join("prefix");
+    staged_install(&scratch, &prefix);
+    let precious = scratch.join("precioso");
+    write_file(&precious.join("tesoro.txt"), "no se toca\n", 0o644);
+    let copy = panel_copy(&prefix);
+    fs::create_dir_all(copy.parent().expect("the directory to unpack into"))
+        .expect("create the installer's directory");
+    std::os::unix::fs::symlink(&precious, &copy).expect("a link in the copy's place");
+
+    let output = scratch.run_uninstall(&["--prefix", &prefix.display().to_string()]);
+    let report = format!("{}{}", stdout(&output), stderr(&output));
+    assert!(
+        !output.status.success(),
+        "a link where the copy goes is refused, so the run is not complete:\n{report}"
+    );
+    assert!(
+        report.contains(&format!("no se ha borrado: {}", copy.display())),
+        "the refusal must name what it did not remove:\n{report}"
+    );
+    assert_eq!(
+        fs::read_to_string(precious.join("tesoro.txt")).expect("the link's target is untouched"),
+        "no se toca\n",
+        "a recursive delete must never leave our tree through a link"
+    );
+    assert!(
+        copy.symlink_metadata().is_ok(),
+        "the link is left where it is:\n{report}"
+    );
+    for path in installed_paths(&prefix) {
+        assert!(
+            !path.exists(),
+            "the rest of the uninstall still finishes: {} must be gone",
+            path.display()
+        );
+    }
+}

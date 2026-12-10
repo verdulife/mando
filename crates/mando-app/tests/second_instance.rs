@@ -194,8 +194,11 @@ fn a_port_taken_by_another_program_keeps_the_error_it_always_printed() {
     // turns a port held by something else into a polite exit 0, and the user
     // never learns that the port is someone else's.
     let session = Session::new("someone-else");
-    let port = free_port();
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).expect("hold the port");
+    // Bound once, on a port the kernel chooses: asking for a free port and binding it
+    // afterwards is a race this machine loses about one run in four, and it is the
+    // test — not the binary — that would then fail with `AddrInUse`.
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("hold the port");
+    let port = listener.local_addr().expect("the held port").port();
     listener
         .set_nonblocking(true)
         .expect("poll the fake server");

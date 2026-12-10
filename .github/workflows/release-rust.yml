@@ -1,6 +1,8 @@
-# Release of the Rust/Linux line: one static musl binary, two published
-# artifacts (`mando-installer.sh` and `mando.AppImage`) plus the raw binary and
-# its `SHA256SUMS` so the installer can verify what it downloads.
+# Release of the Rust/Linux line: one static musl binary, four published
+# artifacts (`mando-installer.sh`, `mando.AppImage`, `mando-panel.tar.gz` — the
+# Omarchy bar panel, because the installer is one file and cannot carry it — plus
+# the raw binary) and their `SHA256SUMS`, so the installer can verify what it
+# downloads.
 #
 # The frozen Bun app keeps its own workflow in `release.yml`; that file is not
 # touched. Both workflows attach files to the same GitHub release.
@@ -137,10 +139,18 @@ jobs:
         run: |
           scripts/bake-installer.sh --version "$MANDO_TAG" --output dist/mando-installer.sh
 
+      - name: Package the bar panel
+        # The published installer is one file and cannot carry a folder of QML and
+        # Python, so the Omarchy panel travels as its own asset and `install.sh`
+        # downloads it from the release it is installing from. The recipe is the
+        # script the suite runs, not a copy of it here.
+        run: |
+          scripts/build-panel-package.sh --output dist/mando-panel.tar.gz
+
       - name: Generate SHA256SUMS
         run: |
           cd dist
-          sha256sum mando-x86_64 mando.AppImage mando-installer.sh > SHA256SUMS
+          sha256sum mando-x86_64 mando.AppImage mando-installer.sh mando-panel.tar.gz > SHA256SUMS
           cat SHA256SUMS
           sha256sum --check --strict SHA256SUMS
 
@@ -155,6 +165,7 @@ jobs:
             dist/mando-installer.sh
             dist/mando.AppImage
             dist/mando-x86_64
+            dist/mando-panel.tar.gz
             dist/SHA256SUMS
           if-no-files-found: error
 
@@ -163,11 +174,13 @@ jobs:
         uses: actions/attest-build-provenance@v2
         with:
           # Every file the release publishes, SHA256SUMS included: it is what the
-          # installer verifies the binary against, so it is part of the chain.
+          # installer verifies the binary and the panel against, so it is part of
+          # the chain.
           subject-path: |
             dist/mando-installer.sh
             dist/mando.AppImage
             dist/mando-x86_64
+            dist/mando-panel.tar.gz
             dist/SHA256SUMS
 
       - name: Publish the release assets
@@ -180,6 +193,7 @@ jobs:
             dist/mando-installer.sh
             dist/mando.AppImage
             dist/mando-x86_64
+            dist/mando-panel.tar.gz
             dist/SHA256SUMS
           # A missing or renamed artifact must fail the release instead of
           # publishing the rest of it.

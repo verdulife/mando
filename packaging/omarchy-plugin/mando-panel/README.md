@@ -22,9 +22,10 @@ copy of the layout catalogue and no list of devices.
 
 ## Install
 
-**This is a manual step for now.** Mando's installer writes four paths, and
-`mando uninstall` removes exactly those; the plugin is not one of them yet, so
-linking it is done by hand and nothing here depends on the installer:
+**The installer does it.** `install.sh` links the plugin into
+`~/.config/omarchy/plugins/mando-panel`, asks the shell to rescan its plugins and
+enables it through the shell's own command — the same three steps below, run for
+you:
 
 ```bash
 ln -sfn "$PWD/packaging/omarchy-plugin/mando-panel" ~/.config/omarchy/plugins/mando-panel
@@ -32,10 +33,68 @@ omarchy-shell shell rescanPlugins
 omarchy plugin enable mando.panel --before omarchy.clock
 ```
 
-The link is what keeps the plugin in step with this checkout: saving a file under
-the plugin's own folder reloads it on the bar. `omarchy plugin validate
-packaging/omarchy-plugin/mando-panel` is the check the shell runs at load time, and
-`omarchy plugin disable mando.panel` undoes the enable.
+Where the plugin comes from depends on which installer is running. From a copy of
+this checkout the installer finds it beside itself
+(`packaging/omarchy-plugin/mando-panel`, or `MANDO_PANEL_SOURCE`), links it, and
+the link is what keeps the plugin in step with the checkout: saving a file under
+the plugin's own folder reloads it on the bar. The published
+`mando-installer.sh` is a single file and cannot carry a folder of QML, Python and
+JSON, so the release also publishes `mando-panel.tar.gz`, built from this folder
+by `scripts/build-panel-package.sh`; a downloaded installer fetches it from the
+release it is installing from and verifies it against that release's
+`SHA256SUMS` before unpacking a byte, then installs the unpacked copy at
+`~/.local/share/mando/mando-panel` (under `--prefix`, `DIR/share/mando/mando-panel`)
+and links that. The copy is outside the installer's temporary directory on
+purpose: that directory is deleted on exit, and a link to a deleted plugin leaves
+the bar drawing a broken one.
+
+The installer only does any of this when Omarchy is really there — its plugin
+directory *and* the `omarchy` command. On a machine without Omarchy it says one
+line, downloads nothing at all and installs nothing of this; the server and its
+tray work without the panel. A release without the asset, or an asset whose
+SHA-256 does not match the sums, is not a failed installation either: it is one
+sentence, no panel, and the tray as the only icon. Nothing unverified ever reaches
+the shell.
+
+If the shell does not accept the enable, the installation is not a failure: the
+plugin stays linked and the tray icon stays on, so the bar is never left with no
+icon at all. The same command above puts it in the bar once the shell agrees.
+
+`omarchy plugin validate packaging/omarchy-plugin/mando-panel` is the check the
+shell runs at load time, and `omarchy plugin disable mando.panel` takes it out of
+the bar.
+
+## Uninstall
+
+`mando uninstall` asks the shell to stop drawing the plugin (`omarchy plugin
+disable mando.panel`, run only when the link is really there) and then removes
+`~/.config/omarchy/plugins/mando-panel` and, when the installer unpacked the
+plugin from the release, the copy it left at
+`~/.local/share/mando/mando-panel` — with its contents, because it is a folder. It
+touches no other plugin, and on a machine where this one was never installed it
+says so and continues. An install from a checkout leaves nothing behind beyond
+the link, because the plugin is one link into it. The copy is the only directory
+this command ever removes: the fence is that exact path, so `~/.local/share/mando`
+and the layouts catalogue inside it are never touched, and a symlink where the
+copy should be is refused rather than followed.
+
+## One icon, and why the installer decides it
+
+The bar draws a helmet for this panel and the server's `StatusNotifierItem` draws
+the same helmet. With both, the bar shows two Mando icons, each answering one
+button — which is exactly the "broken tray" report that reached this plugin. So
+an installation whose panel the shell accepted writes `Exec="<mando>" serve
+--no-tray` into `~/.config/autostart/mando.desktop`, and the server it starts at
+login has no tray to duplicate.
+
+The decision lives in `install.sh` because it is the only actor that knows both
+facts it depends on: whether Omarchy is installed and whether the shell accepted
+the plugin. A server that looked for this link at start would turn its tray off on
+a machine where the shell refused the plugin — or where a link survived an older
+install — and leave it with no icon at all; and the panel cannot decide, because
+it is a client of a server that has already chosen by the time the panel loads.
+`serve --no-tray` (or `MANDO_NO_TRAY=1`) is still the explicit override, for a
+shell the installer does not manage.
 
 The plugin id is `mando.panel`. Omarchy reserves the `omarchy.` prefix for its own
 plugins, so this one is namespaced under the product, and the folder is named
@@ -230,6 +289,18 @@ foreground, with no `WARN` or `ERROR` from the plugin. Its right click **has not
 been clicked on a live bar**: the menu's rows and what they ask for are covered by
 the harness, but the popup window's own anchoring, its outside-click grab and the
 way it sits next to the panel were not seen by a person. Nothing checks it against
-a real phone either, and it has not been through an install: nothing in
-`install.sh` or `mando uninstall` knows about it, and it is not in any release
-artifact.
+a real phone either.
+
+The install path is covered where it can be without a second machine:
+`crates/mando-app/tests/installer.rs` stubs `omarchy`, Omarchy's plugin
+directory, `curl` and a release of its own, and asserts the link, the enable, the
+`--no-tray` entry, a refused enable, the absence of Omarchy (and of any download
+on such a machine), a release that does not carry the asset, and an asset whose
+checksum does not match; `crates/mando-app/tests/uninstall.rs` asserts that the
+link goes, the shell is asked to drop it, that the unpacked copy goes with its
+contents while the layouts catalogue beside it survives, and that a symlink in the
+copy's place is refused and never followed; and
+`crates/mando-app/tests/release.rs` pins the asset's name across the workflow, the
+packaging script, `SHA256SUMS` and `install.sh`, and checks that the tarball really
+carries this folder. What no test can see is a real Omarchy bar picking the plugin
+up after the rescan, or a real `workflow_dispatch` run publishing the asset.

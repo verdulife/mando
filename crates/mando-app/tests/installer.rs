@@ -155,9 +155,14 @@ fn run_installer(scratch: &Scratch, args: &[&str]) -> Output {
 
 /// [`run_installer`] with extra environment variables.
 fn run_installer_env(scratch: &Scratch, args: &[&str], envs: &[(&str, &str)]) -> Output {
+    run_at(&installer(), scratch, args, envs)
+}
+
+/// Runs any copy of the installer (the published one, for instance).
+fn run_at(script: &Path, scratch: &Scratch, args: &[&str], envs: &[(&str, &str)]) -> Output {
     let mut command = scratch.between();
     command
-        .arg(installer())
+        .arg(script)
         .args(args)
         .env("TMPDIR", scratch.join("tmp"))
         .current_dir(&scratch.root);
@@ -221,6 +226,98 @@ fn fake_binary(scratch: &Scratch, body: &str) -> (PathBuf, PathBuf) {
     (binary, sums)
 }
 
+/// A `SHA256SUMS` that covers the files a run can verify, keyed by asset name.
+fn sums_covering(scratch: &Scratch, entries: &[(&Path, &str)]) -> PathBuf {
+    let sums = scratch.join("SHA256SUMS");
+    let mut text = String::new();
+    for (path, name) in entries {
+        text.push_str(&sha256_of(path));
+        text.push_str("  ");
+        text.push_str(name);
+        text.push('\n');
+    }
+    write_file(&sums, &text, 0o644);
+    sums
+}
+
+/// `install.sh` copied somewhere else, which is what the published single file
+/// looks like: no `packaging/` beside it, so its panel has to come from the
+/// release it installs from.
+fn published_installer(scratch: &Scratch, relative: &str) -> PathBuf {
+    let target = scratch.join(relative);
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).expect("create the published installer's directory");
+    }
+    fs::copy(installer(), &target).expect("copy install.sh");
+    target
+}
+
+/// A stand-in release: `curl` serves these files by name, and 404s the rest.
+fn stub_release(scratch: &Scratch) -> PathBuf {
+    let release = scratch.join("release");
+    fs::create_dir_all(&release).expect("create the stub release directory");
+    release
+}
+
+/// The panel asset, built by the script the release runs.
+fn panel_artifact(scratch: &Scratch, release: &Path) -> PathBuf {
+    let output = release.join("mando-panel.tar.gz");
+    let result = Command::new(bash())
+        .arg(repository().join("scripts/build-panel-package.sh"))
+        .arg("--output")
+        .arg(&output)
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("LC_ALL", "C.UTF-8")
+        .current_dir(scratch.root.display().to_string())
+        .output()
+        .expect("scripts/build-panel-package.sh must run");
+    assert!(
+        result.status.success(),
+        "the panel package must build: {} {}",
+        stdout(&result),
+        stderr(&result)
+    );
+    assert!(output.is_file(), "the build must leave the asset behind");
+    output
+}
+
+/// A fake `curl` that serves the stub release by URL and records every request.
+///
+/// It answers `404` for a name the release does not carry, so an installer that
+/// asks for the wrong asset is observed asking for it, not silently served.
+fn serving_curl(scratch: &Scratch, release: &Path) {
+    let body = SERVING_CURL
+        .replace("@LOG@", &scratch.join("curl.log").display().to_string())
+        .replace("@RELEASE@", &release.display().to_string());
+    scratch.fake_with("curl", &body);
+}
+
+const SERVING_CURL: &str = r#"#!/bin/sh
+printf '%s\n' "$*" >> @LOG@
+url=""
+out=""
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --output)
+            [ "$#" -ge 2 ] || exit 22
+            out="$2"
+            shift 2
+            ;;
+        http://* | https://*)
+            url="$1"
+            shift
+            ;;
+        *) shift ;;
+    esac
+done
+[ -n "$url" ] || exit 22
+[ -n "$out" ] || exit 22
+name="${url##*/}"
+[ -f "@RELEASE@/$name" ] || exit 22
+cp -- "@RELEASE@/$name" "$out"
+"#;
+
 /// The arguments of a staged installation into `prefix`.
 fn staged_args(prefix: &Path, binary: &Path, sums: &Path) -> Vec<String> {
     vec![
@@ -275,6 +372,22 @@ fn snapshot(root: &Path) -> BTreeMap<PathBuf, (Vec<u8>, u32)> {
         }
     }
     files
+}
+
+/// Copies a directory tree, so a test can add to the copy without touching the
+/// checkout it came from.
+fn copy_tree(source: &Path, destination: &Path) {
+    fs::create_dir_all(destination).expect("create the copy");
+    for entry in fs::read_dir(source).expect("read the source directory") {
+        let entry = entry.expect("a directory entry");
+        let path = entry.path();
+        let target = destination.join(entry.file_name());
+        if path.is_dir() {
+            copy_tree(&path, &target);
+        } else {
+            fs::copy(&path, &target).expect("copy the file");
+        }
+    }
 }
 
 fn assert_installed_tree(prefix: &Path, source: &Path) {
@@ -1179,5 +1292,607 @@ fn the_installer_opens_the_port_the_server_serves_on() {
     assert!(
         script.contains(&expected),
         "install.sh must open the port the server serves on; expected a line `{expected}`"
+    );
+}
+
+/// A shell that answers `omarchy` and `omarchy-shell` questions, and records them.
+///
+/// `enable_status` is what `omarchy plugin enable` answers: `0` is a shell that
+/// took the plugin, and any other value is one that refused it. The plugin
+/// *directory* is what says Omarchy is installed, so a test that wants "the
+/// command without the desktop" leaves it out and still stubs this.
+fn omarchy(scratch: &Scratch, enable_status: i32) {
+    let log = scratch.join("omarchy.log");
+    write_file(
+        &scratch.join("bin/omarchy-shell"),
+        &format!(
+            "#!/bin/sh\nprintf 'omarchy-shell %s\\n' \"$*\" >> {log}\nexit 0\n",
+            log = log.display()
+        ),
+        0o755,
+    );
+    write_file(
+        &scratch.join("bin/omarchy"),
+        &format!(
+            "#!/bin/sh\nprintf 'omarchy %s\\n' \"$*\" >> {log}\n\
+             case \"$*\" in\n  *enable*) exit {enable_status} ;;\nesac\nexit 0\n",
+            log = log.display()
+        ),
+        0o755,
+    );
+}
+
+/// Omarchy's plugin directory, which is half of what "Omarchy is installed" means.
+fn omarchy_plugins(scratch: &Scratch) -> PathBuf {
+    let directory = scratch.join("config/omarchy/plugins");
+    fs::create_dir_all(&directory).expect("create Omarchy's plugin directory");
+    directory
+}
+
+#[test]
+fn the_panel_is_linked_and_enabled_when_omarchy_is_there() {
+    // Red environment: stop linking the plugin and a fresh install on Omarchy is
+    // the bar with no helmet and a manual step nobody performs; link it without
+    // enabling it and the shell never loads a plugin that is on disk; leave the
+    // tray on and the same bar carries two Mando icons, each answering one button.
+    let scratch = Scratch::new("panel");
+    scratch.prepare();
+    let plugins = omarchy_plugins(&scratch);
+    omarchy(&scratch, 0);
+    let (binary, sums) = fake_binary(&scratch, "#!/bin/sh\nexit 0\n");
+    let prefix = scratch.join("prefix");
+    let args = staged_args(&prefix, &binary, &sums);
+
+    let output = run_installer(&scratch, &as_args(&args));
+    let report = stdout(&output);
+    assert!(output.status.success(), "{report}\n{}", stderr(&output));
+
+    // The link is what keeps the panel in step with this checkout, and a staged
+    // install writes it under its own prefix instead of the caller's home.
+    let link = prefix.join("etc/omarchy/plugins/mando-panel");
+    assert_eq!(
+        fs::read_link(&link).expect("the panel must be a symlink"),
+        repository().join("packaging/omarchy-plugin/mando-panel"),
+        "the link must point at the plugin this checkout carries"
+    );
+    assert_eq!(
+        snapshot(&scratch.join("home")).len(),
+        0,
+        "a staged install must not write into the real home"
+    );
+    assert!(
+        plugins.is_dir(),
+        "the test's own Omarchy directory survives"
+    );
+
+    let log = fs::read_to_string(scratch.join("omarchy.log")).expect("the shell must be asked");
+    assert!(
+        log.contains("omarchy plugin enable mando.panel --before omarchy.clock"),
+        "the plugin must be enabled through the shell's own command:\n{log}"
+    );
+    assert!(
+        log.contains("omarchy-shell shell rescanPlugins"),
+        "the shell must be told to look at the new link:\n{log}"
+    );
+
+    // One icon, by construction: the entry that starts the server at login is the
+    // one that turns the tray off.
+    let entry = fs::read_to_string(prefix.join("etc/xdg/autostart/mando.desktop"))
+        .expect("the autostart entry is installed");
+    assert!(
+        entry.contains("serve --no-tray"),
+        "the entry that starts a Mando who has a panel must not draw a second icon:\n{entry}"
+    );
+    assert!(
+        report.contains("sustituye al icono de la bandeja"),
+        "the summary must say the bar carries one icon and which one:\n{report}"
+    );
+}
+
+#[test]
+fn a_machine_without_omarchy_gets_no_panel_and_keeps_its_tray() {
+    // Red environment: deciding on the `omarchy` command alone — or not asking at
+    // all — installs a plugin into a shell that is not there and, worse, turns the
+    // tray off for a machine that then has no icon anywhere.
+    let scratch = Scratch::new("panel-absent");
+    scratch.prepare();
+    // The command is there and the desktop is not: half of the signal is not enough.
+    omarchy(&scratch, 0);
+    let (binary, sums) = fake_binary(&scratch, "#!/bin/sh\nexit 0\n");
+    let prefix = scratch.join("prefix");
+    let args = staged_args(&prefix, &binary, &sums);
+
+    let output = run_installer(&scratch, &as_args(&args));
+    let report = stdout(&output);
+    assert!(output.status.success(), "{report}\n{}", stderr(&output));
+
+    assert!(
+        !prefix.join("etc/omarchy").exists(),
+        "nothing of the panel may be installed on a machine with no Omarchy"
+    );
+    assert!(
+        !scratch.join("omarchy.log").exists(),
+        "a shell that is not installed must not be asked anything"
+    );
+    let entry = fs::read_to_string(prefix.join("etc/xdg/autostart/mando.desktop"))
+        .expect("the autostart entry is installed");
+    assert!(
+        !entry.contains("--no-tray"),
+        "without a panel the tray is the only icon Mando has:\n{entry}"
+    );
+    assert!(
+        report.contains("no hay Omarchy en este equipo"),
+        "one line, and the install continues:\n{report}"
+    );
+}
+
+#[test]
+fn a_rejected_enable_does_not_fail_the_installation_and_keeps_the_tray() {
+    // Red environment: let the refusal propagate (`set -e` on the shell's own
+    // command) and a shell that would not take the plugin fails an installation
+    // that already put the binary, the rule and the pad in place; write `--no-tray`
+    // anyway and that machine is left with no icon at all, because the tray is off
+    // and the plugin never loaded.
+    let scratch = Scratch::new("panel-refused");
+    scratch.prepare();
+    omarchy_plugins(&scratch);
+    omarchy(&scratch, 1);
+    let (binary, sums) = fake_binary(&scratch, "#!/bin/sh\nexit 0\n");
+    let prefix = scratch.join("prefix");
+    let args = staged_args(&prefix, &binary, &sums);
+
+    let output = run_installer(&scratch, &as_args(&args));
+    let report = format!("{}{}", stdout(&output), stderr(&output));
+    assert!(
+        output.status.success(),
+        "a refused enable is not a failed installation:\n{report}"
+    );
+    assert!(
+        stdout(&output).contains("Prueba funcional superada."),
+        "{report}"
+    );
+    assert!(
+        prefix.join("etc/omarchy/plugins/mando-panel").exists(),
+        "the link itself was made and stays:\n{report}"
+    );
+    let entry = fs::read_to_string(prefix.join("etc/xdg/autostart/mando.desktop"))
+        .expect("the autostart entry is installed");
+    assert!(
+        !entry.contains("--no-tray"),
+        "a plugin the shell did not load is not a reason to leave the bar empty:\n{entry}"
+    );
+    assert!(
+        report.contains("no ha aceptado"),
+        "the refusal must be said out loud, with what it costs:\n{report}"
+    );
+}
+
+#[test]
+fn the_dry_run_of_a_machine_with_omarchy_plans_one_icon() {
+    // Red environment: keep the panel in the plugin's own README instead of the
+    // plan and the user who runs `--dry-run` on Omarchy sees an installer that
+    // knows nothing about the bar; announce the plan without the `--no-tray` line
+    // and the plan describes the two-icon machine this task removes.
+    let scratch = Scratch::new("panel-plan");
+    scratch.prepare();
+    omarchy_plugins(&scratch);
+    omarchy(&scratch, 0);
+    for name in [
+        "pkexec", "sudo", "udevadm", "modprobe", "curl", "wget", "ufw",
+    ] {
+        scratch.fake(name);
+    }
+
+    let output = run_installer(&scratch, &["--dry-run", "--version", "v9.9.9"]);
+    let report = stdout(&output);
+    assert!(output.status.success(), "{report}\n{}", stderr(&output));
+
+    let link = scratch.join("config/omarchy/plugins/mando-panel");
+    assert!(
+        report.contains(&link.display().to_string()),
+        "the plan must name the link a real run would write:\n{report}"
+    );
+    assert!(
+        report.contains("omarchy plugin enable mando.panel"),
+        "the plan must name the command that puts it in the bar:\n{report}"
+    );
+    assert!(
+        report.contains("arranca con «--no-tray»"),
+        "the plan must say the login entry starts a Mando with one icon:\n{report}"
+    );
+    assert!(
+        !scratch.join("omarchy.log").exists(),
+        "the dry run asked the shell something: {}",
+        fs::read_to_string(scratch.join("omarchy.log")).unwrap_or_default()
+    );
+    assert!(
+        !link.exists() && !scratch.join("config/autostart").exists(),
+        "the dry run wrote something"
+    );
+}
+
+#[test]
+fn the_published_installer_fetches_and_verifies_the_panel_artifact() {
+    // Red environment: the published `mando-installer.sh` is one file and carries
+    // no plugin, so without this asset the only panel a downloaded installer can
+    // offer is the sentence saying it has none. Fetch it from somewhere other than
+    // the release it installs from, skip the checksum, or leave the extracted copy
+    // in the installer's temporary directory (which its trap deletes on exit) and
+    // the bar is left pointing at a plugin that does not exist a second later.
+    let scratch = Scratch::new("panel-artifact");
+    scratch.prepare();
+    omarchy_plugins(&scratch);
+    omarchy(&scratch, 0);
+    let release = stub_release(&scratch);
+    let artifact = panel_artifact(&scratch, &release);
+    serving_curl(&scratch, &release);
+    let (binary, _) = fake_binary(&scratch, "#!/bin/sh\nexit 0\n");
+    let sums = sums_covering(
+        &scratch,
+        &[(&binary, "mando-x86_64"), (&artifact, "mando-panel.tar.gz")],
+    );
+    let published = published_installer(&scratch, "published/mando-installer.sh");
+    let prefix = scratch.join("prefix");
+    let args = staged_args(&prefix, &binary, &sums);
+
+    let output = run_at(&published, &scratch, &as_args(&args), &[]);
+    let report = stdout(&output);
+    assert!(output.status.success(), "{report}\n{}", stderr(&output));
+
+    // The artifact comes from the release being installed, and it is the only
+    // thing fetched: the binary and the sums are the local ones the test passed.
+    let requests: Vec<String> = fs::read_to_string(scratch.join("curl.log"))
+        .expect("curl must be asked")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        requests.len(),
+        1,
+        "the panel is the only asset a published installer downloads here: {requests:?}"
+    );
+    assert!(
+        requests[0].ends_with("releases/download/v9.9.9/mando-panel.tar.gz"),
+        "the panel must come from the release being installed: {}",
+        requests[0]
+    );
+    assert!(
+        report.contains("SHA-256 correcto: mando-panel.tar.gz"),
+        "the artifact must be verified against SHA256SUMS:\n{report}"
+    );
+
+    // The link points at the plugin, not at an empty directory, and the plugin is
+    // still there when the installer has finished: its temporary directory is
+    // gone by then.
+    let link = prefix.join("etc/omarchy/plugins/mando-panel");
+    let target = fs::read_link(&link).expect("the panel must be a symlink");
+    assert!(
+        target.join("manifest.json").is_file() && target.join("Panel.qml").is_file(),
+        "the link must point at the extracted plugin, not at {}",
+        target.display()
+    );
+    assert!(
+        !target.starts_with(scratch.join("tmp")),
+        "the plugin may not live in the installer's temporary directory, which it deletes on exit: {}",
+        target.display()
+    );
+    assert_eq!(
+        fs::read(link.join("manifest.json")).expect("the plugin is readable through the link"),
+        fs::read(repository().join("packaging/omarchy-plugin/mando-panel/manifest.json"))
+            .expect("the checkout's plugin is readable"),
+        "the extracted copy must be the checkout's plugin"
+    );
+    assert!(
+        link.join("i18n/es.json").is_file() && link.join("mando_status.py").is_file(),
+        "the artifact must carry the whole plugin, not only its manifest"
+    );
+
+    // And the shell is asked to load it, which is what makes it a panel instead of
+    // a directory nobody looks at.
+    let shell = fs::read_to_string(scratch.join("omarchy.log")).expect("the shell must be asked");
+    assert!(
+        shell.contains("omarchy plugin enable mando.panel"),
+        "{shell}"
+    );
+    let entry = fs::read_to_string(prefix.join("etc/xdg/autostart/mando.desktop"))
+        .expect("the autostart entry is installed");
+    assert!(
+        entry.contains("serve --no-tray"),
+        "an accepted panel is the bar's only icon:\n{entry}"
+    );
+}
+
+#[test]
+fn a_machine_without_omarchy_never_downloads_the_panel() {
+    // Red environment: resolve the panel payload before asking whether Omarchy is
+    // there, and every installation on a machine with no shell pays for a download
+    // nobody will use — on the one step the user cannot cancel.
+    let scratch = Scratch::new("panel-no-download");
+    scratch.prepare();
+    let release = stub_release(&scratch);
+    let artifact = panel_artifact(&scratch, &release);
+    serving_curl(&scratch, &release);
+    let (binary, _) = fake_binary(&scratch, "#!/bin/sh\nexit 0\n");
+    let sums = sums_covering(
+        &scratch,
+        &[(&binary, "mando-x86_64"), (&artifact, "mando-panel.tar.gz")],
+    );
+    let published = published_installer(&scratch, "published/mando-installer.sh");
+    let prefix = scratch.join("prefix");
+    let args = staged_args(&prefix, &binary, &sums);
+
+    let output = run_at(&published, &scratch, &as_args(&args), &[]);
+    let report = stdout(&output);
+    assert!(output.status.success(), "{report}\n{}", stderr(&output));
+
+    assert!(
+        !scratch.join("curl.log").exists(),
+        "nothing may be downloaded on a machine with no Omarchy: {}",
+        fs::read_to_string(scratch.join("curl.log")).unwrap_or_default()
+    );
+    assert!(
+        report.contains("no hay Omarchy en este equipo"),
+        "one line says why there is no panel:\n{report}"
+    );
+    assert!(
+        !prefix.join("etc/omarchy").exists() && !prefix.join("share").exists(),
+        "nothing of the panel may be written on a machine with no Omarchy"
+    );
+    let entry = fs::read_to_string(prefix.join("etc/xdg/autostart/mando.desktop"))
+        .expect("the autostart entry is installed");
+    assert!(
+        !entry.contains("--no-tray"),
+        "the tray stays the only icon:\n{entry}"
+    );
+}
+
+#[test]
+fn a_panel_artifact_that_does_not_add_up_is_not_installed() {
+    // Red environment: treat the artifact like the binary and a corrupted panel
+    // file fails an installation that already put the binary and the udev rule in
+    // place; install it anyway and the bar runs code nobody verified. The shell
+    // must not even be told about a plugin that failed its checksum.
+    let scratch = Scratch::new("panel-checksum");
+    scratch.prepare();
+    omarchy_plugins(&scratch);
+    omarchy(&scratch, 0);
+    let release = stub_release(&scratch);
+    let artifact = panel_artifact(&scratch, &release);
+    serving_curl(&scratch, &release);
+    let (binary, _) = fake_binary(&scratch, "#!/bin/sh\nexit 0\n");
+    // The right shape, the wrong sum: 64 zeroes are a SHA-256 digest and not this
+    // file's.
+    let sums = scratch.join("SHA256SUMS");
+    write_file(
+        &sums,
+        &format!(
+            "{}  mando-x86_64\n{}  mando-panel.tar.gz\n",
+            sha256_of(&binary),
+            "0".repeat(64)
+        ),
+        0o644,
+    );
+    assert_ne!(sha256_of(&artifact), "0".repeat(64));
+    let published = published_installer(&scratch, "published/mando-installer.sh");
+    let prefix = scratch.join("prefix");
+    let args = staged_args(&prefix, &binary, &sums);
+
+    let output = run_at(&published, &scratch, &as_args(&args), &[]);
+    let report = format!("{}{}", stdout(&output), stderr(&output));
+    assert!(
+        output.status.success(),
+        "a panel that fails its checksum is not a failed installation:\n{report}"
+    );
+    assert!(
+        report.contains("no coincide") && report.contains("sin verificar"),
+        "the summary must say what was refused and why:\n{report}"
+    );
+    assert!(
+        !prefix.join("etc/omarchy").exists() && !prefix.join("share").exists(),
+        "nothing unverified may be installed:\n{report}"
+    );
+    assert!(
+        !scratch.join("omarchy.log").exists(),
+        "the shell must not be told about a plugin that failed its checksum"
+    );
+    let entry = fs::read_to_string(prefix.join("etc/xdg/autostart/mando.desktop"))
+        .expect("the autostart entry is installed");
+    assert!(
+        !entry.contains("--no-tray"),
+        "with no panel the tray is the only icon:\n{entry}"
+    );
+    assert!(
+        stdout(&output).contains("Prueba funcional superada."),
+        "the installation itself is complete:\n{report}"
+    );
+}
+
+#[test]
+fn a_release_without_the_panel_artifact_keeps_the_installation_working() {
+    // Red environment: `die` on a panel download moves a missing asset into "the
+    // release v0.2.0 does not exist", which is false, and leaves the user with no
+    // Mando at all because one optional file is not there.
+    let scratch = Scratch::new("panel-404");
+    scratch.prepare();
+    omarchy_plugins(&scratch);
+    omarchy(&scratch, 0);
+    // A release that carries no panel: the stub `curl` answers 22 for it.
+    let release = stub_release(&scratch);
+    serving_curl(&scratch, &release);
+    let (binary, _) = fake_binary(&scratch, "#!/bin/sh\nexit 0\n");
+    let sums = sums_covering(
+        &scratch,
+        &[(&binary, "mando-x86_64"), (&binary, "mando-panel.tar.gz")],
+    );
+    let published = published_installer(&scratch, "published/mando-installer.sh");
+    let prefix = scratch.join("prefix");
+    let args = staged_args(&prefix, &binary, &sums);
+
+    let output = run_at(&published, &scratch, &as_args(&args), &[]);
+    let report = format!("{}{}", stdout(&output), stderr(&output));
+    assert!(
+        output.status.success(),
+        "a missing artifact is not a failed installation:\n{report}"
+    );
+    assert!(
+        report.contains("no se pudo descargar") || report.contains("no trae"),
+        "one sentence says the panel is skipped:\n{report}"
+    );
+    assert!(
+        !prefix.join("etc/omarchy").exists() && !prefix.join("share").exists(),
+        "nothing of the panel may be installed:\n{report}"
+    );
+    let entry = fs::read_to_string(prefix.join("etc/xdg/autostart/mando.desktop"))
+        .expect("the autostart entry is installed");
+    assert!(
+        !entry.contains("--no-tray"),
+        "the tray stays the only icon:\n{entry}"
+    );
+}
+
+#[test]
+fn the_dry_run_plans_the_panel_download_of_a_published_installer() {
+    // Red environment: a plan that stops at the point where the plugin is not
+    // beside the script describes an installation nobody can preview, and the user
+    // who runs `--dry-run` on Omarchy reads that the panel will not be installed.
+    let scratch = Scratch::new("panel-plan-artifact");
+    scratch.prepare();
+    omarchy_plugins(&scratch);
+    omarchy(&scratch, 0);
+    let release = stub_release(&scratch);
+    panel_artifact(&scratch, &release);
+    serving_curl(&scratch, &release);
+    let published = published_installer(&scratch, "published/mando-installer.sh");
+
+    let output = run_at(
+        &published,
+        &scratch,
+        &["--dry-run", "--version", "v9.9.9"],
+        &[("XDG_DATA_HOME", &scratch.join("data").display().to_string())],
+    );
+    let report = stdout(&output);
+    assert!(output.status.success(), "{report}\n{}", stderr(&output));
+    assert!(
+        report.contains("releases/download/v9.9.9/mando-panel.tar.gz"),
+        "the plan must name the artifact it would download:\n{report}"
+    );
+    assert!(
+        report.contains(&scratch.join("data/mando/mando-panel").display().to_string()),
+        "the plan must name where the plugin would be unpacked:\n{report}"
+    );
+    assert!(
+        report.contains("omarchy plugin enable mando.panel"),
+        "the plan must name the command that puts it in the bar:\n{report}"
+    );
+    assert!(
+        !scratch.join("curl.log").exists(),
+        "the dry run downloaded something: {}",
+        fs::read_to_string(scratch.join("curl.log")).unwrap_or_default()
+    );
+    assert!(
+        !scratch.join("omarchy.log").exists()
+            && !scratch.join("data").exists()
+            && !scratch.join("config/omarchy/plugins/mando-panel").exists(),
+        "the dry run wrote something"
+    );
+}
+
+#[test]
+fn the_panel_source_variable_still_decides_which_plugin_is_linked() {
+    // Preserved behaviour: `MANDO_PANEL_SOURCE` is the documented override for a
+    // plugin that lives somewhere else. Now that a missing plugin means "download
+    // it from the release", an override that is ignored would silently install the
+    // published copy instead of the tree the user pointed at.
+    let scratch = Scratch::new("panel-source");
+    scratch.prepare();
+    omarchy_plugins(&scratch);
+    omarchy(&scratch, 0);
+    let release = stub_release(&scratch);
+    let artifact = panel_artifact(&scratch, &release);
+    serving_curl(&scratch, &release);
+    let (binary, _) = fake_binary(&scratch, "#!/bin/sh\nexit 0\n");
+    let sums = sums_covering(
+        &scratch,
+        &[(&binary, "mando-x86_64"), (&artifact, "mando-panel.tar.gz")],
+    );
+    // A copy of the plugin the user keeps somewhere else, with a file no tarball
+    // could contain: the link says which one was installed.
+    let source = scratch.join("mi-panel/mando-panel");
+    copy_tree(
+        &repository().join("packaging/omarchy-plugin/mando-panel"),
+        &source,
+    );
+    write_file(&source.join("marcador.txt"), "esta copia\n", 0o644);
+    let source_arg = source.display().to_string();
+    let published = published_installer(&scratch, "published/mando-installer.sh");
+    let prefix = scratch.join("prefix");
+    let args = staged_args(&prefix, &binary, &sums);
+
+    let output = run_at(
+        &published,
+        &scratch,
+        &as_args(&args),
+        &[("MANDO_PANEL_SOURCE", &source_arg)],
+    );
+    let report = stdout(&output);
+    assert!(output.status.success(), "{report}\n{}", stderr(&output));
+    assert_eq!(
+        fs::read_link(prefix.join("etc/omarchy/plugins/mando-panel"))
+            .expect("the panel must be a symlink"),
+        source,
+        "the override must win over the release's own copy"
+    );
+    assert!(
+        !scratch.join("curl.log").exists(),
+        "an override that exists must not download anything: {}",
+        fs::read_to_string(scratch.join("curl.log")).unwrap_or_default()
+    );
+}
+
+#[test]
+fn a_panel_source_that_does_not_exist_installs_nothing_and_downloads_nothing() {
+    // Red environment: fall back to the release when the variable names a missing
+    // folder. The user asked for one specific copy; installing another one from the
+    // network is not a fix, it is a surprise.
+    let scratch = Scratch::new("panel-source-missing");
+    scratch.prepare();
+    omarchy_plugins(&scratch);
+    omarchy(&scratch, 0);
+    let release = stub_release(&scratch);
+    let artifact = panel_artifact(&scratch, &release);
+    serving_curl(&scratch, &release);
+    let (binary, _) = fake_binary(&scratch, "#!/bin/sh\nexit 0\n");
+    let sums = sums_covering(
+        &scratch,
+        &[(&binary, "mando-x86_64"), (&artifact, "mando-panel.tar.gz")],
+    );
+    let published = published_installer(&scratch, "published/mando-installer.sh");
+    let prefix = scratch.join("prefix");
+    let args = staged_args(&prefix, &binary, &sums);
+    let missing = scratch.join("no-existe").display().to_string();
+
+    let output = run_at(
+        &published,
+        &scratch,
+        &as_args(&args),
+        &[("MANDO_PANEL_SOURCE", &missing)],
+    );
+    let report = stdout(&output);
+    assert!(
+        output.status.success(),
+        "a missing override is not a failed installation:\n{report}{}",
+        stderr(&output)
+    );
+    assert!(
+        report.contains("MANDO_PANEL_SOURCE"),
+        "the sentence must name the variable to fix:\n{report}"
+    );
+    assert!(
+        !scratch.join("curl.log").exists(),
+        "nothing may be downloaded when the override is what did not exist"
+    );
+    assert!(
+        !prefix.join("etc/omarchy").exists() && !prefix.join("share").exists(),
+        "nothing of the panel may be installed"
     );
 }

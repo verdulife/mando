@@ -728,11 +728,49 @@ Every way the server can be missing is a sentence rather than an empty box: abse
 no pad connected, an older server without the route (a `404` on `/api/clients`), an
 answer that is not the contract, and a `python3` that never ran.
 
-Nothing installs it. `install.sh` writes four paths and `mando uninstall` removes
-exactly those, so linking the plugin into `~/.config/omarchy/plugins/` is manual
-and documented in its README rather than half-done in the installer. Python and
-QML are outside `cargo xtask ci`, so the plugin carries its own two checks:
-`tests/status_contract.py` (the helper against a stub server, including a refusal,
+**Installing it, and one icon by construction.** `install.sh` owns this the same
+way it owns the autostart entry. When Omarchy is present — its plugin directory and
+the `omarchy` command, both — it symlinks a plugin into
+`~/.config/omarchy/plugins/mando-panel`, asks the shell to rescan its plugins and
+runs `omarchy plugin enable mando.panel --before omarchy.clock`; without Omarchy it
+says one line, downloads nothing and installs nothing of the panel, because the
+server and its tray work without it.
+
+Which plugin it links depends on which installer is running. From a checkout the
+plugin is the tree's own `packaging/omarchy-plugin/mando-panel` (or
+`MANDO_PANEL_SOURCE`), and the link is what keeps it in step with the checkout.
+The published `mando-installer.sh` is a single file and cannot carry a folder of
+QML, Python and JSON, so the release publishes it as its own asset,
+`mando-panel.tar.gz`, built by `scripts/build-panel-package.sh`; a downloaded
+installer fetches that from the release it is installing from and verifies it
+against the same `SHA256SUMS` the binary comes with, before unpacking anything.
+The unpacked copy is installed at `~/.local/share/mando/mando-panel` (under
+`--prefix`, `DIR/share/mando/mando-panel`) and the config link points there: an
+unpacked copy inside the installer's temporary directory would be deleted on the
+way out and the bar would be left drawing a plugin that no longer exists. On a
+machine without Omarchy nothing is downloaded at all; a release without the asset,
+and an asset whose SHA-256 does not match, are each one sentence with the panel
+skipped and the tray kept, and neither is a failed installation. What nothing
+verifies is that a real shell on a second machine loads the plugin after the
+rescan, or that a real dispatch publishes the asset.
+
+That leaves one question the plugin and the server cannot answer between them:
+two icons. The panel draws a helmet, the tray draws the same helmet, and each one
+answers only its own button, which reads as a broken tray. The decision lives in
+`install.sh` and is written into the autostart entry's `Exec`:
+`... serve --no-tray` when the shell accepted the plugin, plain `serve` otherwise.
+The installer is the only actor that knows both facts that decide it — whether
+Omarchy is installed *and* whether the shell took the plugin. A server that probed
+for the link at start would turn its tray off on the machine where the shell
+refused the plugin (or where an old link survived) and leave that machine with no
+icon at all, which is worse than two; and the panel cannot decide either, because
+it is a client of a server that has already chosen by the time the panel loads.
+What the user gets is a file they can read and edit, and `--no-tray` stays the
+explicit override it always was.
+
+Python and QML are outside `cargo xtask ci`, so the plugin carries its own two
+checks: `tests/status_contract.py` (the helper against a stub server, including a
+refusal,
 an old server, an unreadable answer, a hostile name and every answer a stop can
 get) and `tests/qml_logic.py` (the real `Panel.qml` in an offscreen Quickshell,
 driving a toggle to a stub and back, a layout write, a pad leaving, a pad arriving,
@@ -741,7 +779,9 @@ reaching the stub as one `POST /api/shutdown`, and the promise that a closed pan
 asks for nothing).
 
 **One autostart mechanism.** `install.sh` writes the XDG entry
-`~/.config/autostart/mando.desktop` and nothing else. It used to write a
+`~/.config/autostart/mando.desktop` and nothing else. It carries `--no-tray`
+exactly when the bar panel was installed and enabled, which is the one-icon rule
+described above; the entry is the only place it is written. It used to write a
 `systemd --user` unit beside it, which the installer did not enable — so the
 machine that looked double-armed was in fact single-armed, and any user who did
 enable the unit got two servers at login. The XDG entry is canonical because:
@@ -777,16 +817,27 @@ there the port really is somebody else's.
 
 Two user artifacts, both built by `.github/workflows/release-rust.yml` on a `v*`
 tag: `mando-installer.sh` and `mando.AppImage`. The same release also publishes
-`mando-x86_64` (the static binary) and `SHA256SUMS`, because the installer
-downloads and verifies them, plus a build-provenance attestation over those four
-published files — `SHA256SUMS` included, since it is what the installer checks
-the binary against.
+`mando-x86_64` (the static binary), `mando-panel.tar.gz` (the Omarchy bar panel,
+because the installer is a single file and cannot carry a folder of QML and
+Python) and `SHA256SUMS`, because the installer downloads and verifies them, plus
+a build-provenance attestation over those five published files — `SHA256SUMS`
+included, since it is what the installer checks the binary and the panel against.
+
+`mando-panel.tar.gz` is one top-level `mando-panel/` folder, built by
+`scripts/build-panel-package.sh` from `packaging/omarchy-plugin/mando-panel` with
+fixed metadata (two builds of one commit are byte-identical) and without the
+`__pycache__`/`*.pyc` that running the plugin's Python tests leaves behind. The
+name is one string in three places — the workflow, `readonly PANEL_ASSET` in
+`install.sh`, and `SHA256SUMS` — and `crates/mando-app/tests/release.rs` fails if
+any two of them drift; it also runs the script and reads the tarball, so the
+recipe is tested where it is used.
 
 The workflow also runs on demand (`workflow_dispatch`, with the tag as an input).
 A manual run does everything a tag run does — toolchain, `/dev/uinput` plumbing,
-checks, static build, AppImage, baked installer, checksums — and stops before the
-attestation and the upload, leaving the four files as a workflow-run artifact.
-The release is therefore never the first execution of the release path.
+checks, static build, AppImage, baked installer, panel package, checksums — and
+stops before the attestation and the upload, leaving the five files as a
+workflow-run artifact. The release is therefore never the first execution of the
+release path.
 
 Two scripts belong to that path and are tested by
 `crates/mando-app/tests/release.rs`:
@@ -821,23 +872,32 @@ in order:
    `udevadm trigger --name-match=uinput`.
 5. Runs `mando doctor --probe-pad`. A failure aborts the installation with the
    binary's own Spanish diagnosis.
-6. Only if the probe passed, writes the XDG autostart entry, so a failed gate
-   never leaves a machine armed to start a pad-less server. No systemd unit is
-   written: see *Desktop presence* above for why the entry is the only mechanism.
+6. Only if the probe passed, links and enables the Omarchy bar panel when Omarchy
+   is installed (see *Desktop presence* above) — downloading `mando-panel.tar.gz`
+   from the release and verifying it against `SHA256SUMS` first when the plugin is
+   not beside the script, and never downloading it on a machine with no Omarchy —
+   and then writes the XDG autostart entry, so a failed gate never leaves a
+   machine armed to start a pad-less server. The entry carries `--no-tray`
+   exactly when the shell accepted the panel: one icon, decided where both facts
+   are known. No systemd unit is written: see *Desktop presence* above for why the
+   entry is the only mechanism.
 
 Paths: `/usr/local/bin/mando`, `/etc/udev/rules.d/60-mando-uinput.rules`,
-`/etc/modules-load.d/mando-uinput.conf`, `~/.config/autostart/mando.desktop`.
-`--prefix DIR` writes the same four under `DIR` and runs none of `modprobe`,
-`udevadm` or `systemctl`; `--dry-run` prints the plan. Re-running is safe:
-`~/.config/mando` is never touched.
+`/etc/modules-load.d/mando-uinput.conf`, `~/.config/autostart/mando.desktop` and,
+on an Omarchy machine, `~/.config/omarchy/plugins/mando-panel`. `--prefix DIR`
+writes the same under `DIR` (the panel link included, under `DIR/etc/omarchy`,
+never in the caller's home) and runs none of `modprobe`, `udevadm` or
+`systemctl`; `--dry-run` prints the plan. Re-running is safe: `~/.config/mando` is
+never touched.
 
 ### Undoing it: `mando uninstall`
 
 ADR 0004, decision 5, promises it in the binary, and that is where it lives
-(`crates/mando-app/src/uninstall.rs`): `mando uninstall` removes exactly the four
-paths above and nothing else — no directory, no wildcard, no remembered path.
-`--prefix DIR` takes the four from `DIR`, which is the only way a test can run it
-without touching the machine's `/etc` and `/usr/local`.
+(`crates/mando-app/src/uninstall.rs`): `mando uninstall` removes exactly the six
+paths above and nothing else — no wildcard, no remembered path, and exactly one
+recursive delete, the panel's unpacked copy. `--prefix DIR` takes the six from
+`DIR`, which is the only way a test can run it without touching the machine's
+`/etc` and `/usr/local`.
 
 - **A running server is asked to stop first.** The processes whose
   `/proc/<pid>/exe` is this exact binary — `mando uninstall` itself excluded —
@@ -852,6 +912,22 @@ without touching the machine's `/etc` and `/usr/local`.
   install in the user's own tree asks for nothing. The paths that answer `EACCES`
   are collected into **one** `pkexec` (preferred) or `sudo` invocation of
   `rm -f` — the same wrapper and the same single request `install.sh` makes.
+- **The panel leaves through the shell's own command.** Omarchy records which
+  plugins are in the bar in a file this repository does not own, so `mando
+  uninstall` asks it to drop `mando.panel` and then removes the link — only when
+  the link is really there, only through `PATH`, and never failing the run when
+  the shell refuses or is not installed: the link is what this command owns.
+- **The panel's unpacked copy is the one directory it removes, and the fence is
+the point.** A download from the release unpacks the plugin at
+  `$XDG_DATA_HOME/mando/mando-panel` (or `DIR/share/mando/mando-panel`), so undoing
+  it means a recursive delete. It runs only when the target is byte-equal to the
+  copy this run resolved, named `mando-panel` inside a directory named `mando`, and
+  `symlink_metadata` says it is a real directory — a symlink in that position is
+  refused and left alone, because `remove_dir_all` behind a link deletes the tree
+  it points at. `~/.local/share/mando` itself and `…/mando/layouts` beside the copy
+  are unreachable by construction and are listed as kept; every other directory
+  still gets the plain refusal, and a copy this user may not delete is reported
+  rather than escalated, because the one escalation here is `rm -f`.
 - **The user's data is not the installer's.** `~/.config/mando` and
   `$XDG_DATA_HOME/mando/layouts` are kept, and listed as kept. `--purge` removes
   them together with the tray icon the server published, after printing what that
@@ -883,15 +959,20 @@ distribution to resolve.
 **Not verified on CI yet.** Neither `release-rust.yml` nor the new `ci.yml` has
 been executed on GitHub's runners, CI has never produced the static musl build,
 no tag has ever been released and no artifact has ever been published. What was
-proven on a development machine (task log L58, L61, L62, L63) is every part
+proven on a development machine (task log L58, L61, L62, L63, L75) is every part
 that does not need the musl toolchain, plus the static build itself: the AppDir and AppImage assembly
 from a debug binary with `--allow-dynamic`, the `AppRun` forwarding both a
 subcommand and the inserted `serve`, the baked installer resolving its tag, a
 staged install from a local `--binary`/`--sums` with the real probe, the checksum
-refusing a tampered binary and an incomplete `SHA256SUMS`, and a
+refusing a tampered binary and an incomplete `SHA256SUMS`, the panel asset being
+packaged, published, downloaded from a stub release, verified and unpacked, and a
 `x86_64-unknown-linux-musl` binary that `file` calls `static-pie linked` and that
 serves.
-There has been no install on a clean machine.
+There has been no install on a clean machine, and no `workflow_dispatch` run that
+published or failed to publish the panel asset.
+The installer's tray and panel download is only ever exercised against a stub
+`curl` and a stub release: a real download from a real GitHub release has not
+been tried, because no such release exists yet.
 
 ## Data flow
 

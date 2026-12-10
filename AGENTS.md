@@ -139,6 +139,13 @@ cargo run -p mando-app -- doctor --probe-pad
 - `bash install.sh --version vX.Y.Z --dry-run` prints the installer plan without
   touching anything; `--prefix DIR` performs a staged install with no root. A
   local, network-free run needs `--binary FILE` **and** `--sums FILE`.
+- **One icon, by construction.** When the installer linked and enabled the bar
+  panel it writes `Exec="<bin>" serve --no-tray` into the autostart entry, so the
+  login start has no tray to sit beside the panel. That is the only place the
+  decision is made: the installer knows whether the shell really took the plugin,
+  and the server or the panel cannot know it at the moment the choice is made.
+  `--no-tray` stays the explicit override, and the entry is a file the user can
+  read and edit.
 - `scripts/build-appimage.sh --binary … --version … --output …` assembles the
   AppDir and calls `appimagetool`. It refuses a dynamically linked binary unless
   `--allow-dynamic` is passed, which is for a local smoke test only.
@@ -147,12 +154,21 @@ cargo run -p mando-app -- doctor --probe-pad
   line of `install.sh`. Never bake the version with an inline `sed` over the
   whole file: the placeholder also appears in `resolve_version`, and rewriting
   it publishes an installer that refuses to run.
+- `scripts/build-panel-package.sh --output dist/mando-panel.tar.gz` packages the
+  Omarchy bar panel as its own release asset: one top-level `mando-panel/` folder,
+  fixed metadata (two builds of one commit are byte-identical), and no
+  `__pycache__`/`*.pyc` from whoever ran the plugin's Python tests. The release
+  runs it, `install.sh` asks for its name (`readonly PANEL_ASSET`), and the name
+  is in `SHA256SUMS` and in the attestation — three places, one string, pinned by
+  `crates/mando-app/tests/release.rs`, which also runs this script and reads the
+  tarball it writes.
 - `scripts/check-release-version.sh --tag vX.Y.Z --binary FILE` fails when the
   tag is not the version the binary reports (`[workspace.package] version`). The
   release runs it before the AppImage.
-- `crates/mando-app/tests/release.rs` pins the two scripts above and the
-  agreement between `.github/workflows/release-rust.yml` and `install.sh` on the
-  artifact names.
+- `crates/mando-app/tests/release.rs` pins the scripts above and the agreement
+  between `.github/workflows/release-rust.yml` and `install.sh` on the artifact
+  names: `mando-x86_64`, `mando.AppImage`, `mando-installer.sh`,
+  `mando-panel.tar.gz` and `SHA256SUMS`.
 - `crates/mando-app/tests/panel_browser.rs` is the panel's browser test, in two
   families. The **DOM** family loads a page with
   `--headless --dump-dom --virtual-time-budget` and asserts on the serialised DOM:
@@ -193,11 +209,36 @@ omarchy agent look plugin .                    # the mark and its QML errors, on
 
 `tests/qml_logic.py` finds Omarchy's shell modules at `OMARCHY_SHELL`
 (`/usr/share/omarchy/shell` by default) and fails, rather than skipping, when
-`quickshell` or that directory is missing. Install is a **manual symlink** —
-`ln -sfn "$PWD/packaging/omarchy-plugin/mando-panel" ~/.config/omarchy/plugins/mando-panel`
-— because `install.sh` writes four paths and `mando uninstall` removes exactly
-those; the plugin is not one of them yet, and the README says so instead of
-pretending otherwise.
+`quickshell` or that directory is missing. **The installer installs it, and
+`mando uninstall` removes it.** When Omarchy is present — its plugin directory
+and the `omarchy` command, both — `install.sh` symlinks the plugin into
+`~/.config/omarchy/plugins/mando-panel`, asks the shell to rescan and enables it
+with `omarchy plugin enable mando.panel --before omarchy.clock`; without Omarchy
+it says one line and installs nothing of the panel. A shell that refuses the
+enable does not fail the installation: the plugin stays linked, the tray icon
+stays on, and the summary says both, because a panel the shell never loaded
+cannot be the only icon. `mando uninstall` calls
+`omarchy plugin disable mando.panel` (only through `PATH`, only when the link is
+there) and then removes the link, tolerating a shell that refuses or is not
+installed.
+
+The plugin payload is the checkout's `packaging/omarchy-plugin/mando-panel`,
+found beside `install.sh` (or named by `MANDO_PANEL_SOURCE`). The published
+single-file `mando-installer.sh` is one file and cannot carry a folder of QML,
+Python and JSON, so the release also publishes `mando-panel.tar.gz`, built from
+that folder by `scripts/build-panel-package.sh`; a downloaded installer fetches
+it from the release it is installing from, verifies it against that release's
+`SHA256SUMS`, unpacks it in its own scratch and links the copy it leaves at
+`~/.local/share/mando/mando-panel` (`DIR/share/mando/mando-panel` under
+`--prefix`) — never the scratch directory, which is deleted on exit. `mando
+uninstall` removes that copy too, with its contents: it is the only target that is
+a directory, and the only recursive delete in the command, fenced to that exact
+path — never `~/.local/share/mando`, which is where the user's layouts live. On a
+machine
+without Omarchy it downloads nothing at all. A missing asset or a checksum that
+does not match is not a failed installation: one sentence, no panel, the tray as
+the only icon, and nothing unverified in between. A staged install (`--prefix
+DIR`) puts the link under the prefix, never in the caller's home.
 
 The plugin reads Mando over `GET /health` (the version the menu names),
 `GET /api/clients`, `GET /api/layouts`, `GET /api/settings` and
@@ -300,6 +341,33 @@ src/               frozen Bun server + its copy of the frontend in src/public/
   tener el de la distribución y el de `rustup` a la vez duplica cada artefacto porque
   los fingerprints difieren. Si `target/` crece por encima de unos pocos gigas,
   `cargo clean` y a seguir: es todo regenerable y no hay nada tuyo ahí dentro.
+- **Linked executables live in one directory per unit, and cargo never prunes them.**
+  Under the current build-dir layout, `target/debug/build/<crate>/<hash>/out/<test>` *is*
+  that unit's linked binary: there is no `target/debug/deps`, and a different `hash` is a
+  brand-new directory cargo keeps forever. With `debug = 2` (the `dev` default) each test
+  binary was 116 MB, and the tree held 109 directories for `mando-server` alone: 78 files
+  over 20 MB adding up to 7 GB. That is why `Cargo.toml` sets `[profile.dev] debug =
+  "line-tables-only"` and `[profile.dev.package."*"] debug = false`: a test backtrace still
+  names the file and line of the tree's own code, dependencies carry no DWARF, and a clean
+  `cargo build --workspace --all-targets` goes from 3.2 GB to 1.1 GB (the `mando` binary
+  from 137 MB to 38 MB). `cargo clippy` still opens an era of its own (~0.4 GB of metadata
+  units); that is what `-D warnings` in `xtask ci` costs.
+- **One `rustc`, chosen before you compile.** A build and a `cargo clippy` are two
+  artifact eras with their own copy of every unit — measured in this tree: 274 directories
+  and 1.09 GiB for `cargo build --workspace --all-targets`, plus 292 and 0.29 GiB once
+  clippy runs. And the *compiler* adds a third whenever it changes: `/usr/bin/rustc` (the
+  distribution's) and `~/.cargo/bin/rustc` (rustup's) both report `1.100.1 (20ddd0171)`,
+  but Arch's appends `(Arch Linux rust 1:1.100.1-1)` to `rustc -vV` and cargo hashes that
+  text: the same crate built with each created two unit directories here (`8291…` for the
+  system rustc, `1180…` for rustup's), so using both toolchains duplicates the whole graph.
+  `cargo clippy` lands in `1180…` as well, because its wrapper reports the compiler without
+  the vendor suffix — which is why this tree showed exactly two fingerprints while its
+  three eras (build, clippy, and an earlier build under the rustup shim) overlapped.
+  Nothing in the repository can pin the toolchain without breaking someone else's machine
+  (an absolute `build.rustc` does not exist everywhere), so it is chosen on `PATH` and
+  then left alone: `rustup default stable` — the toolchain the musl release already needs —
+  with `~/.cargo/bin` first, or the system one, but not both. After switching `rustc`,
+  `cargo clean`: the previous era's artifacts stay forever.
 
 
 - **`/dev/uinput` needs the udev rule.** `packaging/60-mando-uinput.rules` uses

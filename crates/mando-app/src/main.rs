@@ -41,8 +41,9 @@ enum Command {
         /// The Omarchy bar panel in `packaging/omarchy-plugin/mando-panel` draws its own
         /// helmet and opens the same things on a left click. With both, the bar shows two
         /// Mando icons and each one answers only one of the two buttons, which reads as a
-        /// broken tray. A shell with no panel still wants the tray, so this is a switch
-        /// and not a removal.
+        /// broken tray. An installation on Omarchy therefore writes this flag into the
+        /// autostart entry, and this switch is the explicit override for a shell that has
+        /// no panel: without one, the tray is the only icon Mando has.
         #[arg(long = "no-tray", env = "MANDO_NO_TRAY")]
         no_tray: bool,
     },
@@ -69,10 +70,11 @@ enum Command {
         port: u16,
     },
     /// Deshace lo que instaló el instalador: el binario, la regla de udev, el
-    /// fichero del módulo y la entrada de autostart. No borra tu configuración
-    /// salvo con «--purge».
+    /// fichero del módulo, la entrada de autostart, el enlace del panel de la barra
+    /// de Omarchy y la copia que ese panel dejó al descomprimirse. No borra tu
+    /// configuración ni los layouts que hayas creado salvo con «--purge».
     Uninstall {
-        /// Desinstala una instalación escalonada: toma las cuatro rutas de este
+        /// Desinstala una instalación escalonada: toma las rutas de este
         /// directorio en vez de las del sistema.
         #[arg(long, value_name = "DIR")]
         prefix: Option<std::path::PathBuf>,
