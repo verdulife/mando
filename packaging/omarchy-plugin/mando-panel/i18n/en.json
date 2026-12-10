@@ -9,7 +9,10 @@
   "state.empty": "No pad is connected.",
   "state.offlineShort": "No server",
   "state.emptyShort": "No pads",
-  "state.pads": { "one": "%1 pad", "other": "%1 pads" },
+  "state.pads": {
+    "one": "%1 pad",
+    "other": "%1 pads"
+  },
   "pad.name": "Pad %1",
   "row.sound": "Sound",
   "row.vibration": "Vibration",
@@ -21,5 +24,13 @@
   "layout.unknown": "Not in the catalogue",
   "flash.offline": "No connection to Mando",
   "flash.refused": "Mando refused the change",
-  "flash.gone": "That pad is no longer connected"
+  "flash.gone": "That pad is no longer connected",
+  "menu.brand": "Mando",
+  "menu.version": "Mando %1",
+  "menu.running": "Server running",
+  "menu.quit": "Quit",
+  "menu.stopping": "Stopping Mando…",
+  "menu.stopped": "Mando has stopped.",
+  "flash.older": "This Mando is older and does not know how to stop",
+  "flash.notLocal": "Mando does not accept stops from another machine"
 }

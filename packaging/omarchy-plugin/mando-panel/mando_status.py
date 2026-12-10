@@ -1,19 +1,23 @@
 #!/usr/bin/env python3
-"""One snapshot of Mando for the Omarchy bar panel, and the writes it asks for.
+"""One snapshot of Mando for the Omarchy bar panel, the writes it asks for, and
+the one way it can be stopped.
 
 Self-contained on purpose: Omarchy loads this plugin on its own, so nothing here
-imports from the Mando tree. It speaks the four HTTP routes the panel needs over
+imports from the Mando tree. It speaks the five HTTP routes the panel needs over
 loopback and nothing else, with a deadline on every read and a ceiling on every
 answer, because what the server says is data the panel will draw.
 
     mando_status.py snapshot [--port P]
     mando_status.py set [--port P] --player-id N (--sound V | --vibration V | --layout ID)
+    mando_status.py shutdown [--port P]
 
 One JSON object goes to stdout and nothing else; diagnostics go to stderr. A
 failed read is a snapshot with `"ok": false` and a `reason` the panel turns into
 a sentence — `unreachable`, `timeout`, `no-route`, `bad-answer`, `error` — and a
 refused write carries `refused` (the server said no) or `gone` (that pad is not
-connected any more). The process exits 0 whenever it produced an answer.
+connected any more). A stop the server would not take carries `not-local` (it only
+stops for a client of its own machine), `no-route` (older than this plugin) or
+`refused`. The process exits 0 whenever it produced an answer.
 """
 
 import json
@@ -165,6 +169,14 @@ def layouts_from(catalogue):
 
 def snapshot(port):
     """Everything the panel draws from, in one answer."""
+    # The version and the reachability of the server, in the cheapest answer it has.
+    # The menu shows both, so a widget whose panel has never been opened still knows
+    # which Mando it is looking at.
+    health, failure = read_json(port, "/health")
+    if failure is not None:
+        return route_failure(failure, port, "/health", "no-route")
+    version = text(health.get("version")) if isinstance(health, dict) else ""
+
     clients, failure = read_json(port, "/api/clients")
     if failure is not None:
         return route_failure(failure, port, "/api/clients", "no-route")
@@ -190,6 +202,7 @@ def snapshot(port):
         None,
         port=port,
         baseUrl="http://localhost:" + str(port),
+        version=version,
         pads=pads,
         layouts=layouts,
         defaultLayout=default_layout,
@@ -209,10 +222,34 @@ def write(port, player_id, patch):
     return answer(None, port=port, playerId=player_id, patch=patch)
 
 
+def shutdown(port):
+    """Stop the server, and answer as it answered.
+
+    The route only answers a loopback request, only a POST, and only one carrying a
+    JSON body, so a browser page and a phone on the Wi-Fi cannot stop the server of
+    the person at the desk. The request is the same graceful stop a signal runs, so
+    the answer says the server is going down rather than that it is gone.
+    """
+    path = "/api/shutdown"
+    payload, failure = read_json(port, path, {})
+    if failure is not None:
+        if failure["reason"] != "http":
+            return fail(failure["reason"], port, failure.get("detail", ""))
+        status = failure["status"]
+        if status == 404:
+            return fail("no-route", port, path + " contestó 404")
+        if status == 403:
+            return fail("not-local", port, path + " contestó 403")
+        return fail("refused", port, path + " contestó " + str(status))
+    if not isinstance(payload, dict) or payload.get("stopping") is not True:
+        return fail("refused", port, path + " no aceptó la parada")
+    return answer(None, port=port, stopping=True)
+
+
 def parse(argv):
-    """The arguments, read by hand: three flags and two commands."""
-    if len(argv) < 2 or argv[1] not in ("snapshot", "set"):
-        raise SystemExit("mando_status.py snapshot|set [--port N] ...")
+    """The arguments, read by hand: three flags and three commands."""
+    if len(argv) < 2 or argv[1] not in ("snapshot", "set", "shutdown"):
+        raise SystemExit("mando_status.py snapshot|set|shutdown [--port N] ...")
     mode = argv[1]
     options = {"port": port_from_environment(), "player": None, "patch": {}}
     index = 2
@@ -268,6 +305,8 @@ def main(argv):
     mode, options = parse(argv)
     if mode == "snapshot":
         result = snapshot(options["port"])
+    elif mode == "shutdown":
+        result = shutdown(options["port"])
     else:
         result = write(options["port"], options["player"], options["patch"])
     # `allow_nan` off on principle: a snapshot full of NaN is not JSON.

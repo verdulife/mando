@@ -40,6 +40,7 @@ or over a real socket.
 | `GET /api/firewall` | `firewall_report` | The port and what the active firewall does with it, read-only |
 | `GET /api/diagnostics` | `diagnostics_report` | The checks `mando doctor` prints, as `state`, `checks` and the terminal's `text` |
 | `POST /api/devices/forget` | `forget_devices` | `{"success":true,"forgottenDevices":n,…}`, or `500 {"error":…}` |
+| `POST /api/shutdown` | `shutdown` | `{"status":"ok","stopping":true}`, then the process stops; `403` for a client that is not on this machine, `415` for a body that is not JSON |
 | `POST /api/settings/reset` | `reset_settings` | The same shape, after restoring the factory values |
 | `POST /api/clients/{player_id}/settings` | `update_settings` | `{"success":true}`, `404` for a client that is not connected, `400` for a malformed body |
 | `GET /api/layouts` | `list_layouts` | `[{"id":"arcade-dpad","name":"…"}, …]`, ordered by id |
@@ -81,6 +82,22 @@ or over a real socket.
 - `time` comes from `clock::iso8601_utc` (civil-from-days, no date crate).
 
 Other methods on `/api/layouts` and `/api/layouts/{id}` answer `405`.
+
+`POST /api/shutdown` is the only route that ends the process, and it exists for
+one caller: the Omarchy panel's `Salir`. The tray could stop the server because it
+owned it; a bar widget is a client, and killing `mando` from a bar would skip the
+graceful shutdown that withdraws `mando.local`. So the route resolves the same
+future `SIGTERM` resolves — `serve_listener_until` selects on the signal, the
+supervisor's own stop, and this one — and the publication is released on the way
+out. `stop_refusal` is the fence, and it states what it cannot do: the peer has to
+be loopback (canonicalised, so a dual-stack socket's `::ffff:127.0.0.1` counts),
+the method has to be `POST` (a navigation is a `GET` and gets a `405`), the body
+has to claim `application/json` (a form is a simple request a browser sends
+cross-origin without a preflight, and this server answers no preflight), and the
+request must carry no `Origin` (which a browser sends on every cross-origin
+request). Another process or another local user of the same machine can still stop
+Mando: there is no token and nowhere safe to keep one, so this is a convenience
+for local clients, not a security boundary.
 
 ## WebSocket surface
 
@@ -664,18 +681,32 @@ no crate, reads the same HTTP routes and writes the same
 `POST /api/clients/{playerId}/settings`. A left click opens a panel with one block
 per pad — its number in the pad's own colour, its name, the layout it draws, a
 sound switch, a vibration switch and the layout selector — and then the two rows
-that open `/admin` and `/demo` in a browser; a right click goes straight to the
-web panel. `omarchy-shell mando.panel toggle` opens and closes it from a
-keybinding, run on every bar surface so the panel appears on the monitor in front
-of the person.
+that open `/admin` and `/demo` in a browser. A right click opens the menu the
+tray's menu became: the version and whether the server answers, `Salir`, `Abrir
+el panel web` and `Abrir la demo`, in `qs.Ui`'s `PopupCard` and `PopupMenuRow`s
+(the shell's own context menu, not a menu protocol). The pads stay in the panel:
+a native menu row cannot paint a pad's colour or hold the layout catalogue without
+a submenu, and the panel already draws both with a poll behind them and a keyboard
+walk over them. `Salir` is the one command that needs the server itself, so it
+calls `POST /api/shutdown` through the helper; the menu says `Parando Mando…`
+while the request is out and `Mando se ha detenido.` afterwards, until a server
+answers again. `omarchy-shell mando.panel toggle` opens and closes the panel from
+a keybinding, run on every bar surface so it appears on the monitor in front of
+the person.
 
-The mark is drawn, not shipped: `Helmet.qml` carries the three paths of
-`crates/mando-app/assets/mando-symbolic.svg` and fills them with the bar's own
-`foreground`, which is the one thing a status item cannot do and the whole reason
-a widget exists beside it. `QtQuick.Shapes` rather than an SVG `Image` with an
-effect, for the reason Omarchy's own `TailscaleIcon.qml` and `DropboxIcon.qml`
-draw theirs that way: SVG decoding and effect layers misbehave in a bar slot's
-twenty pixels. The same drawing is dimmed when no pad is connected.
+The mark is the tray's artwork, shipped and drawn: `mando-symbolic.svg` beside the
+panel is a copy of `crates/mando-app/assets/mando-symbolic.svg`, and `Helmet.qml`
+draws it with an `Image` instead of carrying a second copy of its paths. It is the
+same file `scripts/generate-tray-icons.sh` writes beside the pixel maps, having
+rasterised the same drawing out of `web/logo.svg`, so the bar shows the silhouette
+and the proportions it showed before; `tests/status_contract.py` pins the copy
+byte for byte against the original, its three paths against `web/logo.svg`, and
+its square viewBox against the canvas the generator derives from that file's box.
+The artwork ships in black ink, so the file is drawn as it is while the bar's
+`foreground` is dark and painted through a mask when it is light — the trick
+Omarchy's own `Tray.qml` uses on a symbolic icon, and not `MultiEffect`'s
+colorization, which keeps the source's lightness and would leave a dark fill dark.
+The same drawing is dimmed when no pad is connected.
 
 The data path is one helper process per snapshot — `mando_status.py`, started as
 `python3 -I` — rather than QML fetching the API itself. The port is not stored
@@ -702,10 +733,12 @@ exactly those, so linking the plugin into `~/.config/omarchy/plugins/` is manual
 and documented in its README rather than half-done in the installer. Python and
 QML are outside `cargo xtask ci`, so the plugin carries its own two checks:
 `tests/status_contract.py` (the helper against a stub server, including a refusal,
-an old server, an unreadable answer and a hostile name) and `tests/qml_logic.py`
-(the real `Panel.qml` in an offscreen Quickshell, driving a toggle to a stub and
-back, a layout write, a pad leaving, a pad arriving and the promise that a closed
-panel asks for nothing).
+an old server, an unreadable answer, a hostile name and every answer a stop can
+get) and `tests/qml_logic.py` (the real `Panel.qml` in an offscreen Quickshell,
+driving a toggle to a stub and back, a layout write, a pad leaving, a pad arriving,
+the menu's four rows and the sentence a missing server becomes there, `Salir`
+reaching the stub as one `POST /api/shutdown`, and the promise that a closed panel
+asks for nothing).
 
 **One autostart mechanism.** `install.sh` writes the XDG entry
 `~/.config/autostart/mando.desktop` and nothing else. It used to write a

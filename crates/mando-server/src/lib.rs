@@ -18,8 +18,8 @@ pub mod update;
 
 use axum::extract::rejection::JsonRejection;
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
-use axum::extract::{ConnectInfo, Path, Query, State};
-use axum::http::{StatusCode, header};
+use axum::extract::{ConnectInfo, Extension, Path, Query, State};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -33,7 +33,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tracing::{debug, info, warn};
 
 use crate::admin::{AdminChannel, PadEvent};
@@ -184,6 +184,39 @@ impl AppState {
     }
 }
 
+/// Asks the server to stop, from inside the process.
+///
+/// `SIGTERM`, `SIGINT` and the tray own their process and stop it themselves. A bar
+/// widget does not: it is only a client, so a request is the only way it can stop
+/// Mando. This is what that request reaches — the future [`serve_listener_until`]
+/// polls beside the signal, so a stop asked for over the wire runs the graceful
+/// shutdown that withdraws `mando.local` instead of leaving a stale record behind.
+///
+/// One permit is kept when nobody is waiting yet, so a request that arrives before
+/// the serve loop polls this is not lost.
+#[derive(Debug, Clone, Default)]
+pub struct Shutdown {
+    asked: Arc<Notify>,
+}
+
+impl Shutdown {
+    /// A stop nobody has asked for yet.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Asks for the stop, and returns at once: the server stops on its own task.
+    pub fn request(&self) {
+        self.asked.notify_one();
+    }
+
+    /// Resolves once a stop has been asked for.
+    pub async fn requested(&self) {
+        self.asked.notified().await;
+    }
+}
+
 /// Mutable state shared by every request.
 #[derive(Debug)]
 pub struct SharedState {
@@ -223,6 +256,12 @@ pub struct SharedState {
     /// Publishing is one write into a fixed-size ring, so the phone's input path
     /// never waits for a browser tab that is slow, hidden or gone.
     pub admin: AdminChannel,
+    /// The stop `POST /api/shutdown` asks for, resolved by the serve loop.
+    ///
+    /// Held in the state rather than handed to the router so every way of building
+    /// a server — [`router_with_state`], [`serve_listener_until`] — gets one: a
+    /// route that stops nothing would answer `stopping` and lie.
+    pub shutdown: Shutdown,
 }
 
 /// Handle to the shared state, cloneable into handlers.
@@ -428,6 +467,7 @@ fn build_shared(app: AppState) -> Shared {
         firewall,
         diagnostics,
         admin: AdminChannel::new(),
+        shutdown: Shutdown::new(),
     }))
 }
 
@@ -462,6 +502,9 @@ fn build_router(shared: &Shared) -> Router {
         .route("/api/diagnostics", get(diagnostics_report))
         .route("/api/devices/forget", post(forget_devices))
         .route("/api/settings/reset", post(reset_settings))
+        // The one route that stops this process, and the only reason it exists: a
+        // bar widget cannot own the server the way the tray did.
+        .route("/api/shutdown", post(shutdown))
         .route("/api/clients", get(list_clients))
         .route("/api/clients/{player_id}/settings", post(update_settings))
         .route(
@@ -668,6 +711,121 @@ struct ResetReport {
     /// The four global values, in the same shape `/api/settings` answers.
     #[serde(flatten)]
     settings: GlobalSettings,
+}
+
+/// Why a stop request was not honoured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopRefusal {
+    /// The connection did not come over loopback.
+    NotLocal,
+    /// A browser sent it: a page cannot stop the server.
+    Browser,
+    /// The body was not the JSON object a client sends, so no form and no link can.
+    NotJson,
+}
+
+impl StopRefusal {
+    /// The status this refusal answers with.
+    #[must_use]
+    pub const fn status(self) -> StatusCode {
+        match self {
+            Self::NotJson => StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            Self::NotLocal | Self::Browser => StatusCode::FORBIDDEN,
+        }
+    }
+
+    /// The server's own sentence, in the language it stored.
+    #[must_use]
+    pub const fn message(self) -> Message {
+        match self {
+            Self::NotJson => Message::InvalidBody,
+            Self::NotLocal | Self::Browser => Message::ShutdownNotLocal,
+        }
+    }
+}
+
+/// Whether `peer` may stop this server, and why not when it may not.
+///
+/// Three rules, and each one closes a different way of reaching a loopback port from
+/// somewhere else:
+///
+/// * **the connection comes from this machine.** A phone on the Wi-Fi opens
+///   `http://<ip>:7355/admin` and can read the whole panel; it must not be able to
+///   stop the server of the person at the desk.
+/// * **no `Origin`.** A browser sends one on every cross-origin request, so a page
+///   on the internet that posts here from a form is refused even when the packet
+///   arrives over loopback — which is exactly how a page reaches `127.0.0.1`.
+/// * **a JSON content type.** A form, an `<img>`, a script tag and a navigation can
+///   only send three simple types, and none of them is `application/json`; setting
+///   it makes the browser preflight the request first, and this server answers no
+///   preflight at all.
+///
+/// What it cannot do: any process on this machine — another local user's, another
+/// program's — can open a loopback socket and stop Mando. There is no token to keep
+/// and nowhere safe to keep one, so this route is a convenience for local clients,
+/// not a security boundary.
+///
+/// # Errors
+///
+/// Returns the [`StopRefusal`] that names the rule the request broke.
+pub fn stop_refusal(peer: Option<SocketAddr>, headers: &HeaderMap) -> Result<(), StopRefusal> {
+    let local = peer.is_some_and(|address| address.ip().to_canonical().is_loopback());
+    if !local {
+        return Err(StopRefusal::NotLocal);
+    }
+    if headers.contains_key(header::ORIGIN) {
+        return Err(StopRefusal::Browser);
+    }
+    let json = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            value
+                .split(';')
+                .next()
+                .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("application/json"))
+        });
+    if !json {
+        return Err(StopRefusal::NotJson);
+    }
+    Ok(())
+}
+
+/// `POST /api/shutdown`: stop the server, from this machine only.
+///
+/// The Omarchy panel's «Salir» is what asks: the tray owned the process and could
+/// stop it directly, a bar widget does not, and killing `mando` from a bar would
+/// skip the shutdown that withdraws `mando.local`. The answer leaves before the
+/// server does — the stop runs on the serve loop's own task — and it is the same
+/// future `SIGTERM` resolves, so in-flight requests finish and the published name
+/// is withdrawn.
+///
+/// The fence around it is [`stop_refusal`], which also states what it cannot do.
+async fn shutdown(
+    State(shared): State<Shared>,
+    // `ConnectInfo` is inserted as an extension of itself, and `Option<ConnectInfo>`
+    // would need `OptionalFromRequestParts`, which it does not implement. Asking for
+    // the extension keeps the route answering a sentence when a router was driven
+    // without connect info, instead of failing the request with a `500`.
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+) -> Response {
+    let (locale, stop) = {
+        let state = lock(&shared);
+        (state.locale(), state.shutdown.clone())
+    };
+    let peer = peer.map(|Extension(ConnectInfo(address))| address);
+    if let Err(refusal) = stop_refusal(peer, &headers) {
+        warn!(?refusal, ?peer, "parada rechazada");
+        return message_response(refusal.status(), locale, refusal.message());
+    }
+    stop.request();
+    info!("parada pedida desde fuera del proceso");
+    (
+        StatusCode::OK,
+        Json(json!({ "status": "ok", "stopping": true })),
+    )
+        .into_response()
 }
 
 /// `POST /api/devices/forget`: forget every remembered device.
@@ -1592,7 +1750,11 @@ pub async fn serve_with_discovery(
 }
 
 /// [`serve_with_discovery`] with an in-process stop signal.
-async fn serve_with_discovery_until<S>(
+///
+/// The stop is one of three things the graceful shutdown waits on, beside `SIGTERM`
+/// and the [`Shutdown`] `POST /api/shutdown` asks for, so a supervisor and a bar
+/// widget reach the same path a signal does.
+pub async fn serve_with_discovery_until<S>(
     state: AppState,
     addr: SocketAddr,
     publisher: &dyn Publisher,
@@ -1602,8 +1764,32 @@ where
     S: Future<Output = ()> + Send + 'static,
 {
     let listener = tokio::net::TcpListener::bind(addr).await?;
+    serve_listener_until(state, listener, publisher, stop).await
+}
+
+/// [`serve_with_discovery_until`] on a listener the caller bound.
+///
+/// The caller binding first is what lets a test — or a supervisor that must know the
+/// port before the server answers — drive the real serve loop instead of
+/// re-assembling the graceful shutdown beside it.
+///
+/// # Errors
+///
+/// Returns the accept error from the underlying listener.
+pub async fn serve_listener_until<S>(
+    state: AppState,
+    listener: tokio::net::TcpListener,
+    publisher: &dyn Publisher,
+    stop: S,
+) -> std::io::Result<()>
+where
+    S: Future<Output = ()> + Send + 'static,
+{
     let local = listener.local_addr()?;
-    let (router, _shared, publication) = router_with_discovery(state, publisher).await;
+    let (router, shared, publication) = router_with_discovery(state, publisher).await;
+    // Cloned before the router takes the state: this is the handle the shutdown
+    // route notifies, and the future below is where the notification lands.
+    let asked = lock(&shared).shutdown.clone();
     info!(%local, "servidor escuchando");
     axum::serve(
         listener,
@@ -1613,6 +1799,7 @@ where
         tokio::select! {
             () = shutdown_signal() => {}
             () = stop => {}
+            () = asked.requested() => {}
         }
     })
     .await?;

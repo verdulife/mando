@@ -65,7 +65,8 @@ try:
     with tempfile.TemporaryDirectory(prefix="mando-panel-qml-") as directory:
         harness = Path(directory)
         shutil.copy(ROOT / "tests/qml/shell.qml", harness / "shell.qml")
-        for name in ("Service.qml", "Model.js", "Helmet.qml", "mando_status.py"):
+        for name in ("Service.qml", "Model.js", "Helmet.qml", "mando_status.py",
+                     "mando-symbolic.svg"):
             shutil.copy(ROOT / name, harness / name)
         shutil.copytree(ROOT / "i18n", harness / "i18n")
         # The panel under another name: `Panel.qml` extends qs.Ui's Panel, and a
@@ -77,6 +78,9 @@ try:
         # the same properties takes its place.
         shutil.copytree(SHELL / "Ui", harness / "Ui", symlinks=True)
         shutil.copy(ROOT / "tests/qml/KeyboardPanel.qml", harness / "Ui/KeyboardPanel.qml")
+        # And for PopupCard, the menu's window: a popup window and a Hyprland focus
+        # grab have no backend offscreen either, and the rows do not need one.
+        shutil.copy(ROOT / "tests/qml/PopupCard.qml", harness / "Ui/PopupCard.qml")
         # Quickshell keeps per-instance state in the runtime directory; a private
         # one also works where the session has none.
         runtime = harness / "runtime"
@@ -125,4 +129,13 @@ assert {"playerId": 1, "patch": {"soundEnabled": False}} in writes, writes
 assert {"playerId": 1, "patch": {"soundEnabled": True}} in writes, writes
 assert {"playerId": 1, "patch": {"layout": "arcade-buttons"}} in writes, writes
 
-print(json.dumps({"qml_checks": len(checks), "failed": 0, "writes": len(writes)}))
+# «Salir» really left the widget: one stop arrived at the stub, as a POST with the
+# JSON body the route only accepts, and no second one followed it.
+assert stubs["PORT"].state.shutdowns == 1, stubs["PORT"].state.shutdowns
+assert ("POST", "/api/shutdown") in stubs["PORT"].state.requests, stubs["PORT"].state.requests
+assert stubs["PORT"].state.shutdown_types[-1].startswith("application/json"), (
+    stubs["PORT"].state.shutdown_types
+)
+
+print(json.dumps({"qml_checks": len(checks), "failed": 0, "writes": len(writes),
+                  "shutdowns": stubs["PORT"].state.shutdowns}))

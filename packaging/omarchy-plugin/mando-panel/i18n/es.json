@@ -9,7 +9,10 @@
   "state.empty": "Ningún mando conectado.",
   "state.offlineShort": "Sin servidor",
   "state.emptyShort": "Sin mandos",
-  "state.pads": { "one": "%1 mando", "other": "%1 mandos" },
+  "state.pads": {
+    "one": "%1 mando",
+    "other": "%1 mandos"
+  },
   "pad.name": "Mando %1",
   "row.sound": "Sonido",
   "row.vibration": "Vibración",
@@ -21,5 +24,13 @@
   "layout.unknown": "No está en el catálogo",
   "flash.offline": "Sin conexión con Mando",
   "flash.refused": "Mando rechazó el cambio",
-  "flash.gone": "Ese mando ya no está conectado"
+  "flash.gone": "Ese mando ya no está conectado",
+  "menu.brand": "Mando",
+  "menu.version": "Mando %1",
+  "menu.running": "Servidor en marcha",
+  "menu.quit": "Salir",
+  "menu.stopping": "Parando Mando…",
+  "menu.stopped": "Mando se ha detenido.",
+  "flash.older": "Este Mando es más antiguo y no sabe pararse",
+  "flash.notLocal": "Mando no acepta paradas desde otro equipo"
 }

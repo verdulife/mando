@@ -35,6 +35,8 @@ Item {
   property string reason: ""
   property string detail: ""
   property string baseUrl: ""
+  // The version the server answers on `/health`, which is what the menu names.
+  property string version: ""
   property var pads: []
   property var layouts: []
   property string defaultLayout: ""
@@ -43,6 +45,10 @@ Item {
   property int answers: 0
   // Translated by the panel, so a language switch re-renders it.
   property string flashKey: ""
+  // A stop the user asked for and the server has not answered yet, and one it did.
+  // Two flags, because «I asked» and «it is going» are different things to draw.
+  property bool stopping: false
+  property bool stopped: false
 
   readonly property bool loading: statusProcess.running
   readonly property bool writing: writeProcess.running || _queue.length > 0
@@ -89,7 +95,11 @@ Item {
     ok = true
     reason = ""
     detail = ""
+    // A server answered again, so whatever stop was reported has happened and this
+    // is a new one: the menu says it is running rather than «se ha detenido».
+    stopped = false
     if (parsed.baseUrl !== "") baseUrl = parsed.baseUrl
+    version = parsed.version
     if (!Model.same(layouts, parsed.layouts)) layouts = parsed.layouts
     defaultLayout = parsed.defaultLayout
 
@@ -170,6 +180,20 @@ Item {
     flashTimer.restart()
   }
 
+  // ---- Stopping ------------------------------------------------------------
+
+  // Stops the server the way the tray's «Salir» did, through the one route that
+  // accepts a stop from outside the process. Nothing here kills anything: the
+  // request reaches the server's own graceful shutdown, which withdraws
+  // `mando.local` instead of leaving a stale record on the network.
+  function shutdown() {
+    if (stopping || pluginDir === "") return
+    stopping = true
+    stopped = false
+    shutdownProcess.command = command_for(["shutdown", "--port", String(port)])
+    shutdownProcess.running = true
+  }
+
   Timer {
     id: flashTimer
     interval: 4000
@@ -212,6 +236,29 @@ Item {
       }
       if (root._queue.length > 0) root._next()
       else root.refresh()
+    }
+  }
+
+  // One process per stop, and only one at a time: a second click on «Salir» while
+  // the first is in flight would ask a server that is already going down.
+  Process {
+    id: shutdownProcess
+    stdout: StdioCollector {
+      id: shutdownStdout
+      waitForEnd: true
+    }
+    onExited: function (exitCode) {
+      root.stopping = false
+      var answer = Model.parseShutdown(shutdownStdout.text)
+      if (exitCode !== 0 || !answer.ok) {
+        console.log("mando-panel: the stop was not accepted (" + answer.reason + ")")
+        root.flash(Model.stopFlashFor(answer.reason))
+        return
+      }
+      root.stopped = true
+      // Nothing is read after this: a server that is going down has no answer
+      // worth drawing, and the next read (a panel opening, a fresh signature) is
+      // what finds it gone.
     }
   }
 }

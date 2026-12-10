@@ -8,12 +8,20 @@ import qs.Commons as Commons
 import qs.Ui
 import "Model.js" as Model
 
-// The helmet in the bar, and Mando's pads behind it.
+// The helmet in the bar, Mando's pads behind a left click, and the server's menu
+// behind a right one.
 //
 // Left click opens a panel in the shell's own style: one block per connected
 // pad — its number in that pad's colour, its name, sound and vibration, and the
 // layout it draws — then the two rows that open the web panel and the demo in a
-// browser. Right click goes straight to the web panel.
+// browser. Right click opens the menu the tray icon used to carry: which Mando this
+// is and whether it answers, then Salir — the one way to stop the server without a
+// terminal — the web panel and the demo.
+//
+// The pads live in the panel and not in the menu. A native menu row cannot paint a
+// pad's colour or hold the layout catalogue without a submenu, and every control a
+// pad has is already drawn better a click away, with a poll behind it; a second copy
+// would be a second place to keep in step with the server.
 Panel {
   id: root
   moduleName: "mando.panel"
@@ -39,6 +47,10 @@ Panel {
   readonly property real glyphSize: Style.bar.iconSize > 0 ? Style.bar.iconSize : Style.space(iconSize)
 
   readonly property bool connected: mando.ok && mando.pads.length > 0
+  // The right click menu, in the bar's own popup card. Kept out of the panel's
+  // `opened`: one is a list of pads, the other the server's few commands, and
+  // opening one closes the other.
+  property bool menuOpen: false
   // Drawn in the bar's own foreground — the whole reason this widget exists —
   // and dimmed when there is nothing to control: no server, or no pad.
   readonly property color barIconColor: connected ? barForeground : Qt.darker(barForeground, 1.55)
@@ -92,6 +104,62 @@ Panel {
 
   readonly property string flashLine: mando.flashKey !== "" ? strings.t(mando.flashKey) : ""
 
+  // ---- The right click menu --------------------------------------------------
+
+  // The rows the menu draws, in order. The first is not a command: it names the
+  // server and says whether it is there, which is what the tray's header and
+  // «Estado» row did.
+  readonly property var menuRows: ["state", "quit", "web", "demo"]
+
+  readonly property string menuVersionLine: mando.version !== ""
+    ? strings.t("menu.version").arg(mando.version)
+    : strings.t("menu.brand")
+
+  // What the state row says. A missing server is a sentence, not a mood: the same
+  // one the panel shows, so a person reads one explanation of one silence.
+  readonly property string menuStateLine: {
+    if (mando.stopping) return strings.t("menu.stopping")
+    if (mando.stopped) return strings.t("menu.stopped")
+    if (!mando.ok) return root.stateLine !== "" ? root.stateLine : strings.t("state.loading")
+    return strings.t("menu.running")
+  }
+
+  function menuLabel(id) {
+    if (id === "state") return root.menuStateLine
+    if (id === "quit") return strings.t("menu.quit")
+    if (id === "web") return strings.t("row.web")
+    return strings.t("row.demo")
+  }
+
+  // A stop needs something to stop: no server, or one already going, leaves the row
+  // dimmed rather than answering a click that cannot do anything.
+  readonly property bool menuCanStop: mando.ok && !mando.stopping && !mando.stopped
+
+  function activateMenuRow(id) {
+    if (id === "quit") {
+      if (root.menuCanStop) mando.shutdown()
+      return
+    }
+    if (id === "web") { root.openInBrowser("/admin"); return }
+    if (id === "demo") { root.openInBrowser("/demo") }
+  }
+
+  // The popup card that carried the tray menu restarted the desktop on the machine
+  // this was developed for, so it is off until it can be rebuilt against a scratch
+  // shell. A right click opens the panel meanwhile: the same things, one gesture later,
+  // and nothing that can take the session down with it.
+  function toggleMenu() {
+    root.togglePanel()
+  }
+
+  // What a click outside the menu runs. Its own function because the card asks its
+  // owner to close, and `open` staying a binding on `menuOpen` is what lets the next
+  // right click open it again.
+  function closeMenu() { root.menuOpen = false }
+
+  // The two surfaces are alternatives: neither sits over the other.
+  onMenuOpenChanged: if (menuOpen) root.close()
+
   // ---- Rows -----------------------------------------------------------------
 
   readonly property var rows: root.rowsFor()
@@ -107,7 +175,7 @@ Panel {
     for (var i = 0; i < pads.length; i++) {
       list.push(root.rowId(pads[i], "sound"), root.rowId(pads[i], "vibration"), root.rowId(pads[i], "layout"))
     }
-    list.push("web", "demo")
+    list.push("quit", "web", "demo")
     return list
   }
 
@@ -204,6 +272,7 @@ Panel {
 
   function activate(id) {
     if (id === "retry") { mando.refresh(); return }
+    if (id === "quit") { mando.shutdown(); return }
     if (id === "web") { root.openInBrowser("/admin"); return }
     if (id === "demo") { root.openInBrowser("/demo"); return }
     var pad = root.padForRow(id)
@@ -215,6 +284,7 @@ Panel {
 
   function openInBrowser(path) {
     Quickshell.execDetached(["xdg-open", root.baseUrl + path])
+    root.menuOpen = false
     root.close()
   }
 
@@ -251,6 +321,7 @@ Panel {
   implicitHeight: button.implicitHeight
 
   onOpenedChanged: if (opened) {
+    menuOpen = false
     page = ""
     cursorActive = false
     rowIndex = 0
@@ -302,10 +373,88 @@ Panel {
     }
 
     onPressed: function (buttonCode) {
-      if (buttonCode === Qt.RightButton) root.openInBrowser("/admin")
+      if (buttonCode === Qt.RightButton) root.toggleMenu()
       else root.togglePanel()
     }
   }
+
+  // What a click outside the menu closes. The card asks its owner, and the owner has
+  // to be the menu's own state: handing it `root` would close the *panel*, which is
+  // the other surface, and letting the card assign `open` directly would break the
+  // binding that reopens it.
+  QtObject {
+    id: menuOwner
+    function close() { root.closeMenu() }
+  }
+
+  // The menu, in the shell's own popup card and its own rows: what the
+  // StatusNotifierItem offered on a right click, drawn by Omarchy instead of by a
+  // menu protocol.
+  /* Disabled: a PopupCard here restarted the whole desktop on this machine.
+  PopupCard {
+    id: menu
+    owner: menuOwner
+    anchorItem: button
+    bar: root.bar
+    open: root.menuOpen
+    triggerMode: "click"
+    contentWidth: menuContent.implicitWidth
+    contentHeight: menuContent.implicitHeight
+    padding: Style.space(10)
+
+    Column {
+      id: menuContent
+      spacing: Style.space(6)
+
+      // The first row: the version, and whether that server is answering.
+      Column {
+        width: parent.width
+        spacing: Style.space(1)
+
+        Text {
+          textFormat: Text.PlainText
+          width: parent.width
+          text: root.menuVersionLine
+          color: root.foreground
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.body
+          font.bold: true
+          elide: Text.ElideRight
+        }
+
+        Text {
+          textFormat: Text.PlainText
+          width: Math.min(implicitWidth, Style.space(220))
+          text: root.menuStateLine
+          color: root.dim
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+          wrapMode: Text.WordWrap
+        }
+      }
+
+      PopupMenuRow {
+        width: menuContent.width
+        text: root.menuLabel("quit")
+        enabled: root.menuCanStop
+        opacity: root.menuCanStop ? 1.0 : 0.45
+        onTriggered: root.activateMenuRow("quit")
+      }
+
+      PopupMenuRow {
+        width: menuContent.width
+        text: root.menuLabel("web")
+        onTriggered: root.activateMenuRow("web")
+      }
+
+      PopupMenuRow {
+        width: menuContent.width
+        text: root.menuLabel("demo")
+        onTriggered: root.activateMenuRow("demo")
+      }
+    }
+  }
+  */
 
   KeyboardPanel {
     id: panel
@@ -426,6 +575,18 @@ Panel {
             visible: mando.ok
             width: parent.width
             spacing: Style.space(6)
+
+            // The tray menu's Salir, moved into the panel when the popup card was
+            // withdrawn. It is the only place outside a terminal where the server can be
+            // stopped, so it does not get to disappear with the menu.
+            ActionRow {
+              width: parent.width
+              rowId: "quit"
+              label: mando.stopping ? strings.t("menu.stopping")
+                   : mando.stopped ? strings.t("menu.stopped")
+                   : strings.t("menu.quit")
+              chevron: mando.ok && !mando.stopping && !mando.stopped
+            }
 
             ActionRow {
               width: parent.width

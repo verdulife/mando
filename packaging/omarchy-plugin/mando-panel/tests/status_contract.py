@@ -54,6 +54,8 @@ with stub_server.start() as stub:
     assert answer["ok"] is True, answer
     assert answer["port"] == stub.port, answer
     assert answer["baseUrl"] == "http://localhost:" + str(stub.port), answer
+    # The menu names the version, so the snapshot carries what `/health` says.
+    assert answer["version"] == stub_server.VERSION, answer
     assert [pad["playerId"] for pad in answer["pads"]] == [1], answer
     pad = answer["pads"][0]
     assert (pad["number"], pad["name"], pad["layout"]) == (1, "iPad de la mesa", "arcade-dpad"), pad
@@ -78,6 +80,37 @@ with stub_server.start() as stub:
     assert (gone["ok"], gone["reason"]) == (False, "gone"), gone
     refused = write(stub.port, "--player-id", "1", "--layout", "no-existe")
     assert (refused["ok"], refused["reason"]) == (False, "refused"), refused
+
+# ---- Stopping the server ---------------------------------------------------
+# «Salir» is the only way to stop Mando without a terminal, and the helper is what
+# actually reaches the route. Every answer the server can give is a case here, so
+# the menu has a sentence for each instead of a silent click.
+
+with stub_server.start() as stub:
+    stopped = run("shutdown", "--port", str(stub.port))
+    assert (stopped["ok"], stopped["stopping"]) == (True, True), stopped
+    assert stub.state.shutdowns == 1, stub.state.shutdowns
+    # What arrived is what the route reads: a POST, and a JSON body. Anything else
+    # is refused by the server, so the helper must not send it.
+    assert ("POST", "/api/shutdown") in stub.state.requests, stub.state.requests
+    assert stub.state.shutdown_types[-1].startswith("application/json"), stub.state.shutdown_types
+
+# Only a client of this machine may stop the server; one that says so is told
+# apart from a server that is not there at all.
+with stub_server.start(shutdown_status=403) as stub:
+    answer = run("shutdown", "--port", str(stub.port))
+    assert (answer["ok"], answer["reason"]) == (False, "not-local"), answer
+
+# A server older than the route does not know it exists.
+with stub_server.start("legacy") as stub:
+    answer = run("shutdown", "--port", str(stub.port))
+    assert (answer["ok"], answer["reason"]) == (False, "no-route"), answer
+
+# An answer that says `ok` without `stopping` is not a stop: the menu must not
+# report that Mando is going down when nothing is.
+with stub_server.start(shutdown_body={"status": "ok"}) as stub:
+    answer = run("shutdown", "--port", str(stub.port))
+    assert (answer["ok"], answer["reason"]) == (False, "refused"), answer
 
 # ---- A server with no pad --------------------------------------------------
 
@@ -108,6 +141,7 @@ with stub_server.start(clients_body=json.dumps({"pads": []}).encode()) as stub:
 with stub_server.start() as stub:
     dead = stub.port
 assert snapshot(dead)["reason"] in ("unreachable", "timeout"), snapshot(dead)
+assert run("shutdown", "--port", str(dead))["reason"] in ("unreachable", "timeout")
 
 # ---- Names the server was told to store ------------------------------------
 # The panel draws names, so what it gets has to be bounded, plain and literal:
@@ -150,27 +184,55 @@ else:
     # is nothing to compare against, and claiming otherwise would be a lie.
     print("palette: no " + str(STYLES) + ", compared against nothing")
 
-# ---- The helmet is the tray's helmet --------------------------------------
-# `Helmet.qml` carries the paths of `mando-symbolic.svg` because a bar widget has
-# to paint the mark in the bar's own colour, and an SVG file cannot be tinted by
-# QML. Two copies, one drawing: this is what keeps them the same shape.
+# ---- The mark is the tray's artwork, shipped ------------------------------
+# The tray draws the helmet from `crates/mando-app/assets/mando-symbolic.svg`, and
+# `scripts/generate-tray-icons.sh` rasterises the very same drawing out of
+# `web/logo.svg` into the pixel maps it embeds. The plugin ships a copy of that file
+# and draws it: not its paths, not a redrawing. Three pins keep it that mark — the
+# copy is the file, the file is the drawing the maps come from, and the QML points
+# at the file instead of carrying a second copy of the geometry.
 
-helmet = (ROOT / "Helmet.qml").read_text()
-built_paths = ["".join(re.findall(r'"([^"]*)"', block, re.S))
-               for block in re.findall(r"path: (.*?)\n        \}", helmet, re.S)]
-assert len(built_paths) == 3, "Helmet.qml no longer draws the artwork's three paths"
-box = re.search(r"readonly property real artworkLeft: (\S+)\n  readonly property real artworkTop: (\S+)\n"
-                r"  readonly property real artworkWidth: (\S+)\n  readonly property real artworkHeight: (\S+)", helmet)
-assert box, "Helmet.qml no longer states the artwork's box"
+MARK = ROOT / "mando-symbolic.svg"
 SYMBOLIC = ROOT.parents[2] / "crates/mando-app/assets/mando-symbolic.svg"
-if SYMBOLIC.is_file():
-    drawn = SYMBOLIC.read_text()
-    assert re.search(r'viewBox="([^"]+)"', drawn).group(1).split() == [group for group in box.groups()], box.groups()
-    assert built_paths == re.findall(r'<path[^>]*\sd="([^"]+)"', drawn), (
-        "Helmet.qml and crates/mando-app/assets/mando-symbolic.svg no longer draw the same helmet"
+LOGO = ROOT.parents[2] / "web/logo.svg"
+
+assert MARK.is_file(), "the plugin no longer ships mando-symbolic.svg: " + str(MARK)
+mark = MARK.read_text()
+helmet = (ROOT / "Helmet.qml").read_text()
+
+assert 'mando-symbolic.svg' in helmet, "Helmet.qml no longer draws the shipped file"
+assert "Image {" in helmet, "Helmet.qml no longer draws the artwork as an image"
+assert "PathSvg" not in helmet and "path:" not in helmet, (
+    "Helmet.qml draws paths of its own again instead of the shipped file")
+# The ink is black on purpose: it is the colour a mask and a light bar both want,
+# and `Helmet.qml` decides when the bar's foreground has to replace it.
+assert mark.count('fill="#000000"') == 3, mark[:200]
+mark_paths = re.findall(r'<path[^>]*\sd="([^"]+)"', mark)
+assert len(mark_paths) == 3, "the shipped mark no longer draws three paths"
+
+if SYMBOLIC.is_file() and LOGO.is_file():
+    # The same file the tray publishes, byte for byte, so it cannot drift.
+    assert MARK.read_bytes() == SYMBOLIC.read_bytes(), (
+        "the plugin's mando-symbolic.svg is not the file the tray publishes")
+    # And the drawing the pixel maps are rasterised from: the same three paths,
+    # inside the square canvas the generator derives from `web/logo.svg`'s box.
+    logo = LOGO.read_text()
+    assert mark_paths == re.findall(r'<path[^>]*\sd="([^"]+)"', logo), (
+        "the shipped mark and web/logo.svg no longer draw the same helmet")
+    box = re.search(r'viewBox="([-\d.]+) ([-\d.]+) ([-\d.]+) ([-\d.]+)"', logo)
+    assert box, "web/logo.svg no longer states its box"
+    x, y, width, height = (float(value) for value in box.groups())
+    side = round(max(width, height) * 1.12)
+    canvas = [round(x - (side - width) / 2), round(y - (side - height) / 2), side, side]
+    drawn_box = re.search(r'viewBox="([^"]+)"', mark)
+    assert drawn_box, "the shipped mark states no box"
+    assert [float(value) for value in drawn_box.group(1).split()] == canvas, (
+        "the shipped mark's box is not the square canvas the pixel maps are drawn in",
+        drawn_box.group(1),
+        canvas,
     )
 else:
-    print("helmet: no " + str(SYMBOLIC) + ", compared against nothing")
+    print("mark: no " + str(SYMBOLIC) + " or " + str(LOGO) + ", compared against nothing")
 
 # ---- Pad names are data, never markup --------------------------------------
 # The panel draws what the server stores, and a device name can be anything. Every
@@ -182,4 +244,4 @@ plain = panel_source.count("textFormat: Text.PlainText")
 assert typed == plain, ("a Text in Panel.qml does not set textFormat: Text.PlainText", typed, plain)
 
 print(json.dumps({"contract": True, "helper": str(HELPER), "palette": len(colours),
-                  "helmet_paths": len(built_paths), "plain_texts": plain}))
+                  "mark_paths": len(mark_paths), "plain_texts": plain}))

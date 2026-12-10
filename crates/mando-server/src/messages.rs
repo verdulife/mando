@@ -91,6 +91,8 @@ pub enum Message {
     SettingsNotSurvivingRestart,
     /// A reset was refused, and the file holds everything it was asked to forget.
     ResetNotSaved,
+    /// A stop was asked for from somewhere other than a local client.
+    ShutdownNotLocal,
     /// The pad a settings write named is not connected.
     ClientNotFound,
     /// The language a write named has no column in the dictionary.
@@ -142,6 +144,7 @@ impl Message {
             Self::ResetNotSaved => {
                 "No se pudo guardar el cambio: no se ha olvidado nada".to_owned()
             }
+            Self::ShutdownNotLocal => "Solo un cliente de este equipo puede parar Mando".to_owned(),
             Self::ClientNotFound => "Cliente no encontrado".to_owned(),
             Self::LanguageNotAvailable(language) => {
                 format!("El idioma {language} no está disponible")
@@ -181,6 +184,7 @@ impl Message {
             Self::ResetNotSaved => {
                 "The change could not be saved: nothing was forgotten".to_owned()
             }
+            Self::ShutdownNotLocal => "Only a client on this machine can stop Mando".to_owned(),
             Self::ClientNotFound => "Client not found".to_owned(),
             Self::LanguageNotAvailable(language) => {
                 format!("The language {language} is not available")
@@ -235,6 +239,7 @@ mod tests {
             Message::LayoutUnknown("racing".to_owned()),
             Message::SettingsNotSurvivingRestart,
             Message::ResetNotSaved,
+            Message::ShutdownNotLocal,
             Message::ClientNotFound,
             Message::LanguageNotAvailable("fr".to_owned()),
             Message::NameTooLong,

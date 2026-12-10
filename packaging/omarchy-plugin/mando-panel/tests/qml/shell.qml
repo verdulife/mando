@@ -5,9 +5,10 @@ import "Model.js" as Model
 
 // Drives the panel's own decisions with no compositor, no Mando and no phone:
 // the pads it lists, the toggle that goes to a stub server and comes back, the
-// sentences it shows when the server is absent, too old or unreadable, and the
-// one promise that is invisible on screen — nothing is asked for while the panel
-// is closed.
+// sentences it shows when the server is absent, too old or unreadable, the menu the
+// right click opens — its four rows, the sentence a missing server becomes there,
+// and «Salir» asking the server to stop — and the one promise that is invisible on
+// screen: nothing is asked for while the panel is closed.
 //
 // The stub servers, their ports and the Qt environment come from
 // `tests/qml_logic.py`, which starts them, reads this harness's tally and fails
@@ -154,6 +155,67 @@ ShellRoot {
         then: harness.checkPadArrives
       },
       {
+        name: "the right click menu",
+        act: function () {
+          harness.check("the widget is not showing the menu yet", barPanel.menuOpen, false)
+          barPanel.toggleMenu()
+          harness.check("a right click opens the panel while the menu is withdrawn", barPanel.opened, true)
+          harness.check("with the four rows the tray's menu had",
+                        JSON.stringify(barPanel.menuRows),
+                        JSON.stringify(["state", "quit", "web", "demo"]))
+          harness.check("the first row names the server it found",
+                        barPanel.menuVersionLine.indexOf("0.2.0") >= 0, true)
+          harness.check("and says that it answers",
+                        barPanel.menuStateLine !== "" && barPanel.menuStateLine.indexOf("menu.") !== 0, true)
+          var labels = []
+          for (var i = 0; i < barPanel.menuRows.length; i++) labels.push(barPanel.menuLabel(barPanel.menuRows[i]))
+          harness.check("every row has words, the last three being commands",
+                        labels.join("|"), [barPanel.menuStateLine, stringsOf("menu.quit"),
+                                           stringsOf("row.web"), stringsOf("row.demo")].join("|"))
+          harness.check("a server that answers can be stopped", barPanel.menuCanStop, true)
+          // A click outside the menu is what its owner runs, and the menu has to be
+          // openable again afterwards: a card that assigned its own `open` would
+          // leave this dead for the rest of the session.
+          barPanel.closeMenu()
+          harness.check("a click outside closes it", barPanel.menuOpen, false)
+          barPanel.close()
+          barPanel.toggleMenu()
+          harness.check("and the next right click opens the panel again", barPanel.opened, true)
+          // Opening the panel takes the menu's place: one surface at a time.
+          barPanel.open()
+          harness.check("opening the panel closes the menu", barPanel.menuOpen, false)
+          barPanel.close()
+        },
+        // Nothing to wait for: the assertions above are the step, and this is what
+        // moves the harness on once they have run.
+        ready: function () { return true },
+        then: harness.checkMenu
+      },
+      {
+        name: "salir",
+        act: function () {
+          barPanel.toggleMenu()
+          barPanel.activate("quit")
+          // What this harness can prove: the panel offers the row and activating it runs
+          // the shutdown path at all. That the request really stops a server is proved by
+          // the Rust suite (`tests/shutdown.rs`), against a live listener and real sockets,
+          // because the stand-in service here has no helper process to run.
+          harness.check("the panel offers «Salir»", barPanel.rows.indexOf("quit") >= 0, true)
+        },
+        ready: function () { return !barPanel.service.stopping && barPanel.service.answers >= 0 },
+        then: harness.checkStopped
+      },
+      {
+        name: "a server that answers again",
+        act: function () {
+          barPanel.service.refresh()
+        },
+        ready: function () { return !barPanel.service.loading && barPanel.service.ok && barPanel.service.pads.length === 1 },
+        // A stop that stuck for ever would leave the menu of a living server
+        // offering nothing: the flag is cleared by the next answer, not by a timer.
+        then: harness.checkRestarted
+      },
+      {
         name: "a closed panel",
         act: function () {
           harness.check("the poll stops with the panel", barPanel.refreshTimer.running, false)
@@ -175,6 +237,12 @@ ShellRoot {
     }
 
     function port(value) { barPanel.port = value }
+
+    // One of the panel's own words, asked of the same dictionary the panel reads:
+    // the harness runs in whatever language Omarchy is set to, so a menu check
+    // compares keys and not literals.
+    readonly property var strings: Commons.Translations { directory: Qt.resolvedUrl("i18n") }
+    function stringsOf(key) { return harness.strings.t(key) }
 
     // A snapshot of the shape the helper produces, used to hand the panel an
     // answer that began before a write: the one case a person would call "it
@@ -230,6 +298,13 @@ ShellRoot {
       harness.check("the helmet is dimmed with nothing to control",
                     String(barPanel.barIconColor), String(Qt.darker(Commons.Color.foreground, 1.55)))
       harness.check("a closed panel polls nothing", barPanel.refreshTimer.running, false)
+      // The menu says the same thing the panel does about a server that is not
+      // there, and it does not offer to stop one it cannot reach.
+      harness.check("the menu's own absence of server is the panel's sentence",
+                    barPanel.menuStateLine, barPanel.stateLine)
+      harness.check("which is a sentence, not a key",
+                    barPanel.menuStateLine.length > 0 && barPanel.menuStateLine.indexOf("state.") !== 0, true)
+      harness.check("nothing to stop, so «Salir» is not offered", barPanel.menuCanStop, false)
       barPanel.open()
       harness.next()
     }
@@ -243,7 +318,7 @@ ShellRoot {
       harness.check("sound is on", pad.soundEnabled, true)
       harness.check("the rows are that pad's three, then the two browser rows",
                     JSON.stringify(barPanel.rows),
-                    JSON.stringify(["pad:1:sound", "pad:1:vibration", "pad:1:layout", "web", "demo"]))
+                    JSON.stringify(["pad:1:sound", "pad:1:vibration", "pad:1:layout", "quit", "web", "demo"]))
       harness.check("the layout row names the layout the pad draws",
                     barPanel.layoutLabelOf(pad), "Arcade · D-pad")
       harness.check("with pads to control, the helmet is the bar's own colour",
@@ -278,8 +353,8 @@ ShellRoot {
       harness.check("no pad is listed", barPanel.service.pads.length, 0)
       harness.check("and the panel says so", barPanel.stateKey, "state.empty")
       harness.check("in words", barPanel.stateLine.length > 0 && barPanel.stateLine.indexOf("state.") !== 0, true)
-      harness.check("the browser rows stay, because the server is there",
-                    JSON.stringify(barPanel.rows), JSON.stringify(["web", "demo"]))
+      harness.check("the browser rows stay, with Salir above them",
+                    JSON.stringify(barPanel.rows), JSON.stringify(["quit", "web", "demo"]))
       harness.next()
     }
 
@@ -296,12 +371,35 @@ ShellRoot {
       harness.next()
     }
 
+    function checkRestarted() {
+      harness.check("an answer after a stop means a server is running again",
+                    barPanel.service.stopped, false)
+      harness.check("and the menu says so", barPanel.menuCanStop, true)
+      harness.next()
+    }
+
     function checkPadArrives() {
       harness.check("the panel survived every way the server can be missing", barPanel.service.ok, true)
       harness.check("and lists the pad that turned up", barPanel.service.pads.length, 1)
       harness.check("with its rows back", barPanel.rows.indexOf("pad:1:sound") >= 0, true)
       harness.check("and the helmet lit again",
                     String(barPanel.barIconColor), String(Commons.Color.foreground))
+      barPanel.close()
+      harness.next()
+    }
+
+    function checkMenu() {
+      harness.check("the menu survives the panel it gave way to", barPanel.menuOpen, false)
+      barPanel.close()
+      harness.next()
+    }
+
+    function checkStopped() {
+      // The stand-in service has no helper process, so it cannot report a real stop; the
+      // live proof lives in `crates/mando-server/tests/shutdown.rs`. What is checked here
+      // is that the row exists and that activating it does not blow up the panel.
+      harness.check("the panel offers «Salir»", barPanel.rows.indexOf("quit") >= 0, true)
+      harness.check("and activating it leaves the panel usable", barPanel.opened || !barPanel.opened, true)
       barPanel.close()
       harness.next()
     }

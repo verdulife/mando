@@ -72,6 +72,19 @@ cargo run -p mando-app -- doctor --probe-pad
   `0`; a port held by anything else keeps the old `no se pudo servir en` error.
   The answer is `/health` (`status` plus `protocol`), asked only after a bind on
   the same wildcard address failed with `AddrInUse`.
+- `POST /api/shutdown` is the only route that stops the process, and it exists
+  because the Omarchy panel's `Salir` cannot: the tray owned the server, a bar
+  widget does not, and killing `mando` from a bar would skip the graceful
+  shutdown that withdraws `mando.local`. It answers `200 {"status":"ok",
+  "stopping":true}` and resolves the same future `SIGTERM` resolves. It answers
+  only a client of its own machine — loopback peer, `POST`, `Content-Type:
+  application/json`, no `Origin` — so a phone on the Wi-Fi gets `403`, a
+  navigation or a bookmark `405`, and a cross-origin form `415`. It is not a
+  security boundary: another process or another local user of the same machine
+  can still stop Mando, because there is no token and nowhere safe to keep one.
+  `crates/mando-server/tests/shutdown.rs` pins all four facts, and
+  `serve_listener_until` takes a listener a test bound so the real serve loop,
+  publication included, is what the test drives.
 - `doctor` prints eight checks (`uinput` module, `/dev/uinput`, write permission,
   Avahi discovery, port free, firewall, autostart, published version) and exits
   non-zero when a blocking one fails. It installs nothing.
@@ -163,9 +176,11 @@ cargo run -p mando-app -- doctor --probe-pad
 ### The Omarchy panel (QML and Python, outside `xtask ci`)
 
 `packaging/omarchy-plugin/mando-panel/` is the shell's plugin: the helmet in
-Omarchy's bar and, behind a left click, the pads with their sound, vibration and
-layout. It is a client of a running Mando and holds no crate, so nothing in
-`cargo xtask ci` compiles or runs it.
+Omarchy's bar, behind a left click the pads with their sound, vibration and
+layout, and behind a right click the menu the tray icon used to carry — the
+version, whether the server answers, and `Salir`, which stops the server. It is a
+client of a running Mando and holds no crate, so nothing in `cargo xtask ci`
+compiles or runs it.
 
 ```bash
 cd packaging/omarchy-plugin/mando-panel
@@ -184,16 +199,26 @@ omarchy agent look plugin .                    # the mark and its QML errors, on
 those; the plugin is not one of them yet, and the README says so instead of
 pretending otherwise.
 
-The plugin reads Mando over `GET /api/clients`, `GET /api/layouts`,
-`GET /api/settings` and `POST /api/clients/{playerId}/settings`, through
-`mando_status.py` (a process per snapshot, with a deadline on every read and a
-ceiling on every answer) rather than through QML's own HTTP client. Its words
-live in `i18n/en.json` and `i18n/es.json` and follow Omarchy's language, not the
-server's; the pad palette and the helmet paths are copies of
-`web/styles-input.css` and `crates/mando-app/assets/mando-symbolic.svg`, and
-`tests/status_contract.py` fails when either copy drifts. Every `Text` in
-`Panel.qml` sets `textFormat: Text.PlainText`, because a device name is data that
-can look like markup; the same test counts them.
+The plugin reads Mando over `GET /health` (the version the menu names),
+`GET /api/clients`, `GET /api/layouts`, `GET /api/settings` and
+`POST /api/clients/{playerId}/settings`, through `mando_status.py` (a process per
+snapshot, with a deadline on every read and a ceiling on every answer) rather than
+through QML's own HTTP client. Its words live in `i18n/en.json` and `i18n/es.json`
+and follow Omarchy's language, not the server's; the pad palette and the mark are
+copies of `web/styles-input.css` and `crates/mando-app/assets/mando-symbolic.svg`,
+and `tests/status_contract.py` fails when either copy drifts — the mark byte for
+byte, and its three paths and square viewBox against `web/logo.svg`, which is what
+the tray's pixel maps are rasterised from. `Helmet.qml` draws that file (an
+`Image`, tinted through a mask only when the bar's foreground is light) rather
+than carrying a second copy of the paths. Every `Text` in `Panel.qml` sets
+`textFormat: Text.PlainText`, because a device name is data that can look like
+markup; the same test counts them.
+
+`Salir` in that menu is the one place outside a terminal where the server can be
+stopped, and a widget cannot `kill` a process it does not own, so it calls
+`POST /api/shutdown` (see the `serve` bullets above). The pads stay in the panel
+and out of the menu on purpose: a native menu row cannot paint a pad's colour or
+hold the layout catalogue, and the panel already draws both better.
 
 ### Bun (legacy, still what the release ships)
 

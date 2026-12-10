@@ -108,6 +108,7 @@ function parseSnapshot(raw) {
     ok: true,
     port: whole(parsed.port) || 0,
     baseUrl: clean(parsed.baseUrl, 200),
+    version: clean(parsed.version, 40),
     pads: padsFrom(parsed.pads),
     layouts: layoutsFrom(parsed.layouts),
     defaultLayout: clean(parsed.defaultLayout, 60)
@@ -123,6 +124,24 @@ function parseWrite(raw) {
     return { ok: false, reason: "helper" };
   }
   if (parsed && typeof parsed === "object" && parsed.ok === true) return { ok: true };
+  return {
+    ok: false,
+    reason: parsed && typeof parsed === "object" ? clean(parsed.reason, 40) : "helper"
+  };
+}
+
+// The answer to a stop request. `stopping` is the server's own word for it, so an
+// answer that says `ok` without it is not a stop anyone asked for and is refused.
+function parseShutdown(raw) {
+  var parsed = null;
+  try {
+    parsed = JSON.parse(String(raw || "").trim());
+  } catch (e) {
+    return { ok: false, reason: "helper" };
+  }
+  if (parsed && typeof parsed === "object" && parsed.ok === true && parsed.stopping === true) {
+    return { ok: true };
+  }
   return {
     ok: false,
     reason: parsed && typeof parsed === "object" ? clean(parsed.reason, 40) : "helper"
@@ -171,6 +190,16 @@ function flashKeyFor(reason) {
   return "flash.offline";
 }
 
+// Which sentence a stop that did not happen shows. A server that does not know the
+// route is older than this panel, and one that refused a local client is answering
+// a rule of its own; neither is «sin conexión», which is why they are told apart.
+function stopFlashFor(reason) {
+  if (reason === "no-route") return "flash.older";
+  if (reason === "not-local") return "flash.notLocal";
+  if (reason === "refused") return "flash.refused";
+  return "flash.offline";
+}
+
 if (typeof module !== "undefined") {
   module.exports = {
     COLOURS: COLOURS,
@@ -180,10 +209,12 @@ if (typeof module !== "undefined") {
     layoutsFrom: layoutsFrom,
     parseSnapshot: parseSnapshot,
     parseWrite: parseWrite,
+    parseShutdown: parseShutdown,
     padById: padById,
     layoutName: layoutName,
     layoutIndex: layoutIndex,
     stateKey: stateKey,
-    flashKeyFor: flashKeyFor
+    flashKeyFor: flashKeyFor,
+    stopFlashFor: stopFlashFor
   };
 }
