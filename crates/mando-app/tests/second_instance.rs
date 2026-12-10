@@ -274,3 +274,20 @@ fn the_server_serves_on_a_session_that_has_no_tray() {
         "the server must have bound its port: {log}"
     );
 }
+
+/// Red environment: the flag disappears and the bar shows two Mando icons again, each
+/// answering only one of the two buttons. The Omarchy panel draws its own helmet, so a
+/// shell running it needs the tray off; a shell without one still wants it, which is why
+/// this is a switch and not a removal.
+#[test]
+fn serve_can_be_asked_not_to_register_a_tray_icon() {
+    let help = Command::new(binary())
+        .args(["serve", "--help"])
+        .output()
+        .expect("the binary runs");
+    let text = String::from_utf8_lossy(&help.stdout);
+    assert!(
+        text.contains("--no-tray"),
+        "serve must offer a way to keep the bar down to one icon:\n{text}"
+    );
+}

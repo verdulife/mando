@@ -36,6 +36,15 @@ enum Command {
         /// TCP port to listen on.
         #[arg(long, short, env = "MANDO_PORT", default_value_t = DEFAULT_PORT)]
         port: u16,
+        /// Do not register a tray icon.
+        ///
+        /// The Omarchy bar panel in `packaging/omarchy-plugin/mando-panel` draws its own
+        /// helmet and opens the same things on a left click. With both, the bar shows two
+        /// Mando icons and each one answers only one of the two buttons, which reads as a
+        /// broken tray. A shell with no panel still wants the tray, so this is a switch
+        /// and not a removal.
+        #[arg(long = "no-tray", env = "MANDO_NO_TRAY")]
+        no_tray: bool,
     },
     /// Check whether this machine can run Mando. Exits non-zero if it cannot.
     Doctor {
@@ -79,8 +88,11 @@ enum Command {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    match cli.command.unwrap_or(Command::Serve { port: DEFAULT_PORT }) {
-        Command::Serve { port } => serve(port),
+    match cli.command.unwrap_or(Command::Serve {
+        port: DEFAULT_PORT,
+        no_tray: false,
+    }) {
+        Command::Serve { port, no_tray } => serve(port, no_tray),
         Command::Doctor {
             fix_udev,
             fix_firewall,
@@ -110,16 +122,16 @@ fn main() -> Result<()> {
     }
 }
 
-fn serve(port: u16) -> Result<()> {
+fn serve(port: u16, no_tray: bool) -> Result<()> {
     init_tracing();
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
-        .block_on(run(port))
+        .block_on(run(port, no_tray))
 }
 
 /// Serves until the process is asked to stop, or says why it will not.
-async fn run(port: u16) -> Result<()> {
+async fn run(port: u16, no_tray: bool) -> Result<()> {
     let addr = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
     // A port another Mando already serves is not a failure: what the user asked
     // for is running. Anything else on the port keeps the transport error below.
@@ -138,7 +150,12 @@ async fn run(port: u16) -> Result<()> {
     // `quit` stays owned here as well: a tray that could not start drops its clone,
     // and a notification nobody sent must never stop the server.
     let quit = std::sync::Arc::new(tokio::sync::Notify::new());
-    let _tray = tray::start(port, VERSION, std::sync::Arc::clone(&quit)).await;
+    let _tray = if no_tray {
+        tracing::info!("bandeja desactivada: el panel de la barra dibuja el icono");
+        None
+    } else {
+        Some(tray::start(port, VERSION, std::sync::Arc::clone(&quit)).await)
+    };
     mando_server::serve_until(state, addr, async move {
         quit.notified().await;
     })
